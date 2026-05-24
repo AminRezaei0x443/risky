@@ -1,0 +1,21 @@
+[package]
+name = "arith"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "arith"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+
+[profile.dev]
+# Match release: bare-metal targets need panic=abort and no eh_personality.
+panic = "abort"

@@ -44,11 +44,14 @@ pub struct RuntimeConfig {
 
 impl Default for RuntimeConfig {
     fn default() -> Self {
+        let mem_size = 64 * 1024 * 1024;
         Self {
             mem_base: 0,
-            mem_size: 64 * 1024 * 1024,
+            mem_size,
             instruction_limit: 1_000_000_000,
-            stack_top: 0x10_0000_0000, // 64 GiB - chosen high, far above typical .text
+            // Stack at top of the arena. Linker scripts typically place
+            // .text at low addresses; programs run upward, stack grows down.
+            stack_top: mem_size as u64,
             stack_size: 256 * 1024,
             linux_stack: true,
             mode: RunMode::Userspace,

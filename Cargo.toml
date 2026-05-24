@@ -8,6 +8,10 @@ members = [
     "crates/risky-runtime",
     "crates/risky-cli",
 ]
+# Cross-compiled RV64 test fixtures live here; each is its own standalone
+# Cargo package with a different target. Don't pull them into the host
+# workspace.
+exclude = ["elfs"]
 
 [workspace.package]
 version = "0.0.1"
