@@ -19,6 +19,6 @@ pub use cpu::{Cpu64, Reservation};
 pub use decode::{Instr, decode};
 pub use interp::{StepOutcome, step, step_fast, step_with_instr};
 pub use predecode::{Predecoded, PredecodedRegion, Slot};
-pub use mem::{GuestMemory, MemFault, Perm};
+pub use mem::{GuestMemory, LoaderMemory, MemFault, Perm};
 pub use trap::{ExitReason, Trap};
 pub use xlen::{Xlen, Xlen64};

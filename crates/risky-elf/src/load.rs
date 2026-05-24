@@ -1,8 +1,7 @@
 //! Map an ELF64 RISC-V program into a [`ContigArena`].
 
 use crate::parse::{Elf64, ElfError, PF_R, PF_W, PF_X, PT_LOAD, PT_PHDR, PT_TLS};
-use risky_core::Perm;
-use risky_memory::ContigArena;
+use risky_core::{LoaderMemory, Perm};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug)]
@@ -51,9 +50,9 @@ pub struct LoadedImage {
     pub program_break: u64,
 }
 
-pub fn load_into(
+pub fn load_into<M: LoaderMemory>(
     elf_bytes: &[u8],
-    mem: &mut ContigArena,
+    mem: &mut M,
     opts: &LoadOptions,
 ) -> Result<LoadedImage, LoadError> {
     let elf = Elf64::parse(elf_bytes)?;
@@ -206,8 +205,8 @@ fn phdr_vaddr(elf: &Elf64<'_>, phdrs: &[crate::parse::ProgramHeader]) -> u64 {
     0
 }
 
-fn setup_linux_stack(
-    mem: &mut ContigArena,
+fn setup_linux_stack<M: LoaderMemory>(
+    mem: &mut M,
     opts: &LoadOptions,
     elf: &Elf64<'_>,
     _initial_tp: u64,
@@ -312,7 +311,7 @@ fn setup_linux_stack(
     Ok(base_sp)
 }
 
-fn push_cstr(mem: &mut ContigArena, top: &mut u64, s: &[u8]) -> Result<u64, LoadError> {
+fn push_cstr<M: LoaderMemory>(mem: &mut M, top: &mut u64, s: &[u8]) -> Result<u64, LoadError> {
     *top -= (s.len() + 1) as u64;
     let addr = *top;
     mem.write_bytes_unchecked(addr, s).map_err(LoadError::Mem)?;
@@ -321,7 +320,7 @@ fn push_cstr(mem: &mut ContigArena, top: &mut u64, s: &[u8]) -> Result<u64, Load
     Ok(addr)
 }
 
-fn write_u64(mem: &mut ContigArena, addr: u64, v: u64) -> Result<(), LoadError> {
+fn write_u64<M: LoaderMemory>(mem: &mut M, addr: u64, v: u64) -> Result<(), LoadError> {
     mem.write_bytes_unchecked(addr, &v.to_le_bytes())
         .map_err(LoadError::Mem)
 }

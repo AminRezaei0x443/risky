@@ -19,6 +19,15 @@ impl ModuleConfig {
     }
 }
 
+/// Immutable, parsed program. **Acts as the in-memory code cache per
+/// DESIGN-v1**: ELF bytes and predecoded `Instr` slots are stored in
+/// `Arc`s, so `Module::clone` and `Runtime::instantiate(&module)` are
+/// cheap and never re-parse / re-predecode. One parse, N runtimes.
+///
+/// For per-instance memory sharing (text/rodata pages across multiple
+/// SparsePages-backed Runtimes), see the `instantiate_sparse_from`
+/// path — currently each instance gets its own page copies; a COW-page
+/// optimization is tracked as M4+ follow-up.
 #[derive(Clone, Debug)]
 pub struct Module {
     pub(crate) bytes: Arc<[u8]>,

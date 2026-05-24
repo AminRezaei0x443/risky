@@ -13,6 +13,6 @@
 pub mod arena;
 pub mod sparse;
 
-pub use arena::ContigArena;
+pub use arena::{ArenaSnapshot, ContigArena};
 pub use sparse::SparsePages;
 pub use risky_core::{GuestMemory, MemFault, Perm};

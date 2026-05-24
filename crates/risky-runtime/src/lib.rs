@@ -11,6 +11,9 @@ mod runtime;
 
 pub use limits::{CancelToken, LimitState, Limits};
 pub use module::{Module, ModuleConfig};
-pub use runtime::{RunMode, RunOutcome, Runtime, RuntimeConfig};
+pub use runtime::{
+    CALL_RETURN_SENTINEL, CallError, CallResult, CallTarget, HeapLayout, RunMode, RunOutcome,
+    Runtime, RuntimeConfig, Snapshot,
+};
 pub use risky_core::{ExitReason, Trap};
 pub use risky_syscall::{LinuxLike, SyscallHandler};

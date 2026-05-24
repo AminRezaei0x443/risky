@@ -6,7 +6,7 @@
 //! vector keyed by start address.
 
 use core::cell::Cell;
-use risky_core::{GuestMemory, MemFault, Perm};
+use risky_core::{GuestMemory, LoaderMemory, MemFault, Perm};
 
 /// One contiguous region with a single permission set.
 #[derive(Clone, Debug)]
@@ -14,6 +14,15 @@ struct Region {
     start: u64,
     end: u64, // exclusive
     perm: Perm,
+}
+
+/// Captured arena state — bytes + permission table. Cloneable.
+#[derive(Clone, Debug)]
+pub struct ArenaSnapshot {
+    pub base: u64,
+    pub bytes: Vec<u8>,
+    /// (start, end, perm) for each mapped region, in sorted order.
+    pub regions: Vec<(u64, u64, Perm)>,
 }
 
 /// Contiguous-arena guest memory.
@@ -119,6 +128,49 @@ impl ContigArena {
     /// Bytes mutable slice for the whole arena (host-side use only).
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         &mut self.bytes
+    }
+
+    /// Build a fresh arena that's an exact clone of a snapshot. Skips
+    /// the zero-init + restore-overwrite that `ContigArena::new` +
+    /// `restore_from` would do.
+    pub fn from_snapshot(snap: &ArenaSnapshot) -> Self {
+        Self {
+            base: snap.base,
+            bytes: snap.bytes.clone(),
+            regions: snap.regions.iter()
+                .map(|(s, e, p)| Region { start: *s, end: *e, perm: *p })
+                .collect(),
+            last_region: Cell::new(u32::MAX),
+        }
+    }
+
+    /// Capture a snapshot of the arena state. The returned struct can be
+    /// restored later with [`Self::restore_from`].
+    pub fn snapshot(&self) -> ArenaSnapshot {
+        ArenaSnapshot {
+            base: self.base,
+            bytes: self.bytes.clone(),
+            regions: self.regions.iter().map(|r| (r.start, r.end, r.perm)).collect(),
+        }
+    }
+
+    /// Restore arena state from a snapshot. The arena's `base` and total
+    /// size must match — restoring across geometries returns `Err`.
+    pub fn restore_from(&mut self, snap: &ArenaSnapshot) -> Result<(), MemFault> {
+        if snap.base != self.base || snap.bytes.len() != self.bytes.len() {
+            return Err(MemFault::OutOfBounds {
+                addr: snap.base,
+                len: snap.bytes.len() as u64,
+            });
+        }
+        self.bytes.copy_from_slice(&snap.bytes);
+        self.regions = snap
+            .regions
+            .iter()
+            .map(|(s, e, p)| Region { start: *s, end: *e, perm: *p })
+            .collect();
+        self.invalidate_cache();
+        Ok(())
     }
 
     // ---- internal helpers
@@ -266,6 +318,18 @@ impl GuestMemory for ContigArena {
         }
         let off = self.check_access(addr, 4, Perm::X)?;
         Ok(u32::from_le_bytes(self.bytes[off..off + 4].try_into().unwrap()))
+    }
+}
+
+impl LoaderMemory for ContigArena {
+    fn map(&mut self, addr: u64, len: usize, perm: Perm) -> Result<(), MemFault> {
+        Self::map(self, addr, len, perm)
+    }
+    fn protect(&mut self, addr: u64, len: usize, perm: Perm) -> Result<(), MemFault> {
+        Self::protect(self, addr, len, perm)
+    }
+    fn write_bytes_unchecked(&mut self, addr: u64, src: &[u8]) -> Result<(), MemFault> {
+        Self::write_bytes_unchecked(self, addr, src)
     }
 }
 

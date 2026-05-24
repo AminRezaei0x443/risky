@@ -32,11 +32,11 @@ pub enum MemFault {
     Misaligned { addr: u64, len: u64 },
 }
 
-/// The interpreter speaks this trait. v0 backends: `ContigArena` (in
-/// `risky-memory`). Future: `SparsePages`.
+/// The interpreter speaks this trait. v0 backends: `ContigArena` and
+/// `SparsePages` (in `risky-memory`).
 ///
 /// Integer reads/writes are little-endian (RISC-V). Misaligned access is a
-/// backend decision; the M0 `ContigArena` rejects it as `Misaligned`.
+/// backend decision; both v0 backends reject it as `Misaligned`.
 pub trait GuestMemory {
     /// Read a byte. Requires `R` permission.
     fn read_u8(&self, addr: u64) -> Result<u8, MemFault>;
@@ -57,4 +57,22 @@ pub trait GuestMemory {
     /// enabled the address need only be 2-byte aligned; backends may split
     /// the read into two halves if the word spans a region/page boundary.
     fn fetch_u32(&self, addr: u64) -> Result<u32, MemFault>;
+}
+
+/// Admin operations a memory backend must support to be usable by the
+/// ELF loader and runtime. Separate from [`GuestMemory`] so embedders can
+/// implement read-only memory windows or other narrow surfaces without
+/// being forced to support arbitrary mapping.
+pub trait LoaderMemory: GuestMemory {
+    /// Reserve `len` bytes at `addr` with the given permissions. Backend
+    /// chooses page alignment policy.
+    fn map(&mut self, addr: u64, len: usize, perm: Perm) -> Result<(), MemFault>;
+
+    /// Change permissions on already-mapped memory in `[addr, addr+len)`.
+    fn protect(&mut self, addr: u64, len: usize, perm: Perm) -> Result<(), MemFault>;
+
+    /// Bulk write that bypasses guest permission checks. Used by the
+    /// loader to populate `.text` after mapping pages as `R|X`. The range
+    /// must already be mapped; missing pages fault.
+    fn write_bytes_unchecked(&mut self, addr: u64, src: &[u8]) -> Result<(), MemFault>;
 }

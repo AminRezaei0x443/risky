@@ -144,6 +144,52 @@ fn bench_hello_run_only(c: &mut Criterion) {
     g.finish();
 }
 
+/// Time `Module::from_elf` (parse + symbol table + eager predecode)
+/// — the cost amortized across all instances by the in-memory code cache.
+fn bench_module_load(c: &mut Criterion) {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../elfs/musl_hello/musl_hello");
+    if !path.exists() {
+        eprintln!("skip: musl_hello not built");
+        return;
+    }
+    let bytes = std::fs::read(&path).expect("read");
+    let mut g = c.benchmark_group("module");
+    g.bench_function("musl_hello.load", |b| {
+        b.iter(|| {
+            let module = Module::from_elf(black_box(bytes.clone()), &ModuleConfig::new())
+                .expect("parse");
+            black_box(module);
+        });
+    });
+    g.finish();
+}
+
+/// Demonstrates the multi-instance pattern: load once, instantiate many.
+/// Per-instance cost should be much smaller than the load cost.
+fn bench_instantiate_many(c: &mut Criterion) {
+    let Some(module) = load_module(&elfs_path("arith")) else { return };
+    let mut g = c.benchmark_group("module");
+    g.bench_function("arith.instantiate_only", |b| {
+        b.iter(|| {
+            let rt = Runtime::instantiate(black_box(&module), RuntimeConfig::default())
+                .expect("instantiate");
+            black_box(rt);
+        });
+    });
+    // Snapshot + reset path: snapshot once, restore many times.
+    let rt0 = Runtime::instantiate(&module, RuntimeConfig::default()).unwrap();
+    let snap = rt0.snapshot();
+    g.bench_function("arith.instantiate_from_snapshot", |b| {
+        b.iter(|| {
+            let rt = Runtime::instantiate_from(black_box(&module), black_box(&snap))
+                .expect("instantiate_from");
+            black_box(rt);
+        });
+    });
+    g.finish();
+}
+
 criterion_group!(
     benches,
     bench_loop_int,
@@ -153,5 +199,7 @@ criterion_group!(
     bench_write_throughput,
     bench_musl_hello,
     bench_hello_run_only,
+    bench_module_load,
+    bench_instantiate_many,
 );
 criterion_main!(benches);

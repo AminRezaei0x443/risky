@@ -18,7 +18,7 @@
 //! integration is M4 work (Runtime becoming generic over the backend).
 
 use core::cell::Cell;
-use risky_core::{GuestMemory, MemFault, Perm};
+use risky_core::{GuestMemory, LoaderMemory, MemFault, Perm};
 use std::collections::BTreeMap;
 
 pub const PAGE_BITS: u32 = 12;
@@ -358,6 +358,18 @@ impl GuestMemory for SparsePages {
         let mut buf = [0u8; 4];
         self.read_into(addr, &mut buf, Perm::X)?;
         Ok(u32::from_le_bytes(buf))
+    }
+}
+
+impl LoaderMemory for SparsePages {
+    fn map(&mut self, addr: u64, len: usize, perm: Perm) -> Result<(), MemFault> {
+        Self::map(self, addr, len, perm)
+    }
+    fn protect(&mut self, addr: u64, len: usize, perm: Perm) -> Result<(), MemFault> {
+        Self::protect(self, addr, len, perm)
+    }
+    fn write_bytes_unchecked(&mut self, addr: u64, src: &[u8]) -> Result<(), MemFault> {
+        Self::write_bytes_unchecked(self, addr, src)
     }
 }
 

@@ -2,11 +2,15 @@
 
 use crate::limits::{LimitState, Limits};
 use crate::module::Module;
-use risky_core::{Cpu64, ExitReason, GuestMemory, Perm, Predecoded, StepOutcome, Trap, step, step_with_instr};
+use risky_core::{
+    Cpu64, ExitReason, LoaderMemory, Perm, Predecoded, StepOutcome, Trap, step, step_with_instr,
+};
 use std::sync::Arc;
 use risky_elf::{LoadOptions, load_into};
-use risky_memory::ContigArena;
-use risky_syscall::{LinuxLike, SyscallContext, SyscallHandler, SyscallOutcome, extract_args};
+use risky_memory::{ArenaSnapshot, ContigArena, SparsePages};
+use risky_syscall::{
+    LinuxLike, LinuxLikeSnapshot, SyscallContext, SyscallHandler, SyscallOutcome, extract_args,
+};
 use thiserror::Error;
 
 /// How the run loop terminates.
@@ -71,9 +75,9 @@ impl Default for RuntimeConfig {
     }
 }
 
-pub struct Runtime<H: SyscallHandler = LinuxLike> {
+pub struct Runtime<H: SyscallHandler = LinuxLike, M: LoaderMemory = ContigArena> {
     cpu: Cpu64,
-    mem: ContigArena,
+    mem: M,
     pub syscalls: H,
     cfg: RuntimeConfig,
     tohost_addr: Option<u64>,
@@ -104,8 +108,10 @@ pub enum RuntimeError {
     StackOutOfRange { stack_top: u64, arena_end: u64 },
 }
 
-impl<H: SyscallHandler> Runtime<H> {
-    /// Instantiate a runtime from a parsed module, with a custom syscall handler.
+impl<H: SyscallHandler> Runtime<H, ContigArena> {
+    /// Instantiate a runtime from a parsed module, with a custom syscall
+    /// handler. Always backed by [`ContigArena`]; for SparsePages use
+    /// `instantiate_sparse_with` (M4 still WIP).
     pub fn instantiate_with(
         module: &Module,
         cfg: RuntimeConfig,
@@ -191,7 +197,96 @@ impl<H: SyscallHandler> Runtime<H> {
             predecoded: module.predecoded.clone(),
         })
     }
+}
 
+impl<H: SyscallHandler> Runtime<H, SparsePages> {
+    /// Instantiate a runtime backed by [`SparsePages`] — supports `mmap`
+    /// at arbitrary high guest addresses. Unlike the `ContigArena`
+    /// flavor, this doesn't pre-allocate any host memory; pages appear
+    /// only when the ELF loader / heap layout maps them.
+    pub fn instantiate_sparse_with(
+        module: &Module,
+        cfg: RuntimeConfig,
+        syscalls: H,
+    ) -> Result<Self, RuntimeError> {
+        let mut mem = SparsePages::new();
+        let opts = LoadOptions {
+            page_size: module.page_size,
+            setup_linux_stack: cfg.linux_stack,
+            stack_top: cfg.stack_top,
+            stack_size: cfg.stack_size,
+            argv: cfg.argv.clone(),
+            envp: cfg.envp.clone(),
+            hwcap: cfg.hwcap,
+        };
+        let loaded = load_into(&module.bytes, &mut mem, &opts)?;
+
+        let layout = if cfg.linux_stack {
+            let page = 0x1000u64;
+            let program_break = (loaded.program_break + page - 1) & !(page - 1);
+            let stack_base = cfg.stack_top - cfg.stack_size;
+            let free = stack_base.saturating_sub(program_break);
+            let brk_extent = (free / 4) & !(page - 1);
+            let brk_max = program_break + brk_extent;
+            let mmap_floor = brk_max;
+            let mmap_top = stack_base & !(page - 1);
+            if program_break < stack_base {
+                let len = (stack_base - program_break) as usize;
+                if len > 0 {
+                    mem.map(program_break, len, Perm::RW).map_err(RuntimeError::Mem)?;
+                }
+            }
+            HeapLayout {
+                program_break,
+                brk_max,
+                mmap_floor,
+                mmap_top,
+                stack_base,
+                stack_top: cfg.stack_top,
+            }
+        } else {
+            HeapLayout {
+                program_break: loaded.program_break,
+                brk_max: loaded.program_break,
+                mmap_floor: 0,
+                mmap_top: 0,
+                stack_base: 0,
+                stack_top: 0,
+            }
+        };
+
+        let mut cpu = Cpu64::new();
+        cpu.pc = if module.entry != 0 { module.entry } else { loaded.entry };
+        if cfg.linux_stack {
+            cpu.set_x(2, loaded.initial_sp);
+        }
+        if loaded.initial_tp != 0 {
+            cpu.set_x(4, loaded.initial_tp);
+        }
+
+        let tohost_addr = match cfg.mode {
+            RunMode::TestRunner { tohost_addr } => Some(tohost_addr),
+            RunMode::Userspace => None,
+        };
+
+        Ok(Self {
+            cpu, mem, syscalls, cfg, tohost_addr, layout,
+            predecoded: module.predecoded.clone(),
+        })
+    }
+}
+
+impl Runtime<LinuxLike, SparsePages> {
+    /// SparsePages flavour of [`Runtime::instantiate`] (LinuxLike default).
+    pub fn instantiate_sparse(module: &Module, cfg: RuntimeConfig) -> Result<Self, RuntimeError> {
+        let mut rt = Self::instantiate_sparse_with(module, cfg, LinuxLike::new())?;
+        let l = rt.layout;
+        rt.syscalls.configure(l.program_break, l.brk_max, l.mmap_floor, l.mmap_top);
+        Ok(rt)
+    }
+}
+
+impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     pub fn cpu(&self) -> &Cpu64 {
         &self.cpu
     }
@@ -200,8 +295,12 @@ impl<H: SyscallHandler> Runtime<H> {
         &mut self.cpu
     }
 
-    pub fn mem(&mut self) -> &mut ContigArena {
+    pub fn mem(&mut self) -> &mut M {
         &mut self.mem
+    }
+
+    pub fn limits_mut(&mut self) -> &mut Limits {
+        &mut self.cfg.limits
     }
 
     /// Run using the predecoded fast interpreter.
@@ -375,6 +474,161 @@ impl Runtime<LinuxLike> {
         rt.syscalls.configure(l.program_break, l.brk_max, l.mmap_floor, l.mmap_top);
         Ok(rt)
     }
+
+    /// Instantiate a fresh Runtime starting at a previously captured
+    /// snapshot. The Module supplies the predecoded code + ELF bytes
+    /// (shared via Arc); the snapshot supplies CPU + memory + handler
+    /// state.
+    ///
+    /// Faster than `instantiate(); reset()` because the arena is sized
+    /// to match the snapshot up-front and skips the ELF re-load pass.
+    pub fn instantiate_from(module: &Module, snapshot: &Snapshot) -> Result<Self, RuntimeError> {
+        // Direct construct-from-snapshot — avoids a wasted 64 MiB zero-fill
+        // when the default `ContigArena::new` allocates only to be
+        // overwritten by `restore_from`.
+        let mem = ContigArena::from_snapshot(&snapshot.arena);
+        let mut syscalls = LinuxLike::new();
+        syscalls.restore_from(&snapshot.syscalls);
+        let cfg = RuntimeConfig {
+            mem_base: snapshot.arena.base,
+            mem_size: snapshot.arena.bytes.len(),
+            ..RuntimeConfig::default()
+        };
+        Ok(Self {
+            cpu: snapshot.cpu.clone(),
+            mem,
+            syscalls,
+            cfg,
+            tohost_addr: snapshot.tohost_addr,
+            layout: snapshot.layout,
+            predecoded: module.predecoded.clone(),
+        })
+    }
+
+    /// Capture a snapshot of the runtime: CPU state + arena bytes +
+    /// LinuxLike handler state. The `Module` (predecoded code + ELF
+    /// bytes) is shared via Arc and is not part of the snapshot.
+    ///
+    /// The `vfs` field of the syscall handler is **not** captured (it's
+    /// a `dyn Trait`); see [`LinuxLikeSnapshot`].
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            cpu: self.cpu.clone(),
+            arena: self.mem.snapshot(),
+            syscalls: self.syscalls.snapshot(),
+            tohost_addr: self.tohost_addr,
+            layout: self.layout,
+        }
+    }
+
+    /// Restore from a snapshot taken from a Runtime of the same Module +
+    /// arena geometry. Returns `Err` if the arena base/size don't match.
+    pub fn reset(&mut self, snap: &Snapshot) -> Result<(), RuntimeError> {
+        self.mem.restore_from(&snap.arena).map_err(RuntimeError::Mem)?;
+        self.cpu = snap.cpu.clone();
+        self.tohost_addr = snap.tohost_addr;
+        self.layout = snap.layout;
+        self.syscalls.restore_from(&snap.syscalls);
+        Ok(())
+    }
+
+    /// Call a guest function. Resolves `target` to a PC, places up to 8
+    /// `u64` arguments in `a0..a7` (per the RISC-V calling convention),
+    /// installs [`CALL_RETURN_SENTINEL`] in `ra`, jumps to the target,
+    /// and runs until the guest returns to the sentinel — at which point
+    /// the fetch from the sentinel address faults and we report
+    /// [`CallResult::Returned`].
+    ///
+    /// The Module's symbol table is consulted for [`CallTarget::Symbol`].
+    /// Other exits (exit syscall, trap, limit) surface as their own
+    /// `CallResult` variants.
+    pub fn call(
+        &mut self,
+        module: &Module,
+        target: CallTarget<'_>,
+        args: &[u64],
+    ) -> Result<CallResult, CallError> {
+        let pc = match target {
+            CallTarget::Addr(a) => a,
+            CallTarget::Symbol(name) => module
+                .symbol(name)
+                .ok_or_else(|| CallError::UnknownSymbol(name.to_string()))?,
+        };
+        // Argument registers a0..a7 = x10..x17.
+        for (i, &arg) in args.iter().take(8).enumerate() {
+            self.cpu.set_x(10 + i as u8, arg);
+        }
+        self.cpu.set_x(1, CALL_RETURN_SENTINEL); // ra
+        self.cpu.pc = pc;
+
+        let outcome = self.run();
+        Ok(match outcome {
+            RunOutcome::Trapped(Trap::InstructionFault { pc })
+                if pc == CALL_RETURN_SENTINEL =>
+            {
+                CallResult::Returned {
+                    a0: self.cpu.x(10),
+                    a1: self.cpu.x(11),
+                }
+            }
+            RunOutcome::Trapped(t) => CallResult::Trapped(t),
+            RunOutcome::Exited(c) => CallResult::Exited(c),
+            RunOutcome::LimitReached(s) => CallResult::LimitReached(s),
+            RunOutcome::TestSignal { raw } => CallResult::Trapped(Trap::IllegalInstruction {
+                pc: self.cpu.pc,
+                raw: raw as u32,
+            }),
+        })
+    }
+}
+
+/// Captured Runtime state suitable for restore. Created via
+/// [`Runtime::snapshot`], replayed via [`Runtime::reset`] or
+/// [`Module::instantiate_from`].
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub cpu: Cpu64,
+    pub arena: ArenaSnapshot,
+    pub syscalls: LinuxLikeSnapshot,
+    pub tohost_addr: Option<u64>,
+    pub layout: HeapLayout,
+}
+
+/// Where to enter when calling a guest function via [`Runtime::call`].
+#[derive(Debug, Clone)]
+pub enum CallTarget<'a> {
+    /// Absolute guest PC to jump to.
+    Addr(u64),
+    /// Symbol name; resolved against the [`Module`]'s symbol table.
+    Symbol(&'a str),
+}
+
+/// Magic return-address installed in `ra` for [`Runtime::call`]. The
+/// guest's eventual `ret` lands here and faults on instruction fetch,
+/// which we interpret as a successful function return.
+///
+/// Chosen to be 8-byte aligned and unlikely to overlap any real mapping.
+pub const CALL_RETURN_SENTINEL: u64 = 0xdead_beef_dead_be00;
+
+/// Outcome of [`Runtime::call`].
+#[derive(Debug, Clone)]
+pub enum CallResult {
+    /// Guest returned. `a0`/`a1` carry the return values per the RISC-V
+    /// calling convention.
+    Returned { a0: u64, a1: u64 },
+    /// Guest called `exit` mid-function.
+    Exited(i32),
+    /// Guest tripped a trap we don't translate to a return — illegal
+    /// instr, misaligned, etc.
+    Trapped(Trap),
+    /// Hit a resource limit before returning.
+    LimitReached(&'static str),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CallError {
+    #[error("symbol `{0}` not found in module")]
+    UnknownSymbol(String),
 }
 
 impl From<ExitReason> for RunOutcome {

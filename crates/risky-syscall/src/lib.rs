@@ -115,6 +115,54 @@ impl LinuxLike {
         self
     }
 
+    /// Capture the handler's snapshotable state. `vfs` is **not** included
+    /// (it's `dyn` and may hold non-cloneable resources); embedders that
+    /// need stateful VFS snapshots wrap their VFS in their own snapshot
+    /// scheme outside this struct.
+    pub fn snapshot(&self) -> LinuxLikeSnapshot {
+        LinuxLikeSnapshot {
+            brk_base: self.brk_base,
+            brk_current: self.brk_current,
+            brk_max: self.brk_max,
+            mmap_top: self.mmap_top,
+            mmap_floor: self.mmap_floor,
+            captured_stdout: self.captured_stdout.clone(),
+            captured_stderr: self.captured_stderr.clone(),
+            passthrough_io: self.passthrough_io,
+            unknown_counts: self.unknown_counts.clone(),
+        }
+    }
+
+    /// Restore handler state from a snapshot. Leaves the `vfs` field
+    /// untouched — see [`Self::snapshot`].
+    pub fn restore_from(&mut self, s: &LinuxLikeSnapshot) {
+        self.brk_base = s.brk_base;
+        self.brk_current = s.brk_current;
+        self.brk_max = s.brk_max;
+        self.mmap_top = s.mmap_top;
+        self.mmap_floor = s.mmap_floor;
+        self.captured_stdout.clone_from(&s.captured_stdout);
+        self.captured_stderr.clone_from(&s.captured_stderr);
+        self.passthrough_io = s.passthrough_io;
+        self.unknown_counts.clone_from(&s.unknown_counts);
+    }
+}
+
+/// Captured `LinuxLike` state (excluding the `vfs` field).
+#[derive(Clone, Debug)]
+pub struct LinuxLikeSnapshot {
+    pub brk_base: u64,
+    pub brk_current: u64,
+    pub brk_max: u64,
+    pub mmap_top: u64,
+    pub mmap_floor: u64,
+    pub captured_stdout: Vec<u8>,
+    pub captured_stderr: Vec<u8>,
+    pub passthrough_io: bool,
+    pub unknown_counts: std::collections::BTreeMap<u64, u64>,
+}
+
+impl LinuxLike {
     /// Configure the initial program break and mmap region. Called by the
     /// runtime once the loader has placed `.bss`.
     pub fn configure(&mut self, brk_base: u64, brk_max: u64, mmap_floor: u64, mmap_top: u64) {

@@ -24,12 +24,16 @@ path = "src/write_throughput.rs"
 name = "fib"
 path = "src/fib.rs"
 
+[[bin]]
+name = "callable"
+path = "src/callable.rs"
+
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"
-strip = true
+strip = "debuginfo"
 
 [profile.dev]
 panic = "abort"
