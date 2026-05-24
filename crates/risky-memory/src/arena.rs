@@ -5,6 +5,7 @@
 //! [`MemFault::OutOfBounds`]. Permissions are tracked per region in a sorted
 //! vector keyed by start address.
 
+use core::cell::Cell;
 use risky_core::{GuestMemory, MemFault, Perm};
 
 /// One contiguous region with a single permission set.
@@ -21,6 +22,12 @@ pub struct ContigArena {
     base: u64,
     bytes: Vec<u8>,
     regions: Vec<Region>,
+    /// Index of the most recently matched region, or `u32::MAX` if no
+    /// successful lookup is cached. Tried first on every access — most
+    /// hot loops touch one or two regions, so this turns the per-access
+    /// scan into a single compare on the steady state. Invalidated by
+    /// `map` / `protect` / `unmap`.
+    last_region: Cell<u32>,
 }
 
 impl ContigArena {
@@ -31,7 +38,13 @@ impl ContigArena {
             base,
             bytes: vec![0u8; size],
             regions: Vec::new(),
+            last_region: Cell::new(u32::MAX),
         }
+    }
+
+    #[inline]
+    fn invalidate_cache(&mut self) {
+        self.last_region.set(u32::MAX);
     }
 
     pub fn base(&self) -> u64 {
@@ -69,6 +82,7 @@ impl ContigArena {
         }
         self.regions.push(Region { start: addr, end, perm });
         self.regions.sort_by_key(|r| r.start);
+        self.invalidate_cache();
         Ok(())
     }
 
@@ -79,6 +93,7 @@ impl ContigArena {
         for r in &mut self.regions {
             if r.start == addr && r.end == end {
                 r.perm = perm;
+                self.invalidate_cache();
                 return Ok(());
             }
         }
@@ -119,13 +134,31 @@ impl ContigArena {
 
     #[inline]
     fn region_at(&self, addr: u64) -> Option<&Region> {
-        // Linear scan; M0 maps at most a handful of regions.
-        self.regions.iter().find(|r| addr >= r.start && addr < r.end)
+        // Fast path: try the last-matched region first. Most hot loops
+        // touch a single region per call stream, so this becomes a single
+        // compare + bounds check.
+        let cached = self.last_region.get();
+        if (cached as usize) < self.regions.len() {
+            let r = &self.regions[cached as usize];
+            if addr >= r.start && addr < r.end {
+                return Some(r);
+            }
+        }
+        // Slow path: linear scan over the (small, sorted) region list.
+        for (idx, r) in self.regions.iter().enumerate() {
+            if addr >= r.start && addr < r.end {
+                self.last_region.set(idx as u32);
+                return Some(r);
+            }
+        }
+        None
     }
 
     #[inline]
     fn check_access(&self, addr: u64, len: u64, want: Perm) -> Result<usize, MemFault> {
-        let end = addr.checked_add(len).ok_or(MemFault::OutOfBounds { addr, len })?;
+        let Some(end) = addr.checked_add(len) else {
+            return Err(MemFault::OutOfBounds { addr, len });
+        };
         let Some(r) = self.region_at(addr) else {
             return Err(MemFault::PermissionDenied {
                 addr,
@@ -133,23 +166,13 @@ impl ContigArena {
                 have: Perm::NONE,
             });
         };
-        // Access must fall entirely within a single region (no cross-region
-        // splits in M0).
-        if end > r.end {
-            return Err(MemFault::PermissionDenied {
-                addr,
-                want,
-                have: r.perm,
-            });
+        if end > r.end || !r.perm.contains(want) {
+            return Err(MemFault::PermissionDenied { addr, want, have: r.perm });
         }
-        if !r.perm.contains(want) {
-            return Err(MemFault::PermissionDenied {
-                addr,
-                want,
-                have: r.perm,
-            });
-        }
-        self.offset_of(addr, len)
+        // We've already verified `addr >= base` (region_at saw it inside a
+        // mapped region) and `end <= r.end <= arena_end`. Skip the redundant
+        // bounds re-check in offset_of.
+        Ok((addr - self.base) as usize)
     }
 }
 

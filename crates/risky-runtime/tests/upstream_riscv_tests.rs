@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 
 const ISA_DIR: &str = "../../.local/riscv-tests/isa";
 
+#[derive(Copy, Clone)]
+enum Engine { Ref, Fast }
+
 #[derive(Debug)]
 enum TestResult {
     Pass,
@@ -23,7 +26,7 @@ enum TestResult {
     Skip(String),
 }
 
-fn run_one(elf_path: &Path) -> TestResult {
+fn run_one_with(elf_path: &Path, engine: Engine) -> TestResult {
     let bytes = match fs::read(elf_path) {
         Ok(b) => b,
         Err(e) => return TestResult::Skip(format!("read: {e}")),
@@ -37,7 +40,6 @@ fn run_one(elf_path: &Path) -> TestResult {
     };
 
     let mut cfg = RuntimeConfig::default();
-    // Upstream riscv-tests link at 0x80000000.
     cfg.mem_base = 0x8000_0000;
     cfg.mem_size = 16 * 1024 * 1024;
     cfg.linux_stack = false;
@@ -48,7 +50,11 @@ fn run_one(elf_path: &Path) -> TestResult {
         Ok(r) => r,
         Err(e) => return TestResult::Fail(format!("instantiate: {e}")),
     };
-    match rt.run() {
+    let outcome = match engine {
+        Engine::Ref => rt.run(),
+        Engine::Fast => rt.run_fast(),
+    };
+    match outcome {
         RunOutcome::TestSignal { raw } => {
             if raw == 1 {
                 TestResult::Pass
@@ -61,6 +67,7 @@ fn run_one(elf_path: &Path) -> TestResult {
         RunOutcome::LimitReached(s) => TestResult::Fail(format!("limit: {s}")),
     }
 }
+
 
 fn trap_msg(t: &Trap) -> String {
     match t {
@@ -87,7 +94,7 @@ fn list_corpus(prefix: &str) -> Vec<PathBuf> {
     v
 }
 
-fn run_corpus(label: &str, prefix: &str, skipped: &[&str]) {
+fn run_corpus_with(label: &str, prefix: &str, skipped: &[&str], engine: Engine) {
     let elfs = list_corpus(prefix);
     if elfs.is_empty() {
         eprintln!("skip: no {prefix}* binaries in {ISA_DIR}");
@@ -102,7 +109,7 @@ fn run_corpus(label: &str, prefix: &str, skipped: &[&str]) {
             skip.push(name);
             continue;
         }
-        match run_one(p) {
+        match run_one_with(p, engine) {
             TestResult::Pass => pass += 1,
             TestResult::Fail(r) => fail.push((name, r)),
             TestResult::Skip(r) => skip.push(format!("{name}: {r}")),
@@ -120,6 +127,10 @@ fn run_corpus(label: &str, prefix: &str, skipped: &[&str]) {
         }
     }
     assert!(fail.is_empty(), "{label}: {} test(s) failed", fail.len());
+}
+
+fn run_corpus(label: &str, prefix: &str, skipped: &[&str]) {
+    run_corpus_with(label, prefix, skipped, Engine::Ref);
 }
 
 #[test]
@@ -151,4 +162,32 @@ fn upstream_rv64uf() {
 #[test]
 fn upstream_rv64ud() {
     run_corpus("rv64ud", "rv64ud-p-", &[]);
+}
+
+// ---- same suites, but driven through the M2 fast predecoded interpreter.
+
+#[test]
+fn upstream_rv64ui_fast() {
+    run_corpus_with("rv64ui[fast]", "rv64ui-p-",
+        &["rv64ui-p-ma_data", "rv64ui-p-ma_data.dump"], Engine::Fast);
+}
+#[test]
+fn upstream_rv64um_fast() {
+    run_corpus_with("rv64um[fast]", "rv64um-p-", &[], Engine::Fast);
+}
+#[test]
+fn upstream_rv64ua_fast() {
+    run_corpus_with("rv64ua[fast]", "rv64ua-p-", &[], Engine::Fast);
+}
+#[test]
+fn upstream_rv64uc_fast() {
+    run_corpus_with("rv64uc[fast]", "rv64uc-p-", &[], Engine::Fast);
+}
+#[test]
+fn upstream_rv64uf_fast() {
+    run_corpus_with("rv64uf[fast]", "rv64uf-p-", &[], Engine::Fast);
+}
+#[test]
+fn upstream_rv64ud_fast() {
+    run_corpus_with("rv64ud[fast]", "rv64ud-p-", &[], Engine::Fast);
 }

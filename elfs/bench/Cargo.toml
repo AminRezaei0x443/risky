@@ -1,0 +1,35 @@
+[package]
+name = "risky-bench"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "loop_int"
+path = "src/loop_int.rs"
+
+[[bin]]
+name = "loop_branch"
+path = "src/loop_branch.rs"
+
+[[bin]]
+name = "memcpy"
+path = "src/memcpy.rs"
+
+[[bin]]
+name = "write_throughput"
+path = "src/write_throughput.rs"
+
+[[bin]]
+name = "fib"
+path = "src/fib.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+panic = "abort"

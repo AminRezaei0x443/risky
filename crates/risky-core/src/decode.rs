@@ -209,6 +209,23 @@ pub enum Instr {
     FleD { rd: u8, rs1: u8, rs2: u8 },
     FclassD { rd: u8, rs1: u8 },
 
+    // ---- M2 macro-op fusion. Each variant covers a fixed-length pair of
+    // original instructions; the predecoder marks the slot with `length`
+    // equal to the sum of the original lengths (typically 8). If a branch
+    // targets the second of the pair directly, that slot still holds the
+    // original Instr so semantics stay correct.
+    //
+    // FusedAuipcAddi: rd = pc + imm  (`auipc rd, immA; addi rd, rd, immB`)
+    FusedAuipcAddi { rd: u8, imm: i64 },
+    // FusedLuiAddi:   rd = imm       (`lui rd, immA; addi rd, rd, immB`)
+    FusedLuiAddi { rd: u8, imm: i64 },
+    // FusedAuipcJalr: jump to (pc + imm), link next-after-pair into rd
+    FusedAuipcJalr { rd: u8, imm: i64 },
+    // FusedZext32:    rd = rs1 & 0xffffffff (`slli rd, rs1, 32; srli rd, rd, 32`)
+    FusedZext32 { rd: u8, rs1: u8 },
+    // FusedSext32:    rd = sext32(rs1 as u32)  (`slli rd, rs1, 32; srai rd, rd, 32`)
+    FusedSext32 { rd: u8, rs1: u8 },
+
     Illegal,
 }
 

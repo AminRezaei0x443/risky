@@ -8,6 +8,7 @@
 use crate::cpu::{Cpu64, Reservation};
 use crate::decode::{Instr, decode};
 use crate::mem::{GuestMemory, MemFault};
+use crate::predecode::Predecoded;
 use crate::rvc::decompress;
 use crate::trap::Trap;
 
@@ -18,6 +19,38 @@ pub enum StepOutcome {
     Ok,
     /// Architectural trap. CPU PC points at the trapping instruction.
     Trapped(Trap),
+}
+
+/// Step one instruction using the predecoded slot table. Falls back to
+/// [`step`] (full fetch + decode) if the PC is outside any predecoded
+/// region — useful for guest-modified pages once SMC is allowed.
+#[inline]
+pub fn step_fast<M: GuestMemory>(
+    cpu: &mut Cpu64,
+    mem: &mut M,
+    pre: &Predecoded,
+) -> StepOutcome {
+    let pc = cpu.pc;
+    if let Some(slot) = pre.slot(pc) {
+        step_with_instr(cpu, mem, pc, slot.instr, u64::from(slot.length))
+    } else {
+        step(cpu, mem)
+    }
+}
+
+/// Execute an already-decoded instruction. The `length` parameter (2 or 4)
+/// is the PC-advance for fall-through; control-flow ops override it.
+/// `raw` is only consulted on `Illegal` traps — pass 0 from predecoded
+/// callers since the original bytes have been discarded.
+#[inline]
+pub fn step_with_instr<M: GuestMemory>(
+    cpu: &mut Cpu64,
+    mem: &mut M,
+    pc: u64,
+    instr: Instr,
+    length: u64,
+) -> StepOutcome {
+    execute(cpu, mem, pc, 0, instr, length)
 }
 
 /// Step one instruction (RV64I, optionally RVC compressed).
@@ -523,6 +556,28 @@ fn execute<M: GuestMemory>(
             next_pc = sepc;
         }
         Instr::Wfi => {} // no-op
+
+        // ---- M2 macro-op fusions (length = 8 → next_pc skips the pair)
+        Instr::FusedAuipcAddi { rd, imm } => {
+            cpu.set_x(rd, pc.wrapping_add(imm as u64));
+        }
+        Instr::FusedLuiAddi { rd, imm } => {
+            cpu.set_x(rd, imm as u64);
+        }
+        Instr::FusedAuipcJalr { rd, imm } => {
+            // Link register holds the address after the pair (pc + 8).
+            cpu.set_x(rd, next_pc);
+            next_pc = pc.wrapping_add(imm as u64) & !1u64;
+            if next_pc & 0x1 != 0 {
+                return StepOutcome::Trapped(Trap::MisalignedFetch { pc: next_pc });
+            }
+        }
+        Instr::FusedZext32 { rd, rs1 } => {
+            cpu.set_x(rd, cpu.x(rs1) & 0xffff_ffff);
+        }
+        Instr::FusedSext32 { rd, rs1 } => {
+            cpu.set_x(rd, (cpu.x(rs1) as u32) as i32 as i64 as u64);
+        }
 
         // ---------------- F / D extensions ----------------
         //

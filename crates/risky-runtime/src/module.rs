@@ -1,6 +1,7 @@
 //! Immutable, parsed program. M0 stores the ELF bytes and metadata; future
 //! milestones add predecoded ops, basic-block tables, and code caches.
 
+use risky_core::{Predecoded, PredecodedRegion};
 use risky_elf::Elf64;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -24,6 +25,9 @@ pub struct Module {
     pub(crate) entry: u64,
     pub(crate) symbols: BTreeMap<String, u64>,
     pub(crate) page_size: u64,
+    /// Predecoded executable regions — slot per 2-byte half-word.
+    /// Shared via Arc across Runtime instances of the same Module.
+    pub(crate) predecoded: Arc<Predecoded>,
 }
 
 #[derive(Debug, Error)]
@@ -39,7 +43,36 @@ impl Module {
         let entry = elf.e_entry;
         let symbols = elf.symbols()?;
         let page_size = if cfg.page_size == 0 { 0x1000 } else { cfg.page_size };
-        Ok(Self { bytes, entry, symbols, page_size })
+
+        // Eager-predecode every executable PT_LOAD into a slot table.
+        // Lookup is O(1) within a region given a PC.
+        let mut predecoded = Predecoded::new();
+        for ph in elf.program_headers()? {
+            const PT_LOAD: u32 = 1;
+            const PF_X: u32 = 1;
+            if ph.p_type != PT_LOAD || (ph.p_flags & PF_X) == 0 || ph.p_filesz == 0 {
+                continue;
+            }
+            let off = ph.p_offset as usize;
+            let end = off + ph.p_filesz as usize;
+            if end > bytes.len() {
+                continue;
+            }
+            // Round filesz down to even so the predecoder sees whole half-words.
+            let even_end = end & !1;
+            predecoded.push_region(PredecodedRegion::from_bytes(
+                ph.p_vaddr,
+                &bytes[off..even_end],
+            ));
+        }
+
+        Ok(Self {
+            bytes,
+            entry,
+            symbols,
+            page_size,
+            predecoded: Arc::new(predecoded),
+        })
     }
 
     pub fn entry(&self) -> u64 {

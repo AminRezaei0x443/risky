@@ -2,7 +2,8 @@
 
 use crate::limits::{LimitState, Limits};
 use crate::module::Module;
-use risky_core::{Cpu64, ExitReason, GuestMemory, Perm, StepOutcome, Trap, step};
+use risky_core::{Cpu64, ExitReason, GuestMemory, Perm, Predecoded, StepOutcome, Trap, step, step_with_instr};
+use std::sync::Arc;
 use risky_elf::{LoadOptions, load_into};
 use risky_memory::ContigArena;
 use risky_syscall::{LinuxLike, SyscallContext, SyscallHandler, SyscallOutcome, extract_args};
@@ -78,6 +79,8 @@ pub struct Runtime<H: SyscallHandler = LinuxLike> {
     tohost_addr: Option<u64>,
     /// Heap region layout for the LinuxLike handler. Computed once at load.
     pub layout: HeapLayout,
+    /// Shared predecoded ops; cloned cheaply (Arc) per instance.
+    predecoded: Arc<Predecoded>,
 }
 
 /// Where the heap, mmap region, and stack live in the arena.
@@ -178,7 +181,15 @@ impl<H: SyscallHandler> Runtime<H> {
             RunMode::Userspace => None,
         };
 
-        Ok(Self { cpu, mem, syscalls, cfg, tohost_addr, layout })
+        Ok(Self {
+            cpu,
+            mem,
+            syscalls,
+            cfg,
+            tohost_addr,
+            layout,
+            predecoded: module.predecoded.clone(),
+        })
     }
 
     pub fn cpu(&self) -> &Cpu64 {
@@ -191,6 +202,99 @@ impl<H: SyscallHandler> Runtime<H> {
 
     pub fn mem(&mut self) -> &mut ContigArena {
         &mut self.mem
+    }
+
+    /// Run using the predecoded fast interpreter.
+    ///
+    /// Semantics are identical to [`run`]; the only difference is the
+    /// hot-path uses pre-decoded `Instr` slots and amortizes the limit /
+    /// `tohost` checks across batches of `BATCH` retired instructions.
+    /// Falls back to per-instruction `step_fast` (and ultimately `step`)
+    /// when PC enters a non-predecoded region.
+    pub fn run_fast(&mut self) -> RunOutcome {
+        // Batch size for amortizing the outer-loop limit + tohost checks.
+        // Tradeoff: larger = less overhead but coarser limit precision.
+        // 256 retired insts is well below any realistic per-step deadline
+        // budget (~µs at MIPS rates) and adds <1% overhead to small loops.
+        const BATCH: u64 = 256;
+
+        let mut state = LimitState::new();
+        let pre = self.predecoded.clone();
+        let has_tohost = self.tohost_addr.is_some();
+        loop {
+            if let Some(name) = state.check(&self.cfg.limits) {
+                self.cpu.instret = state.retired;
+                return RunOutcome::LimitReached(name);
+            }
+            if has_tohost
+                && let Some(addr) = self.tohost_addr
+                && let Ok(v) = self.mem.read_u64(addr)
+                && v != 0
+            {
+                self.cpu.instret = state.retired;
+                return RunOutcome::TestSignal { raw: v };
+            }
+
+            // Inner batch: run up to BATCH instructions without rechecking
+            // limits or tohost.
+            let batch_end = state.retired + BATCH;
+            let outcome = loop {
+                if state.retired >= batch_end {
+                    break StepOutcome::Ok;
+                }
+                let pc = self.cpu.pc;
+                let outcome = if let Some(slot) = pre.slot(pc) {
+                    step_with_instr(&mut self.cpu, &mut self.mem, pc, slot.instr, u64::from(slot.length))
+                } else {
+                    step(&mut self.cpu, &mut self.mem)
+                };
+                match outcome {
+                    StepOutcome::Ok => state.retired += 1,
+                    other => break other,
+                }
+            };
+
+            match outcome {
+                StepOutcome::Ok => {} // batch exhausted, loop
+                StepOutcome::Trapped(Trap::EnvCall { pc: epc }) => {
+                    self.cpu.reservation = None;
+                    match self.cfg.mode {
+                        RunMode::TestRunner { .. } => {
+                            self.cpu.write_csr(0x341, epc);
+                            self.cpu.write_csr(0x342, 11);
+                            self.cpu.write_csr(0x343, 0);
+                            let mtvec = self.cpu.read_csr(0x305);
+                            self.cpu.pc = mtvec & !0x3u64;
+                            state.retired += 1;
+                        }
+                        RunMode::Userspace => {
+                            state.syscalls += 1;
+                            let (nr, args) = extract_args(&self.cpu);
+                            let ctx = SyscallContext {
+                                cpu: &mut self.cpu,
+                                mem: &mut self.mem,
+                                nr,
+                                args,
+                            };
+                            match self.syscalls.dispatch(ctx) {
+                                SyscallOutcome::Continue => {
+                                    self.cpu.pc = self.cpu.pc.wrapping_add(4);
+                                    state.retired += 1;
+                                }
+                                SyscallOutcome::Exit(code) => {
+                                    self.cpu.instret = state.retired;
+                                    return RunOutcome::Exited(code);
+                                }
+                            }
+                        }
+                    }
+                }
+                StepOutcome::Trapped(t) => {
+                    self.cpu.instret = state.retired;
+                    return RunOutcome::Trapped(t);
+                }
+            }
+        }
     }
 
     /// Run until exit, trap, limit, or test signal.

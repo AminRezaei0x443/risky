@@ -1,0 +1,157 @@
+//! Benchmarks driving the prebuilt RV64 ELFs in `elfs/`.
+//!
+//! Each bench loads the ELF once (parses + builds Module), then in the
+//! hot loop instantiates a fresh Runtime and runs to completion. This
+//! mirrors the realistic embedding pattern: amortize parsing, measure the
+//! per-invocation execute cost.
+//!
+//! Run: `cargo bench -p risky-runtime`.
+//!
+//! Each fixture also reports a *throughput* derived from the retired
+//! instruction count, making the absolute hardware ms numbers easier to
+//! reason about (e.g. "MIPS").
+
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use risky_runtime::{Module, ModuleConfig, Runtime, RuntimeConfig};
+use std::hint::black_box;
+use std::path::PathBuf;
+
+fn fixture_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../elfs/bench/target/riscv64imac-unknown-none-elf/release")
+        .join(name)
+}
+
+fn elfs_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../elfs")
+        .join(name)
+        .join("target/riscv64imac-unknown-none-elf/release")
+        .join(name)
+}
+
+fn load_module(path: &PathBuf) -> Option<Module> {
+    if !path.exists() {
+        eprintln!("skip: {path:?} not built (run ./elfs/build.sh && cargo build --release \
+            --manifest-path elfs/bench/Cargo.toml)");
+        return None;
+    }
+    let bytes = std::fs::read(path).expect("read elf");
+    Some(Module::from_elf(bytes, &ModuleConfig::new()).expect("parse elf"))
+}
+
+/// Run once to learn how many instructions a given fixture retires —
+/// needed for throughput reporting.
+fn measure_instret(module: &Module) -> u64 {
+    let mut rt = Runtime::instantiate(module, RuntimeConfig::default()).expect("instantiate");
+    rt.syscalls.passthrough_io = false;
+    let _ = rt.run();
+    rt.cpu().instret
+}
+
+/// Bench one fixture under both the reference and the fast interpreter,
+/// reporting throughput in instructions/sec.
+fn bench_fixture(c: &mut Criterion, name: &str, group: &str, path: PathBuf) {
+    let Some(module) = load_module(&path) else { return };
+    let instret = measure_instret(&module);
+    let mut g = c.benchmark_group(group);
+    g.throughput(Throughput::Elements(instret));
+    g.bench_function(format!("{name}.ref"), |b| {
+        b.iter(|| {
+            let mut rt = Runtime::instantiate(black_box(&module), RuntimeConfig::default())
+                .expect("instantiate");
+            rt.syscalls.passthrough_io = false;
+            black_box(rt.run());
+        });
+    });
+    g.bench_function(format!("{name}.fast"), |b| {
+        b.iter(|| {
+            let mut rt = Runtime::instantiate(black_box(&module), RuntimeConfig::default())
+                .expect("instantiate");
+            rt.syscalls.passthrough_io = false;
+            black_box(rt.run_fast());
+        });
+    });
+    g.finish();
+}
+
+fn bench_loop_int(c: &mut Criterion) {
+    bench_fixture(c, "loop_int", "interp", fixture_path("loop_int"));
+}
+fn bench_loop_branch(c: &mut Criterion) {
+    bench_fixture(c, "loop_branch", "interp", fixture_path("loop_branch"));
+}
+fn bench_memcpy(c: &mut Criterion) {
+    bench_fixture(c, "memcpy_1mib", "interp", fixture_path("memcpy"));
+}
+fn bench_write_throughput(c: &mut Criterion) {
+    bench_fixture(c, "write_1byte_x10k", "syscall", fixture_path("write_throughput"));
+}
+fn bench_fib(c: &mut Criterion) {
+    bench_fixture(c, "fib28", "interp", fixture_path("fib"));
+}
+
+/// End-to-end musl "hello-world": parse, load, instantiate, run to exit.
+/// Measures the full one-shot pipeline.
+fn bench_musl_hello(c: &mut Criterion) {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../elfs/musl_hello/musl_hello");
+    if !path.exists() {
+        eprintln!("skip: {path:?} not built");
+        return;
+    }
+    let bytes = std::fs::read(&path).expect("read");
+    let mut g = c.benchmark_group("one_shot");
+    g.bench_function("musl_hello_world.ref", |b| {
+        b.iter(|| {
+            let module = Module::from_elf(black_box(bytes.clone()), &ModuleConfig::new()).unwrap();
+            let mut rt = Runtime::instantiate(&module, RuntimeConfig::default()).unwrap();
+            rt.syscalls.passthrough_io = false;
+            black_box(rt.run());
+        });
+    });
+    g.bench_function("musl_hello_world.fast", |b| {
+        b.iter(|| {
+            let module = Module::from_elf(black_box(bytes.clone()), &ModuleConfig::new()).unwrap();
+            let mut rt = Runtime::instantiate(&module, RuntimeConfig::default()).unwrap();
+            rt.syscalls.passthrough_io = false;
+            black_box(rt.run_fast());
+        });
+    });
+    g.finish();
+}
+
+/// Hello-world but skip parsing — measure pure instantiate + run.
+fn bench_hello_run_only(c: &mut Criterion) {
+    let Some(module) = load_module(&elfs_path("hello")) else { return };
+    let mut g = c.benchmark_group("instance");
+    g.bench_function("hello_run_only.ref", |b| {
+        b.iter(|| {
+            let mut rt = Runtime::instantiate(black_box(&module), RuntimeConfig::default())
+                .expect("instantiate");
+            rt.syscalls.passthrough_io = false;
+            black_box(rt.run());
+        });
+    });
+    g.bench_function("hello_run_only.fast", |b| {
+        b.iter(|| {
+            let mut rt = Runtime::instantiate(black_box(&module), RuntimeConfig::default())
+                .expect("instantiate");
+            rt.syscalls.passthrough_io = false;
+            black_box(rt.run_fast());
+        });
+    });
+    g.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_loop_int,
+    bench_loop_branch,
+    bench_memcpy,
+    bench_fib,
+    bench_write_throughput,
+    bench_musl_hello,
+    bench_hello_run_only,
+);
+criterion_main!(benches);

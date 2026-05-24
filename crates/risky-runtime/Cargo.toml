@@ -16,3 +16,10 @@ risky-memory.workspace = true
 risky-elf.workspace = true
 risky-syscall.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "elfs"
+harness = false
