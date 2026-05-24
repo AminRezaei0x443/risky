@@ -1,0 +1,15 @@
+[package]
+name = "risky-memory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Guest memory backends: ContigArena (and SparsePages later)."
+
+[lints]
+workspace = true
+
+[dependencies]
+risky-core.workspace = true
+thiserror.workspace = true

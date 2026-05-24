@@ -1,0 +1,16 @@
+[package]
+name = "risky-elf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "ELF64 RISC-V loader with stack and auxv setup."
+
+[lints]
+workspace = true
+
+[dependencies]
+risky-core.workspace = true
+risky-memory.workspace = true
+thiserror.workspace = true

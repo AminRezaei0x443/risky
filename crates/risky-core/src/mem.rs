@@ -1,0 +1,55 @@
+//! Guest memory contract.
+//!
+//! M0 is intentionally narrow: typed integer reads/writes and instruction
+//! fetch. The full trait (slices, map/unmap/protect, snapshot) lands with
+//! the syscall layer and sparse-pages backend.
+
+/// Permission bits.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Perm(pub u8);
+
+impl Perm {
+    pub const R: Perm = Perm(0b001);
+    pub const W: Perm = Perm(0b010);
+    pub const X: Perm = Perm(0b100);
+    pub const RW: Perm = Perm(0b011);
+    pub const RX: Perm = Perm(0b101);
+    pub const RWX: Perm = Perm(0b111);
+    pub const NONE: Perm = Perm(0);
+
+    #[inline]
+    pub const fn contains(self, other: Perm) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+/// Memory access fault. The interpreter promotes these into [`crate::Trap`]
+/// values with PC attached.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MemFault {
+    OutOfBounds { addr: u64, len: u64 },
+    PermissionDenied { addr: u64, want: Perm, have: Perm },
+    Misaligned { addr: u64, len: u64 },
+}
+
+/// The interpreter speaks this trait. v0 backends: `ContigArena` (in
+/// `risky-memory`). Future: `SparsePages`.
+///
+/// Integer reads/writes are little-endian (RISC-V). Misaligned access is a
+/// backend decision; the M0 `ContigArena` rejects it as `Misaligned`.
+pub trait GuestMemory {
+    /// Read a byte. Requires `R` permission.
+    fn read_u8(&self, addr: u64) -> Result<u8, MemFault>;
+    fn read_u16(&self, addr: u64) -> Result<u16, MemFault>;
+    fn read_u32(&self, addr: u64) -> Result<u32, MemFault>;
+    fn read_u64(&self, addr: u64) -> Result<u64, MemFault>;
+
+    fn write_u8(&mut self, addr: u64, val: u8) -> Result<(), MemFault>;
+    fn write_u16(&mut self, addr: u64, val: u16) -> Result<(), MemFault>;
+    fn write_u32(&mut self, addr: u64, val: u32) -> Result<(), MemFault>;
+    fn write_u64(&mut self, addr: u64, val: u64) -> Result<(), MemFault>;
+
+    /// Instruction fetch. Requires `X` permission. Always a 32-bit word in v0
+    /// (no `C` yet).
+    fn fetch_u32(&self, addr: u64) -> Result<u32, MemFault>;
+}

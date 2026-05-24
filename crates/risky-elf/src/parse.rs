@@ -1,0 +1,244 @@
+//! Zero-dependency ELF64 little-endian parser. Only what the loader needs.
+
+use std::collections::BTreeMap;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ElfError {
+    #[error("file too short for ELF header")]
+    Truncated,
+    #[error("not an ELF file (bad magic)")]
+    BadMagic,
+    #[error("expected ELFCLASS64, got class {0}")]
+    NotElf64(u8),
+    #[error("expected ELFDATA2LSB (little-endian), got data {0}")]
+    NotLittleEndian(u8),
+    #[error("expected EM_RISCV (243), got machine {0}")]
+    NotRiscV(u16),
+    #[error("expected ET_EXEC or ET_DYN, got type {0}")]
+    UnsupportedType(u16),
+    #[error("program header table out of range")]
+    BadPhdr,
+    #[error("section header table out of range")]
+    BadShdr,
+    #[error("section {0} out of range")]
+    SectionOutOfRange(u16),
+    #[error("symbol table malformed")]
+    BadSymtab,
+}
+
+pub(crate) const ET_EXEC: u16 = 2;
+pub(crate) const ET_DYN: u16 = 3;
+pub(crate) const EM_RISCV: u16 = 243;
+
+pub(crate) const PT_LOAD: u32 = 1;
+
+pub(crate) const PF_X: u32 = 1;
+pub(crate) const PF_W: u32 = 2;
+pub(crate) const PF_R: u32 = 4;
+
+pub(crate) const SHT_SYMTAB: u32 = 2;
+pub(crate) const SHT_STRTAB: u32 = 3;
+
+#[derive(Clone, Debug)]
+pub struct Elf64<'a> {
+    pub bytes: &'a [u8],
+    pub e_type: u16,
+    pub e_entry: u64,
+    pub e_phoff: u64,
+    pub e_phentsize: u16,
+    pub e_phnum: u16,
+    pub e_shoff: u64,
+    pub e_shentsize: u16,
+    pub e_shnum: u16,
+    pub e_shstrndx: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ProgramHeader {
+    pub p_type: u32,
+    pub p_flags: u32,
+    pub p_offset: u64,
+    pub p_vaddr: u64,
+    pub p_filesz: u64,
+    pub p_memsz: u64,
+    pub p_align: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SectionHeader {
+    pub sh_name: u32,
+    pub sh_type: u32,
+    pub sh_flags: u64,
+    pub sh_addr: u64,
+    pub sh_offset: u64,
+    pub sh_size: u64,
+    pub sh_link: u32,
+    pub sh_entsize: u64,
+}
+
+impl<'a> Elf64<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, ElfError> {
+        if bytes.len() < 64 {
+            return Err(ElfError::Truncated);
+        }
+        if &bytes[0..4] != b"\x7fELF" {
+            return Err(ElfError::BadMagic);
+        }
+        let class = bytes[4];
+        if class != 2 {
+            return Err(ElfError::NotElf64(class));
+        }
+        let data = bytes[5];
+        if data != 1 {
+            return Err(ElfError::NotLittleEndian(data));
+        }
+        let e_type = u16(bytes, 0x10);
+        let e_machine = u16(bytes, 0x12);
+        if e_machine != EM_RISCV {
+            return Err(ElfError::NotRiscV(e_machine));
+        }
+        if e_type != ET_EXEC && e_type != ET_DYN {
+            return Err(ElfError::UnsupportedType(e_type));
+        }
+        Ok(Self {
+            bytes,
+            e_type,
+            e_entry: u64(bytes, 0x18),
+            e_phoff: u64(bytes, 0x20),
+            e_shoff: u64(bytes, 0x28),
+            e_phentsize: u16(bytes, 0x36),
+            e_phnum: u16(bytes, 0x38),
+            e_shentsize: u16(bytes, 0x3a),
+            e_shnum: u16(bytes, 0x3c),
+            e_shstrndx: u16(bytes, 0x3e),
+        })
+    }
+
+    pub fn program_headers(&self) -> Result<Vec<ProgramHeader>, ElfError> {
+        let off = self.e_phoff as usize;
+        let entsz = self.e_phentsize as usize;
+        let num = self.e_phnum as usize;
+        let total = entsz.checked_mul(num).ok_or(ElfError::BadPhdr)?;
+        if off.checked_add(total).ok_or(ElfError::BadPhdr)? > self.bytes.len() {
+            return Err(ElfError::BadPhdr);
+        }
+        let mut out = Vec::with_capacity(num);
+        for i in 0..num {
+            let base = off + i * entsz;
+            out.push(ProgramHeader {
+                p_type: u32(self.bytes, base),
+                p_flags: u32(self.bytes, base + 4),
+                p_offset: u64(self.bytes, base + 8),
+                p_vaddr: u64(self.bytes, base + 0x10),
+                p_filesz: u64(self.bytes, base + 0x20),
+                p_memsz: u64(self.bytes, base + 0x28),
+                p_align: u64(self.bytes, base + 0x30),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn section_headers(&self) -> Result<Vec<SectionHeader>, ElfError> {
+        if self.e_shnum == 0 {
+            return Ok(Vec::new());
+        }
+        let off = self.e_shoff as usize;
+        let entsz = self.e_shentsize as usize;
+        let num = self.e_shnum as usize;
+        let total = entsz.checked_mul(num).ok_or(ElfError::BadShdr)?;
+        if off.checked_add(total).ok_or(ElfError::BadShdr)? > self.bytes.len() {
+            return Err(ElfError::BadShdr);
+        }
+        let mut out = Vec::with_capacity(num);
+        for i in 0..num {
+            let base = off + i * entsz;
+            out.push(SectionHeader {
+                sh_name: u32(self.bytes, base),
+                sh_type: u32(self.bytes, base + 4),
+                sh_flags: u64(self.bytes, base + 8),
+                sh_addr: u64(self.bytes, base + 0x10),
+                sh_offset: u64(self.bytes, base + 0x18),
+                sh_size: u64(self.bytes, base + 0x20),
+                sh_link: u32(self.bytes, base + 0x28),
+                sh_entsize: u64(self.bytes, base + 0x38),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Collect global/local symbols from any `SHT_SYMTAB` (typically just
+    /// `.symtab`). Returns name -> value (guest virtual address).
+    pub fn symbols(&self) -> Result<BTreeMap<String, u64>, ElfError> {
+        let mut out = BTreeMap::new();
+        let shdrs = self.section_headers()?;
+        for sh in &shdrs {
+            if sh.sh_type != SHT_SYMTAB {
+                continue;
+            }
+            let strtab_idx = sh.sh_link as usize;
+            let strtab = shdrs.get(strtab_idx).ok_or(ElfError::BadSymtab)?;
+            if strtab.sh_type != SHT_STRTAB {
+                return Err(ElfError::BadSymtab);
+            }
+            let strtab_off = strtab.sh_offset as usize;
+            let strtab_end = strtab_off
+                .checked_add(strtab.sh_size as usize)
+                .ok_or(ElfError::BadSymtab)?;
+            if strtab_end > self.bytes.len() {
+                return Err(ElfError::BadSymtab);
+            }
+            let strbytes = &self.bytes[strtab_off..strtab_end];
+
+            let entsz = sh.sh_entsize as usize;
+            if entsz < 24 {
+                return Err(ElfError::BadSymtab);
+            }
+            let sym_off = sh.sh_offset as usize;
+            let sym_end = sym_off
+                .checked_add(sh.sh_size as usize)
+                .ok_or(ElfError::BadSymtab)?;
+            if sym_end > self.bytes.len() {
+                return Err(ElfError::BadSymtab);
+            }
+            let mut p = sym_off;
+            while p + entsz <= sym_end {
+                let st_name = u32(self.bytes, p);
+                let st_value = u64(self.bytes, p + 8);
+                let st_size = u64(self.bytes, p + 0x10);
+                let st_shndx = u16(self.bytes, p + 6);
+                let _ = (st_size, st_shndx); // surfaced when needed
+                if st_name != 0 {
+                    if let Some(name) = cstr(strbytes, st_name as usize) {
+                        out.insert(name.to_string(), st_value);
+                    }
+                }
+                p += entsz;
+            }
+        }
+        Ok(out)
+    }
+}
+
+// ---- little-endian readers
+
+#[inline]
+fn u16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes(b[off..off + 2].try_into().unwrap())
+}
+#[inline]
+fn u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+}
+#[inline]
+fn u64(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
+}
+
+fn cstr(b: &[u8], off: usize) -> Option<&str> {
+    if off >= b.len() {
+        return None;
+    }
+    let end = b[off..].iter().position(|&c| c == 0)? + off;
+    std::str::from_utf8(&b[off..end]).ok()
+}

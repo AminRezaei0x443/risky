@@ -1,0 +1,18 @@
+[package]
+name = "risky-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Module, Runtime, builder, limits, snapshots."
+
+[lints]
+workspace = true
+
+[dependencies]
+risky-core.workspace = true
+risky-memory.workspace = true
+risky-elf.workspace = true
+risky-syscall.workspace = true
+thiserror.workspace = true

@@ -1,7 +1,17 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <module type="EMPTY_MODULE" version="4">
   <component name="NewModuleRootManager">
-    <content url="file://$MODULE_DIR$" />
+    <content url="file://$MODULE_DIR$">
+      <sourceFolder url="file://$MODULE_DIR$/crates/risky-cli/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/risky-core/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/risky-core/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/risky-elf/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/risky-memory/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/risky-runtime/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/risky-runtime/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/risky-syscall/src" isTestSource="false" />
+      <excludeFolder url="file://$MODULE_DIR$/target" />
+    </content>
     <orderEntry type="inheritedJdk" />
     <orderEntry type="sourceFolder" forTests="false" />
   </component>

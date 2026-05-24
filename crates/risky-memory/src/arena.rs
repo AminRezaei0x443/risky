@@ -1,0 +1,284 @@
+//! Contiguous-arena memory backend.
+//!
+//! Guest addresses are absolute. A single `Vec<u8>` backs a configurable
+//! window `[base, base + size)`; addresses outside fault as
+//! [`MemFault::OutOfBounds`]. Permissions are tracked per region in a sorted
+//! vector keyed by start address.
+
+use risky_core::{GuestMemory, MemFault, Perm};
+
+/// One contiguous region with a single permission set.
+#[derive(Clone, Debug)]
+struct Region {
+    start: u64,
+    end: u64, // exclusive
+    perm: Perm,
+}
+
+/// Contiguous-arena guest memory.
+#[derive(Debug)]
+pub struct ContigArena {
+    base: u64,
+    bytes: Vec<u8>,
+    regions: Vec<Region>,
+}
+
+impl ContigArena {
+    /// Create an empty arena with `size` bytes spanning `[base, base+size)`.
+    /// No regions are mapped initially.
+    pub fn new(base: u64, size: usize) -> Self {
+        Self {
+            base,
+            bytes: vec![0u8; size],
+            regions: Vec::new(),
+        }
+    }
+
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
+    pub fn end(&self) -> u64 {
+        self.base + self.bytes.len() as u64
+    }
+
+    pub fn size(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Map a region with the given permissions. Overlapping a previously
+    /// mapped region is rejected. Returns `Err` if the range is out of
+    /// arena bounds.
+    pub fn map(&mut self, addr: u64, len: usize, perm: Perm) -> Result<(), MemFault> {
+        let end = addr.checked_add(len as u64).ok_or(MemFault::OutOfBounds {
+            addr,
+            len: len as u64,
+        })?;
+        if addr < self.base || end > self.end() {
+            return Err(MemFault::OutOfBounds { addr, len: len as u64 });
+        }
+        for r in &self.regions {
+            let overlap = addr < r.end && r.start < end;
+            if overlap {
+                return Err(MemFault::PermissionDenied {
+                    addr,
+                    want: perm,
+                    have: r.perm,
+                });
+            }
+        }
+        self.regions.push(Region { start: addr, end, perm });
+        self.regions.sort_by_key(|r| r.start);
+        Ok(())
+    }
+
+    /// Change permissions on a previously mapped exact range. M0 keeps this
+    /// strict — partial overlap is rejected.
+    pub fn protect(&mut self, addr: u64, len: usize, perm: Perm) -> Result<(), MemFault> {
+        let end = addr.wrapping_add(len as u64);
+        for r in &mut self.regions {
+            if r.start == addr && r.end == end {
+                r.perm = perm;
+                return Ok(());
+            }
+        }
+        Err(MemFault::OutOfBounds { addr, len: len as u64 })
+    }
+
+    /// Direct host-side write into a mapped region (e.g. for loaders that
+    /// populate `.text` before the guest runs). Bypasses guest permission
+    /// checks but still bounds-checks against the arena.
+    pub fn write_bytes_unchecked(&mut self, addr: u64, src: &[u8]) -> Result<(), MemFault> {
+        let off = self.offset_of(addr, src.len() as u64)?;
+        self.bytes[off..off + src.len()].copy_from_slice(src);
+        Ok(())
+    }
+
+    /// Direct host-side read from the arena. Bypasses guest permission
+    /// checks.
+    pub fn read_bytes_unchecked(&self, addr: u64, len: usize) -> Result<&[u8], MemFault> {
+        let off = self.offset_of(addr, len as u64)?;
+        Ok(&self.bytes[off..off + len])
+    }
+
+    /// Bytes mutable slice for the whole arena (host-side use only).
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+
+    // ---- internal helpers
+
+    #[inline]
+    fn offset_of(&self, addr: u64, len: u64) -> Result<usize, MemFault> {
+        let end = addr.checked_add(len).ok_or(MemFault::OutOfBounds { addr, len })?;
+        if addr < self.base || end > self.end() {
+            return Err(MemFault::OutOfBounds { addr, len });
+        }
+        Ok((addr - self.base) as usize)
+    }
+
+    #[inline]
+    fn region_at(&self, addr: u64) -> Option<&Region> {
+        // Linear scan; M0 maps at most a handful of regions.
+        self.regions.iter().find(|r| addr >= r.start && addr < r.end)
+    }
+
+    #[inline]
+    fn check_access(&self, addr: u64, len: u64, want: Perm) -> Result<usize, MemFault> {
+        let end = addr.checked_add(len).ok_or(MemFault::OutOfBounds { addr, len })?;
+        let Some(r) = self.region_at(addr) else {
+            return Err(MemFault::PermissionDenied {
+                addr,
+                want,
+                have: Perm::NONE,
+            });
+        };
+        // Access must fall entirely within a single region (no cross-region
+        // splits in M0).
+        if end > r.end {
+            return Err(MemFault::PermissionDenied {
+                addr,
+                want,
+                have: r.perm,
+            });
+        }
+        if !r.perm.contains(want) {
+            return Err(MemFault::PermissionDenied {
+                addr,
+                want,
+                have: r.perm,
+            });
+        }
+        self.offset_of(addr, len)
+    }
+}
+
+// ---- GuestMemory impl
+
+impl GuestMemory for ContigArena {
+    #[inline]
+    fn read_u8(&self, addr: u64) -> Result<u8, MemFault> {
+        let off = self.check_access(addr, 1, Perm::R)?;
+        Ok(self.bytes[off])
+    }
+
+    #[inline]
+    fn read_u16(&self, addr: u64) -> Result<u16, MemFault> {
+        if addr & 1 != 0 {
+            return Err(MemFault::Misaligned { addr, len: 2 });
+        }
+        let off = self.check_access(addr, 2, Perm::R)?;
+        Ok(u16::from_le_bytes(self.bytes[off..off + 2].try_into().unwrap()))
+    }
+
+    #[inline]
+    fn read_u32(&self, addr: u64) -> Result<u32, MemFault> {
+        if addr & 3 != 0 {
+            return Err(MemFault::Misaligned { addr, len: 4 });
+        }
+        let off = self.check_access(addr, 4, Perm::R)?;
+        Ok(u32::from_le_bytes(self.bytes[off..off + 4].try_into().unwrap()))
+    }
+
+    #[inline]
+    fn read_u64(&self, addr: u64) -> Result<u64, MemFault> {
+        if addr & 7 != 0 {
+            return Err(MemFault::Misaligned { addr, len: 8 });
+        }
+        let off = self.check_access(addr, 8, Perm::R)?;
+        Ok(u64::from_le_bytes(self.bytes[off..off + 8].try_into().unwrap()))
+    }
+
+    #[inline]
+    fn write_u8(&mut self, addr: u64, val: u8) -> Result<(), MemFault> {
+        let off = self.check_access(addr, 1, Perm::W)?;
+        self.bytes[off] = val;
+        Ok(())
+    }
+
+    #[inline]
+    fn write_u16(&mut self, addr: u64, val: u16) -> Result<(), MemFault> {
+        if addr & 1 != 0 {
+            return Err(MemFault::Misaligned { addr, len: 2 });
+        }
+        let off = self.check_access(addr, 2, Perm::W)?;
+        self.bytes[off..off + 2].copy_from_slice(&val.to_le_bytes());
+        Ok(())
+    }
+
+    #[inline]
+    fn write_u32(&mut self, addr: u64, val: u32) -> Result<(), MemFault> {
+        if addr & 3 != 0 {
+            return Err(MemFault::Misaligned { addr, len: 4 });
+        }
+        let off = self.check_access(addr, 4, Perm::W)?;
+        self.bytes[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        Ok(())
+    }
+
+    #[inline]
+    fn write_u64(&mut self, addr: u64, val: u64) -> Result<(), MemFault> {
+        if addr & 7 != 0 {
+            return Err(MemFault::Misaligned { addr, len: 8 });
+        }
+        let off = self.check_access(addr, 8, Perm::W)?;
+        self.bytes[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        Ok(())
+    }
+
+    #[inline]
+    fn fetch_u32(&self, addr: u64) -> Result<u32, MemFault> {
+        if addr & 3 != 0 {
+            return Err(MemFault::Misaligned { addr, len: 4 });
+        }
+        let off = self.check_access(addr, 4, Perm::X)?;
+        Ok(u32::from_le_bytes(self.bytes[off..off + 4].try_into().unwrap()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_then_rw() {
+        let mut a = ContigArena::new(0x1000, 0x4000);
+        a.map(0x1000, 0x1000, Perm::RW).unwrap();
+        a.write_u32(0x1004, 0xdeadbeef).unwrap();
+        assert_eq!(a.read_u32(0x1004).unwrap(), 0xdeadbeef);
+    }
+
+    #[test]
+    fn unmapped_is_denied() {
+        let a = ContigArena::new(0x1000, 0x4000);
+        let err = a.read_u32(0x1004).unwrap_err();
+        assert!(matches!(err, MemFault::PermissionDenied { .. }));
+    }
+
+    #[test]
+    fn rx_rejects_write() {
+        let mut a = ContigArena::new(0x1000, 0x4000);
+        a.map(0x1000, 0x1000, Perm::RX).unwrap();
+        let err = a.write_u32(0x1004, 0).unwrap_err();
+        assert!(matches!(err, MemFault::PermissionDenied { .. }));
+    }
+
+    #[test]
+    fn misaligned_fetch() {
+        let mut a = ContigArena::new(0x1000, 0x4000);
+        a.map(0x1000, 0x1000, Perm::RX).unwrap();
+        let err = a.fetch_u32(0x1002).unwrap_err();
+        assert!(matches!(err, MemFault::Misaligned { .. }));
+    }
+
+    #[test]
+    fn out_of_bounds_high() {
+        let mut a = ContigArena::new(0x1000, 0x1000);
+        // map only the first half
+        a.map(0x1000, 0x800, Perm::RW).unwrap();
+        let err = a.read_u32(0x1800).unwrap_err();
+        assert!(matches!(err, MemFault::PermissionDenied { .. }));
+        let err = a.read_u32(0x2000).unwrap_err();
+        assert!(matches!(err, MemFault::PermissionDenied { .. }));
+    }
+}

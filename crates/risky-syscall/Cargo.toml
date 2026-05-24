@@ -1,0 +1,16 @@
+[package]
+name = "risky-syscall"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "SyscallHandler trait and Linux-like userspace syscall ABI."
+
+[lints]
+workspace = true
+
+[dependencies]
+risky-core.workspace = true
+risky-memory.workspace = true
+thiserror.workspace = true

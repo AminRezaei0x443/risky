@@ -1,0 +1,64 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/risky-core",
+    "crates/risky-memory",
+    "crates/risky-elf",
+    "crates/risky-syscall",
+    "crates/risky-runtime",
+    "crates/risky-cli",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/aminrezaei/risky"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+similar_names = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+cast_lossless = "allow"
+cast_precision_loss = "allow"
+too_many_lines = "allow"
+unreadable_literal = "allow"
+struct_field_names = "allow"   # ELF / RISC-V field names mirror the spec
+collapsible_if = "allow"
+needless_continue = "allow"
+manual_range_contains = "allow"
+items_after_statements = "allow"
+doc_markdown = "allow"
+needless_pass_by_value = "allow"
+uninlined_format_args = "allow"
+used_underscore_binding = "allow"
+match_same_arms = "allow"
+redundant_closure_for_method_calls = "allow"
+unnecessary_wraps = "allow"
+field_reassign_with_default = "allow"
+map_clone = "allow"
+
+[workspace.dependencies]
+risky-core = { path = "crates/risky-core" }
+risky-memory = { path = "crates/risky-memory" }
+risky-elf = { path = "crates/risky-elf" }
+risky-syscall = { path = "crates/risky-syscall" }
+risky-runtime = { path = "crates/risky-runtime" }
+thiserror = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"
