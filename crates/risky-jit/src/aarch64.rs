@@ -1,0 +1,299 @@
+//! Tiny owned AArch64 emitter. Each instruction is one 32-bit word.
+//!
+//! Only the encodings the baseline JIT needs: 64-bit register move,
+//! arithmetic (reg-reg + reg-imm12), load/store-immediate, branch,
+//! conditional branch, branch-register, ret, compare. Patching helpers
+//! for forward jumps.
+//!
+//! Register namespace: `Reg(0)`..`Reg(30)` are general purpose; `Reg(31)`
+//! aliases SP or XZR depending on the encoding context — use [`XZR`]
+//! and [`SP`] for clarity.
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Reg(pub u8);
+
+impl Reg {
+    pub const fn idx(self) -> u32 { self.0 as u32 }
+}
+
+pub const XZR: Reg = Reg(31);
+pub const SP: Reg = Reg(31);
+pub const LR: Reg = Reg(30);
+
+/// Branch condition codes (subset).
+#[derive(Copy, Clone, Debug)]
+#[repr(u32)]
+pub enum Cond {
+    EQ = 0b0000,
+    NE = 0b0001,
+    /// HS = unsigned greater-than-or-equal (a.k.a. CS).
+    HS = 0b0010,
+    /// LO = unsigned less-than (a.k.a. CC).
+    LO = 0b0011,
+    MI = 0b0100,
+    PL = 0b0101,
+    GE = 0b1010,
+    LT = 0b1011,
+    GT = 0b1100,
+    LE = 0b1101,
+    AL = 0b1110,
+}
+
+#[derive(Default, Debug)]
+pub struct Emit {
+    pub buf: Vec<u8>,
+}
+
+impl Emit {
+    pub fn new() -> Self { Self { buf: Vec::with_capacity(64) } }
+
+    pub fn pc(&self) -> usize { self.buf.len() }
+
+    pub fn raw(&mut self, w: u32) {
+        self.buf.extend_from_slice(&w.to_le_bytes());
+    }
+
+    /// Patch the 4-byte word at `offset` with `w`.
+    pub fn patch(&mut self, offset: usize, w: u32) {
+        self.buf[offset..offset + 4].copy_from_slice(&w.to_le_bytes());
+    }
+
+    // ---- Move
+
+    /// `MOVZ Rd, #imm16, LSL hw*16` — write a 16-bit chunk and zero the rest.
+    /// `hw` ∈ {0, 1, 2, 3} selects the chunk (0=bits 0..15, 1=16..31, etc.).
+    pub fn movz(&mut self, rd: Reg, imm16: u16, hw: u8) {
+        debug_assert!(hw < 4);
+        self.raw(0xd2800000 | ((hw as u32) << 21) | ((imm16 as u32) << 5) | rd.idx());
+    }
+
+    /// `MOVK Rd, #imm16, LSL hw*16` — keep existing bits, overwrite chunk.
+    pub fn movk(&mut self, rd: Reg, imm16: u16, hw: u8) {
+        debug_assert!(hw < 4);
+        self.raw(0xf2800000 | ((hw as u32) << 21) | ((imm16 as u32) << 5) | rd.idx());
+    }
+
+    /// `MOV Rd, #imm` for arbitrary 64-bit `imm`. Uses 1–4 instructions.
+    /// Always emits movz of the low 16 bits then movk for any non-zero
+    /// higher chunks. Special-case for 0.
+    pub fn mov_u64(&mut self, rd: Reg, imm: u64) {
+        // Always emit at least movz so rd is fully defined.
+        self.movz(rd, imm as u16, 0);
+        for hw in 1..4 {
+            let chunk = (imm >> (hw * 16)) as u16;
+            if chunk != 0 {
+                self.movk(rd, chunk, hw as u8);
+            }
+        }
+    }
+
+    /// `MOV Rd, Rm` — encoded as `ORR Rd, XZR, Rm`.
+    pub fn mov_reg(&mut self, rd: Reg, rm: Reg) {
+        // ORR (shifted register) Rd, XZR, Rm
+        // sf=1 opc=01 0101010 shift=00 N=0 Rm imm6=0 Rn=11111 Rd
+        self.raw(0xaa000000 | (rm.idx() << 16) | (XZR.idx() << 5) | rd.idx());
+    }
+
+    // ---- Arithmetic immediate (12-bit unsigned, optionally shifted)
+
+    /// `ADD Rd, Rn, #imm12`. `imm12` must fit in 12 bits.
+    pub fn add_imm(&mut self, rd: Reg, rn: Reg, imm12: u16) {
+        debug_assert!(imm12 < (1 << 12));
+        self.raw(0x91000000 | ((imm12 as u32) << 10) | (rn.idx() << 5) | rd.idx());
+    }
+
+    /// `SUB Rd, Rn, #imm12`.
+    pub fn sub_imm(&mut self, rd: Reg, rn: Reg, imm12: u16) {
+        debug_assert!(imm12 < (1 << 12));
+        self.raw(0xd1000000 | ((imm12 as u32) << 10) | (rn.idx() << 5) | rd.idx());
+    }
+
+    // ---- Arithmetic register (shift = LSL 0)
+
+    /// `ADD Rd, Rn, Rm`.
+    pub fn add_reg(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.raw(0x8b000000 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
+    }
+
+    /// `SUB Rd, Rn, Rm`.
+    pub fn sub_reg(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.raw(0xcb000000 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
+    }
+
+    // ---- Load / store (64-bit, scaled unsigned-immediate)
+
+    /// `LDR Xt, [Xn, #off]`. `off` must be ≥ 0 and a multiple of 8, ≤ 32760.
+    pub fn ldr64(&mut self, rt: Reg, rn: Reg, off_bytes: u32) {
+        debug_assert!(off_bytes & 0x7 == 0 && off_bytes <= 32760);
+        let imm12 = off_bytes / 8;
+        self.raw(0xf9400000 | (imm12 << 10) | (rn.idx() << 5) | rt.idx());
+    }
+
+    /// `STR Xt, [Xn, #off]`. Same offset constraints as `ldr64`.
+    pub fn str64(&mut self, rt: Reg, rn: Reg, off_bytes: u32) {
+        debug_assert!(off_bytes & 0x7 == 0 && off_bytes <= 32760);
+        let imm12 = off_bytes / 8;
+        self.raw(0xf9000000 | (imm12 << 10) | (rn.idx() << 5) | rt.idx());
+    }
+
+    // ---- Branching
+
+    /// `B offset_bytes` — PC-relative. `offset_bytes` is added to the
+    /// branch instruction's PC. Must be a multiple of 4 and fit in ±128 MiB.
+    pub fn b(&mut self, offset_bytes: i32) {
+        debug_assert!(offset_bytes & 0x3 == 0);
+        let imm26 = ((offset_bytes >> 2) as u32) & 0x03ff_ffff;
+        self.raw(0x14000000 | imm26);
+    }
+
+    /// `B.cond offset_bytes` — PC-relative, ±1 MiB.
+    pub fn b_cond(&mut self, cond: Cond, offset_bytes: i32) {
+        debug_assert!(offset_bytes & 0x3 == 0);
+        let imm19 = ((offset_bytes >> 2) as u32) & 0x0007_ffff;
+        self.raw(0x54000000 | (imm19 << 5) | (cond as u32));
+    }
+
+    /// `BR Rn` — unconditional branch to register.
+    pub fn br(&mut self, rn: Reg) {
+        self.raw(0xd61f0000 | (rn.idx() << 5));
+    }
+
+    /// `BLR Rn` — branch with link to register.
+    pub fn blr(&mut self, rn: Reg) {
+        self.raw(0xd63f0000 | (rn.idx() << 5));
+    }
+
+    /// `RET Rn` — return via register (default LR/x30).
+    pub fn ret_to(&mut self, rn: Reg) {
+        self.raw(0xd65f0000 | (rn.idx() << 5));
+    }
+
+    pub fn ret(&mut self) {
+        self.ret_to(LR);
+    }
+
+    // ---- Compare (sets flags; result in NZCV)
+
+    /// `CMP Rn, Rm` — encoded as `SUBS XZR, Rn, Rm`.
+    pub fn cmp_reg(&mut self, rn: Reg, rm: Reg) {
+        self.raw(0xeb000000 | (rm.idx() << 16) | (rn.idx() << 5) | XZR.idx());
+    }
+
+    /// `CMP Rn, #imm12`.
+    pub fn cmp_imm(&mut self, rn: Reg, imm12: u16) {
+        debug_assert!(imm12 < (1 << 12));
+        self.raw(0xf1000000 | ((imm12 as u32) << 10) | (rn.idx() << 5) | XZR.idx());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn buf(e: &Emit) -> &[u8] { &e.buf }
+
+    #[test]
+    fn ret_encodes_to_d65f03c0() {
+        let mut e = Emit::new();
+        e.ret();
+        assert_eq!(buf(&e), 0xd65f03c0u32.to_le_bytes());
+    }
+
+    #[test]
+    fn movz_x0_imm() {
+        let mut e = Emit::new();
+        e.movz(Reg(0), 0x1234, 0);
+        assert_eq!(buf(&e), 0xd2824680u32.to_le_bytes());
+    }
+
+    #[test]
+    fn mov_u64_small_fits_one_inst() {
+        let mut e = Emit::new();
+        e.mov_u64(Reg(0), 0x42);
+        assert_eq!(e.pc(), 4); // single movz
+    }
+
+    #[test]
+    fn mov_u64_full_uses_four_insts() {
+        let mut e = Emit::new();
+        e.mov_u64(Reg(0), 0xdead_beef_cafe_f00d);
+        assert_eq!(e.pc(), 16); // movz + 3 movk
+    }
+
+    #[test]
+    fn add_imm_x1_x2_5() {
+        let mut e = Emit::new();
+        e.add_imm(Reg(1), Reg(2), 5);
+        // 0x91000000 | (5 << 10) | (2 << 5) | 1
+        // = 0x91001441
+        assert_eq!(buf(&e), 0x91001441u32.to_le_bytes());
+    }
+
+    /// Run a JIT-emitted function via ExecMem.
+    fn run<F: Copy>(emit: &Emit) -> F {
+        let mut mem = crate::ExecMem::alloc(emit.buf.len().max(64)).unwrap();
+        mem.write(&emit.buf);
+        mem.finalize();
+        // Caller responsible for keeping mem alive; here the test does so.
+        // SAFETY: emit produced valid AArch64 ending in `ret`.
+        let f = unsafe { mem.as_fn::<F>() };
+        // Leak mem so the function pointer remains valid for the call.
+        // (Test-only; real JIT keeps mem alive in the cache.)
+        std::mem::forget(mem);
+        f
+    }
+
+    #[test]
+    fn jit_add_two_args() {
+        let mut e = Emit::new();
+        e.add_reg(Reg(0), Reg(0), Reg(1)); // x0 = x0 + x1
+        e.ret();
+        let f: extern "C" fn(u64, u64) -> u64 = run(&e);
+        assert_eq!(f(7, 35), 42);
+        assert_eq!(f(0, 0), 0);
+        assert_eq!(f(1, u64::MAX), 0); // wraps
+    }
+
+    #[test]
+    fn jit_load_constant_and_return() {
+        let mut e = Emit::new();
+        e.mov_u64(Reg(0), 0xdeadbeefcafef00d);
+        e.ret();
+        let f: extern "C" fn() -> u64 = run(&e);
+        assert_eq!(f(), 0xdeadbeefcafef00d);
+    }
+
+    #[test]
+    fn jit_loop_via_b_cond() {
+        // Compute sum 1..=n where n in x0. Return sum in x0.
+        // x0 = n (input)
+        // x1 = sum = 0
+        // loop:
+        //   add x1, x1, x0
+        //   sub x0, x0, #1
+        //   cmp x0, xzr  (equivalently: subs xzr, x0, xzr)
+        //   b.ne loop
+        // mov x0, x1
+        // ret
+        let mut e = Emit::new();
+        // x1 = 0
+        e.movz(Reg(1), 0, 0);
+        let loop_start = e.pc();
+        e.add_reg(Reg(1), Reg(1), Reg(0));      // x1 += x0
+        e.sub_imm(Reg(0), Reg(0), 1);           // x0 -= 1
+        e.cmp_imm(Reg(0), 0);                   // flags = x0 - 0
+        let cond_pc = e.pc();
+        e.b_cond(Cond::NE, 0);                  // placeholder offset
+        // Backpatch the branch to point to loop_start.
+        let off = loop_start as i32 - cond_pc as i32;
+        let imm19 = ((off >> 2) as u32) & 0x0007_ffff;
+        let word = 0x54000000 | (imm19 << 5) | (Cond::NE as u32);
+        e.patch(cond_pc, word);
+        e.mov_reg(Reg(0), Reg(1));              // return sum in x0
+        e.ret();
+        let f: extern "C" fn(u64) -> u64 = run(&e);
+        assert_eq!(f(10), 55);
+        assert_eq!(f(1), 1);
+        assert_eq!(f(100), 5050);
+    }
+}

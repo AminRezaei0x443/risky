@@ -6,6 +6,7 @@ members = [
     "crates/risky-elf",
     "crates/risky-syscall",
     "crates/risky-runtime",
+    "crates/risky-jit",
     "crates/risky-cli",
 ]
 # Cross-compiled RV64 test fixtures live here; each is its own standalone
@@ -72,6 +73,7 @@ risky-memory = { path = "crates/risky-memory" }
 risky-elf = { path = "crates/risky-elf" }
 risky-syscall = { path = "crates/risky-syscall" }
 risky-runtime = { path = "crates/risky-runtime" }
+risky-jit = { path = "crates/risky-jit" }
 thiserror = "2"
 libm = "0.2"
 criterion = { version = "0.7", default-features = false, features = ["html_reports"] }

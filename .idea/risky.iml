@@ -6,6 +6,7 @@
       <sourceFolder url="file://$MODULE_DIR$/crates/risky-core/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/risky-core/tests" isTestSource="true" />
       <sourceFolder url="file://$MODULE_DIR$/crates/risky-elf/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/risky-jit/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/risky-memory/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/risky-memory/tests" isTestSource="true" />
       <sourceFolder url="file://$MODULE_DIR$/crates/risky-runtime/benches" isTestSource="true" />

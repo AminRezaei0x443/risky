@@ -1,0 +1,17 @@
+[package]
+name = "risky-jit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Baseline single-pass JIT for risky. AArch64 host first."
+
+[lints]
+workspace = true
+
+[dependencies]
+risky-core.workspace = true
+risky-memory.workspace = true
+thiserror.workspace = true
+libc = "0.2"

@@ -1,0 +1,19 @@
+//! risky-jit: baseline single-pass JIT.
+//!
+//! M5 ships the AArch64 backend first (matches the development host).
+//! x86_64 lands in M6 per a deviation from DESIGN-v1's stated order, so
+//! we can validate JIT output natively in CI without emulation.
+//!
+//! Public surface is intentionally tiny in M5 — see [`ExecMem`] for the
+//! W^X executable-memory primitive everything else is built on.
+
+#[cfg(target_arch = "aarch64")]
+pub mod aarch64;
+#[cfg(target_arch = "aarch64")]
+pub mod codegen;
+pub mod execmem;
+
+pub use execmem::{ExecError, ExecMem};
+
+#[cfg(target_arch = "aarch64")]
+pub use codegen::{CompiledBlock, STOP_NEXT_BLOCK, STOP_UNSUPPORTED, compile_block};

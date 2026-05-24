@@ -85,6 +85,20 @@ pub struct Runtime<H: SyscallHandler = LinuxLike, M: LoaderMemory = ContigArena>
     pub layout: HeapLayout,
     /// Shared predecoded ops; cloned cheaply (Arc) per instance.
     predecoded: Arc<Predecoded>,
+    /// JIT block cache: guest start-PC → compiled native block. Filled
+    /// lazily on first encounter from `run_jit`.
+    #[cfg(target_arch = "aarch64")]
+    jit_cache: std::collections::HashMap<u64, JitEntry>,
+}
+
+#[cfg(target_arch = "aarch64")]
+struct JitEntry {
+    /// Pointer to the start of native code. Stable for the lifetime of
+    /// `mem` (we never relocate after writing).
+    entry: extern "C" fn(*mut Cpu64) -> u64,
+    /// Owns the executable mapping; dropping it unmaps.
+    #[allow(dead_code)]
+    mem: risky_jit::ExecMem,
 }
 
 /// Where the heap, mmap region, and stack live in the arena.
@@ -195,6 +209,8 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
             tohost_addr,
             layout,
             predecoded: module.predecoded.clone(),
+            #[cfg(target_arch = "aarch64")]
+            jit_cache: std::collections::HashMap::new(),
         })
     }
 }
@@ -272,6 +288,8 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
         Ok(Self {
             cpu, mem, syscalls, cfg, tohost_addr, layout,
             predecoded: module.predecoded.clone(),
+            #[cfg(target_arch = "aarch64")]
+            jit_cache: std::collections::HashMap::new(),
         })
     }
 }
@@ -301,6 +319,142 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
 
     pub fn limits_mut(&mut self) -> &mut Limits {
         &mut self.cfg.limits
+    }
+
+    /// Handle a trapping `ECALL`. Returns `Some(outcome)` if the run
+    /// should terminate (`Exit`), else `None` to continue. Routes via
+    /// `mtvec` in test mode (matching M-mode hardware) or via the
+    /// syscall handler in userspace mode.
+    fn handle_ecall(&mut self, epc: u64, state: &mut LimitState) -> Option<RunOutcome> {
+        self.cpu.reservation = None;
+        match self.cfg.mode {
+            RunMode::TestRunner { .. } => {
+                self.cpu.write_csr(0x341, epc);
+                self.cpu.write_csr(0x342, 11);
+                self.cpu.write_csr(0x343, 0);
+                let mtvec = self.cpu.read_csr(0x305);
+                self.cpu.pc = mtvec & !0x3u64;
+                state.retired += 1;
+                None
+            }
+            RunMode::Userspace => {
+                state.syscalls += 1;
+                let (nr, args) = extract_args(&self.cpu);
+                let ctx = SyscallContext {
+                    cpu: &mut self.cpu,
+                    mem: &mut self.mem,
+                    nr,
+                    args,
+                };
+                match self.syscalls.dispatch(ctx) {
+                    SyscallOutcome::Continue => {
+                        self.cpu.pc = self.cpu.pc.wrapping_add(4);
+                        state.retired += 1;
+                        None
+                    }
+                    SyscallOutcome::Exit(code) => {
+                        self.cpu.instret = state.retired;
+                        Some(RunOutcome::Exited(code))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Run using the baseline JIT, falling back to the reference
+    /// interpreter for unsupported instructions and traps.
+    ///
+    /// The JIT compiles one basic block at a time on demand, caches the
+    /// native code per `start_pc`, and dispatches by looking up `cpu.pc`
+    /// in the cache. Unsupported ops (loads, stores, JALR, ECALL, ...)
+    /// cause the block to exit; the runtime then takes one interpreter
+    /// step and re-enters the JIT lookup loop.
+    ///
+    /// AArch64-only in M5. On other hosts this is identical to
+    /// [`run_fast`](Self::run_fast).
+    #[cfg(target_arch = "aarch64")]
+    pub fn run_jit(&mut self) -> RunOutcome {
+        let mut state = LimitState::new();
+        let pre = self.predecoded.clone();
+        loop {
+            if let Some(name) = state.check(&self.cfg.limits) {
+                self.cpu.instret = state.retired;
+                return RunOutcome::LimitReached(name);
+            }
+            if let Some(addr) = self.tohost_addr
+                && let Ok(v) = self.mem.read_u64(addr)
+                && v != 0
+            {
+                self.cpu.instret = state.retired;
+                return RunOutcome::TestSignal { raw: v };
+            }
+
+            // Try the JIT cache (or compile) for the current PC.
+            let pc = self.cpu.pc;
+            let pre_instret = self.cpu.instret;
+            let stop_code = self.dispatch_jit(&pre, pc);
+            // The JIT bumps cpu.instret directly; sync state.retired.
+            let retired_now = self.cpu.instret.wrapping_sub(pre_instret);
+            state.retired = state.retired.wrapping_add(retired_now);
+
+            match stop_code {
+                Some(risky_jit::STOP_NEXT_BLOCK) => {} // loop
+                Some(risky_jit::STOP_UNSUPPORTED) | None => {
+                    // Take one interpreter step. step_with_instr handles
+                    // any predecoded op including loads/stores; the
+                    // run-loop arms below route ECALL/trap as needed.
+                    match step(&mut self.cpu, &mut self.mem) {
+                        StepOutcome::Ok => {
+                            state.retired = state.retired.wrapping_add(1);
+                        }
+                        StepOutcome::Trapped(Trap::EnvCall { pc: epc }) => {
+                            if let Some(out) = self.handle_ecall(epc, &mut state) {
+                                return out;
+                            }
+                        }
+                        StepOutcome::Trapped(t) => {
+                            self.cpu.instret = state.retired;
+                            return RunOutcome::Trapped(t);
+                        }
+                    }
+                }
+                Some(_unknown) => {
+                    // Future stop codes — fall back to interpreter so we
+                    // don't get stuck.
+                    return RunOutcome::Trapped(Trap::IllegalInstruction { pc, raw: 0 });
+                }
+            }
+        }
+    }
+
+    /// Look up or compile a block for `pc`. Returns the JIT's stop code,
+    /// or `None` if compilation produced no useful block (caller falls
+    /// back to interp).
+    #[cfg(target_arch = "aarch64")]
+    fn dispatch_jit(&mut self, pre: &Predecoded, pc: u64) -> Option<u64> {
+        // Build first if missing. Compilation is fallible (e.g. when the
+        // PC is outside any predecoded region or the first op is
+        // immediately unsupported).
+        use std::collections::hash_map::Entry;
+        let entry_fn = match self.jit_cache.entry(pc) {
+            Entry::Occupied(e) => e.into_mut().entry,
+            Entry::Vacant(slot) => {
+                let block = risky_jit::compile_block(pre, pc)?;
+                let mut mem = risky_jit::ExecMem::alloc(block.bytes.len()).ok()?;
+                mem.write(&block.bytes);
+                mem.finalize();
+                // SAFETY: codegen emits valid AArch64 ending in `ret`
+                // with the documented `extern "C" fn(*mut Cpu64) -> u64`
+                // shape.
+                let entry: extern "C" fn(*mut Cpu64) -> u64 = unsafe { mem.as_fn() };
+                slot.insert(JitEntry { entry, mem }).entry
+            }
+        };
+        // SAFETY: entry_fn is alive as long as the JitEntry stays in the
+        // cache (we never evict in M5). Cpu64 pointer is exclusive via
+        // `&mut self`.
+        let code = entry_fn(&raw mut self.cpu);
+        Some(code)
     }
 
     /// Run using the predecoded fast interpreter.
@@ -502,6 +656,8 @@ impl Runtime<LinuxLike> {
             tohost_addr: snapshot.tohost_addr,
             layout: snapshot.layout,
             predecoded: module.predecoded.clone(),
+            #[cfg(target_arch = "aarch64")]
+            jit_cache: std::collections::HashMap::new(),
         })
     }
 

@@ -59,11 +59,20 @@ fn cpu_diff(a: &Cpu64, b: &Cpu64) -> Option<String> {
     None
 }
 
+/// Which engine to run with.
+#[derive(Copy, Clone, Debug)]
+enum Engine { Ref, Fast, #[cfg(target_arch = "aarch64")] Jit }
+
 /// Build a fresh runtime + run with the chosen engine; return outcome + CPU.
-fn run_with(module: &Module, cfg: RuntimeConfig, use_fast: bool) -> (RunOutcome, Cpu64) {
+fn run_with(module: &Module, cfg: RuntimeConfig, eng: Engine) -> (RunOutcome, Cpu64) {
     let mut rt = Runtime::instantiate(module, cfg).expect("instantiate");
     rt.syscalls.passthrough_io = false;
-    let outcome = if use_fast { rt.run_fast() } else { rt.run() };
+    let outcome = match eng {
+        Engine::Ref => rt.run(),
+        Engine::Fast => rt.run_fast(),
+        #[cfg(target_arch = "aarch64")]
+        Engine::Jit => rt.run_jit(),
+    };
     (outcome, rt.cpu().clone())
 }
 
@@ -77,20 +86,14 @@ enum Diff {
 fn diff_program(elf_path: &Path, cfg_builder: impl Fn() -> RuntimeConfig) -> Diff {
     let bytes = fs::read(elf_path).expect("read");
     let module = Module::from_elf(bytes, &ModuleConfig::new()).expect("parse");
-    let (out_ref, cpu_ref) = run_with(&module, cfg_builder(), false);
-    let (out_fast, cpu_fast) = run_with(&module, cfg_builder(), true);
+    let (out_ref, cpu_ref) = run_with(&module, cfg_builder(), Engine::Ref);
+    let (out_fast, cpu_fast) = run_with(&module, cfg_builder(), Engine::Fast);
     if !outcomes_match(&out_ref, &out_fast) {
         return Diff::OutcomeMismatch {
             ref_o: format!("{out_ref:?}"),
             fast_o: format!("{out_fast:?}"),
         };
     }
-    // For TestSignal (HTIF tohost write) and Exited (syscall exit), the
-    // terminating event is detected at the next polling boundary. The
-    // fast engine batches that check across blocks, so it may execute a
-    // few more instructions after the event before noticing. The outcome
-    // is the same; intermediate state is not directly observable to the
-    // guest's correctness — skip the strict state diff for these cases.
     let strict_state = matches!(
         out_ref,
         RunOutcome::Trapped(_) | RunOutcome::LimitReached(_)
@@ -100,6 +103,24 @@ fn diff_program(elf_path: &Path, cfg_builder: impl Fn() -> RuntimeConfig) -> Dif
     {
         return Diff::StateMismatch(d);
     }
+
+    // Also diff JIT vs interpreter on AArch64 hosts.
+    #[cfg(target_arch = "aarch64")]
+    {
+        let (out_jit, cpu_jit) = run_with(&module, cfg_builder(), Engine::Jit);
+        if !outcomes_match(&out_ref, &out_jit) {
+            return Diff::OutcomeMismatch {
+                ref_o: format!("{out_ref:?}"),
+                fast_o: format!("[jit] {out_jit:?}"),
+            };
+        }
+        if strict_state
+            && let Some(d) = cpu_diff(&cpu_ref, &cpu_jit)
+        {
+            return Diff::StateMismatch(format!("[jit] {d}"));
+        }
+    }
+
     Diff::Match
 }
 
