@@ -5,9 +5,11 @@
 //! Engines, sparse pages, snapshots, and cancellation land in later
 //! milestones.
 
+mod limits;
 mod module;
 mod runtime;
 
+pub use limits::{CancelToken, LimitState, Limits};
 pub use module::{Module, ModuleConfig};
 pub use runtime::{RunMode, RunOutcome, Runtime, RuntimeConfig};
 pub use risky_core::{ExitReason, Trap};

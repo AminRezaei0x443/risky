@@ -32,6 +32,8 @@ pub(crate) const ET_DYN: u16 = 3;
 pub(crate) const EM_RISCV: u16 = 243;
 
 pub(crate) const PT_LOAD: u32 = 1;
+pub(crate) const PT_PHDR: u32 = 6;
+pub(crate) const PT_TLS: u32 = 7;
 
 pub(crate) const PF_X: u32 = 1;
 pub(crate) const PF_W: u32 = 2;

@@ -1,15 +1,12 @@
 [build]
 target = "riscv64imac-unknown-none-elf"
 
-# Strip M (mul/div), A (atomic), C (compressed) so the produced binary uses
-# only RV64I instructions — matching risky's M0 interpreter scope. Note:
-# even with these flags rustc may still emit C in compiler-generated code
-# (LLVM bakes C into the lp64 ABI string). We work around that by writing
-# the program body in #[unsafe(naked)] inline asm with explicit `.option
-# norvc` so the assembler refuses compressed encoding.
+# Strip M (mul/div) and A (atomic). C (compressed) is now supported by
+# risky as of M1 so we leave it enabled — Rust/LLVM ignore -C anyway since
+# C is baked into the lp64 ABI.
 [target.riscv64imac-unknown-none-elf]
 rustflags = [
-    "-C", "target-feature=-m,-a,-c",
+    "-C", "target-feature=-m,-a",
     "-C", "link-arg=-Tlink.ld",
     "-C", "link-arg=--no-relax",
 ]

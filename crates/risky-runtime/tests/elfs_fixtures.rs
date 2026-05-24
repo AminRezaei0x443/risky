@@ -36,3 +36,59 @@ fn arith_exits_with_98() {
         "got {outcome:?}"
     );
 }
+
+#[test]
+fn echo_argc_returns_argv_count() {
+    let path = fixture("echo_argc");
+    if !path.exists() {
+        eprintln!("skip: {path:?} not built");
+        return;
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let module = Module::from_elf(bytes, &ModuleConfig::new()).unwrap();
+    let mut cfg = RuntimeConfig::default();
+    cfg.argv = vec![
+        b"echo_argc".to_vec(),
+        b"alpha".to_vec(),
+        b"beta".to_vec(),
+        b"gamma".to_vec(),
+    ];
+    let mut rt = Runtime::instantiate(&module, cfg).unwrap();
+    let outcome = rt.run();
+    assert!(matches!(outcome, RunOutcome::Exited(4)), "got {outcome:?}");
+}
+
+#[test]
+fn hello_writes_and_exits() {
+    let path = fixture("hello");
+    if !path.exists() {
+        eprintln!("skip: {path:?} not built (run ./elfs/build.sh)");
+        return;
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let module = Module::from_elf(bytes, &ModuleConfig::new()).unwrap();
+    let cfg = RuntimeConfig::default();
+    let mut rt = Runtime::instantiate(&module, cfg).unwrap();
+    rt.syscalls.passthrough_io = false;
+    let outcome = rt.run();
+    assert!(matches!(outcome, RunOutcome::Exited(0)), "got {outcome:?}");
+    assert_eq!(rt.syscalls.captured_stdout, b"hello from risky\n");
+}
+
+#[test]
+fn musl_hello_world_runs() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../elfs/musl_hello/musl_hello");
+    if !path.exists() {
+        eprintln!("skip: {path:?} not built (see elfs/README.md)");
+        return;
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let module = Module::from_elf(bytes, &ModuleConfig::new()).unwrap();
+    let cfg = RuntimeConfig::default();
+    let mut rt = Runtime::instantiate(&module, cfg).unwrap();
+    rt.syscalls.passthrough_io = false;
+    let outcome = rt.run();
+    assert!(matches!(outcome, RunOutcome::Exited(0)), "got {outcome:?}");
+    assert_eq!(rt.syscalls.captured_stdout, b"hello from musl\n");
+}

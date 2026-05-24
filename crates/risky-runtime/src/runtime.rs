@@ -1,7 +1,8 @@
 //! Mutable instance state and the M0 run loop.
 
+use crate::limits::{LimitState, Limits};
 use crate::module::Module;
-use risky_core::{Cpu64, ExitReason, GuestMemory, StepOutcome, Trap, step};
+use risky_core::{Cpu64, ExitReason, GuestMemory, Perm, StepOutcome, Trap, step};
 use risky_elf::{LoadOptions, load_into};
 use risky_memory::ContigArena;
 use risky_syscall::{LinuxLike, SyscallContext, SyscallHandler, SyscallOutcome, extract_args};
@@ -32,13 +33,20 @@ pub struct RuntimeConfig {
     /// Total guest memory window. `[mem_base, mem_base + mem_size)`.
     pub mem_base: u64,
     pub mem_size: usize,
-    /// Maximum instructions to retire before yielding `LimitReached`.
-    pub instruction_limit: u64,
+    /// Resource limits (instruction count, syscall count, output bytes,
+    /// wall deadline, cancellation token).
+    pub limits: Limits,
     /// Stack region. Used only when `linux_stack` is true.
     pub stack_top: u64,
     pub stack_size: u64,
     /// Build a Linux-like initial stack with argv/envp/auxv.
     pub linux_stack: bool,
+    /// argv passed to the guest. Default: `["program"]`.
+    pub argv: Vec<Vec<u8>>,
+    /// envp passed to the guest as `KEY=VAL` byte strings.
+    pub envp: Vec<Vec<u8>>,
+    /// HWCAP bits advertised via AT_HWCAP. Default: RV64IMAC.
+    pub hwcap: u64,
     pub mode: RunMode,
 }
 
@@ -48,12 +56,15 @@ impl Default for RuntimeConfig {
         Self {
             mem_base: 0,
             mem_size,
-            instruction_limit: 1_000_000_000,
+            limits: Limits::default(),
             // Stack at top of the arena. Linker scripts typically place
             // .text at low addresses; programs run upward, stack grows down.
             stack_top: mem_size as u64,
             stack_size: 256 * 1024,
             linux_stack: true,
+            argv: vec![b"program".to_vec()],
+            envp: Vec::new(),
+            hwcap: risky_elf::HWCAP_IMAC,
             mode: RunMode::Userspace,
         }
     }
@@ -62,9 +73,22 @@ impl Default for RuntimeConfig {
 pub struct Runtime<H: SyscallHandler = LinuxLike> {
     cpu: Cpu64,
     mem: ContigArena,
-    syscalls: H,
+    pub syscalls: H,
     cfg: RuntimeConfig,
     tohost_addr: Option<u64>,
+    /// Heap region layout for the LinuxLike handler. Computed once at load.
+    pub layout: HeapLayout,
+}
+
+/// Where the heap, mmap region, and stack live in the arena.
+#[derive(Clone, Copy, Debug)]
+pub struct HeapLayout {
+    pub program_break: u64,
+    pub brk_max: u64,
+    pub mmap_floor: u64,
+    pub mmap_top: u64,
+    pub stack_base: u64,
+    pub stack_top: u64,
 }
 
 #[derive(Debug, Error)]
@@ -97,13 +121,56 @@ impl<H: SyscallHandler> Runtime<H> {
             setup_linux_stack: cfg.linux_stack,
             stack_top: cfg.stack_top,
             stack_size: cfg.stack_size,
+            argv: cfg.argv.clone(),
+            envp: cfg.envp.clone(),
+            hwcap: cfg.hwcap,
         };
         let loaded = load_into(&module.bytes, &mut mem, &opts)?;
+
+        // Lay out heap + mmap between .bss and the stack. Pre-map as RW.
+        let layout = if cfg.linux_stack {
+            let page = 0x1000u64;
+            let program_break = (loaded.program_break + page - 1) & !(page - 1);
+            let stack_base = cfg.stack_top - cfg.stack_size;
+            let free = stack_base.saturating_sub(program_break);
+            // Split: first 1/4 for brk heap, remainder for mmap.
+            let brk_extent = (free / 4) & !(page - 1);
+            let brk_max = program_break + brk_extent;
+            let mmap_floor = brk_max;
+            let mmap_top = stack_base & !(page - 1);
+            if program_break < stack_base {
+                // One big RW mapping for [program_break, stack_base).
+                let len = (stack_base - program_break) as usize;
+                if len > 0 {
+                    mem.map(program_break, len, Perm::RW).map_err(RuntimeError::Mem)?;
+                }
+            }
+            HeapLayout {
+                program_break,
+                brk_max,
+                mmap_floor,
+                mmap_top,
+                stack_base,
+                stack_top: cfg.stack_top,
+            }
+        } else {
+            HeapLayout {
+                program_break: loaded.program_break,
+                brk_max: loaded.program_break,
+                mmap_floor: 0,
+                mmap_top: 0,
+                stack_base: 0,
+                stack_top: 0,
+            }
+        };
 
         let mut cpu = Cpu64::new();
         cpu.pc = if module.entry != 0 { module.entry } else { loaded.entry };
         if cfg.linux_stack {
             cpu.set_x(2, loaded.initial_sp); // sp = x2
+        }
+        if loaded.initial_tp != 0 {
+            cpu.set_x(4, loaded.initial_tp); // tp = x4
         }
 
         let tohost_addr = match cfg.mode {
@@ -111,7 +178,7 @@ impl<H: SyscallHandler> Runtime<H> {
             RunMode::Userspace => None,
         };
 
-        Ok(Self { cpu, mem, syscalls, cfg, tohost_addr })
+        Ok(Self { cpu, mem, syscalls, cfg, tohost_addr, layout })
     }
 
     pub fn cpu(&self) -> &Cpu64 {
@@ -128,41 +195,64 @@ impl<H: SyscallHandler> Runtime<H> {
 
     /// Run until exit, trap, limit, or test signal.
     pub fn run(&mut self) -> RunOutcome {
-        let limit = self.cfg.instruction_limit;
-        let mut retired: u64 = 0;
+        let mut state = LimitState::new();
         loop {
-            if retired >= limit {
-                return RunOutcome::LimitReached("instruction_limit");
+            if let Some(name) = state.check(&self.cfg.limits) {
+                self.cpu.instret = state.retired;
+                return RunOutcome::LimitReached(name);
             }
             match step(&mut self.cpu, &mut self.mem) {
                 StepOutcome::Ok => {
-                    retired += 1;
-                    if let Some(addr) = self.tohost_addr {
-                        if let Ok(v) = self.mem.read_u64(addr) {
-                            if v != 0 {
-                                return RunOutcome::TestSignal { raw: v };
+                    state.retired += 1;
+                    if let Some(addr) = self.tohost_addr
+                        && let Ok(v) = self.mem.read_u64(addr)
+                        && v != 0
+                    {
+                        self.cpu.instret = state.retired;
+                        return RunOutcome::TestSignal { raw: v };
+                    }
+                }
+                StepOutcome::Trapped(Trap::EnvCall { pc: epc }) => {
+                    self.cpu.reservation = None;
+                    match self.cfg.mode {
+                        RunMode::TestRunner { .. } => {
+                            // Bare-metal test convention: vector to mtvec
+                            // with mepc/mcause/mtval set, like real M-mode.
+                            self.cpu.write_csr(0x341, epc);          // mepc
+                            self.cpu.write_csr(0x342, 11);           // mcause = ECALL from M
+                            self.cpu.write_csr(0x343, 0);            // mtval
+                            let mtvec = self.cpu.read_csr(0x305);
+                            // Direct mode: PC = mtvec & ~3. (Vectored mode
+                            // would offset by cause * 4 for interrupts.)
+                            self.cpu.pc = mtvec & !0x3u64;
+                            state.retired += 1;
+                        }
+                        RunMode::Userspace => {
+                            state.syscalls += 1;
+                            let (nr, args) = extract_args(&self.cpu);
+                            let ctx = SyscallContext {
+                                cpu: &mut self.cpu,
+                                mem: &mut self.mem,
+                                nr,
+                                args,
+                            };
+                            match self.syscalls.dispatch(ctx) {
+                                SyscallOutcome::Continue => {
+                                    self.cpu.pc = self.cpu.pc.wrapping_add(4);
+                                    state.retired += 1;
+                                }
+                                SyscallOutcome::Exit(code) => {
+                                    self.cpu.instret = state.retired;
+                                    return RunOutcome::Exited(code);
+                                }
                             }
                         }
                     }
                 }
-                StepOutcome::Trapped(Trap::EnvCall { .. }) => {
-                    let (nr, args) = extract_args(&self.cpu);
-                    let ctx = SyscallContext {
-                        cpu: &mut self.cpu,
-                        mem: &mut self.mem,
-                        nr,
-                        args,
-                    };
-                    match self.syscalls.dispatch(ctx) {
-                        SyscallOutcome::Continue => {
-                            // Advance past the ECALL.
-                            self.cpu.pc = self.cpu.pc.wrapping_add(4);
-                            retired += 1;
-                        }
-                        SyscallOutcome::Exit(code) => return RunOutcome::Exited(code),
-                    }
+                StepOutcome::Trapped(t) => {
+                    self.cpu.instret = state.retired;
+                    return RunOutcome::Trapped(t);
                 }
-                StepOutcome::Trapped(t) => return RunOutcome::Trapped(t),
             }
         }
     }
@@ -171,7 +261,10 @@ impl<H: SyscallHandler> Runtime<H> {
 impl Runtime<LinuxLike> {
     /// Default instantiation with the LinuxLike handler.
     pub fn instantiate(module: &Module, cfg: RuntimeConfig) -> Result<Self, RuntimeError> {
-        Self::instantiate_with(module, cfg, LinuxLike)
+        let mut rt = Self::instantiate_with(module, cfg, LinuxLike::new())?;
+        let l = rt.layout;
+        rt.syscalls.configure(l.program_break, l.brk_max, l.mmap_floor, l.mmap_top);
+        Ok(rt)
     }
 }
 

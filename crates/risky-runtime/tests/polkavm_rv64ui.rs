@@ -28,6 +28,12 @@ const PASS_PC: u64 = 0xffff0000;
 
 const RV64UI_DIR: &str =
     "../../.local/polkavm/guest-programs/riscv-tests/output/rv64ui";
+const RV64UM_DIR: &str =
+    "../../.local/polkavm/guest-programs/riscv-tests/output/rv64um";
+const RV64UC_DIR: &str =
+    "../../.local/polkavm/guest-programs/riscv-tests/output/rv64uc";
+const RV64UA_DIR: &str =
+    "../../.local/polkavm/guest-programs/riscv-tests/output/rv64ua";
 
 #[derive(Debug)]
 enum TestResult {
@@ -47,7 +53,7 @@ fn run_one(elf_path: &Path) -> TestResult {
     let mut cfg = RuntimeConfig::default();
     cfg.mem_base = 0;
     cfg.mem_size = 16 * 1024 * 1024;
-    cfg.instruction_limit = 5_000_000;
+    cfg.limits.instruction_limit = 5_000_000;
     cfg.linux_stack = false; // tests don't want a Linux stack
     let mut rt = match Runtime::instantiate(&module, cfg) {
         Ok(r) => r,
@@ -86,14 +92,12 @@ fn rv64ui_simple_passes() {
     }
 }
 
-#[test]
-fn rv64ui_corpus() {
-    let dir = PathBuf::from(RV64UI_DIR);
+fn run_corpus(label: &str, dir: &Path) {
     if !dir.exists() {
         eprintln!("skip: {dir:?} not present");
         return;
     }
-    let elfs = list_elfs(&dir);
+    let elfs = list_elfs(dir);
     let mut pass = Vec::new();
     let mut fail = Vec::new();
     let mut skipped = Vec::new();
@@ -110,10 +114,10 @@ fn rv64ui_corpus() {
     }
     let runnable = elfs.len() - skipped.len();
     eprintln!(
-        "\nrv64ui results: {}/{} passed (skipped: {})",
+        "\n{label} results: {}/{} passed (skipped: {})",
         pass.len(),
         runnable,
-        skipped.join(", "),
+        if skipped.is_empty() { "none".into() } else { skipped.join(", ") },
     );
     if !fail.is_empty() {
         eprintln!("FAILURES:");
@@ -121,9 +125,25 @@ fn rv64ui_corpus() {
             eprintln!("  {n}: {r}");
         }
     }
-    eprintln!("PASSES:");
-    for n in &pass {
-        eprintln!("  {n}");
-    }
-    assert!(fail.is_empty(), "{} test(s) failed", fail.len());
+    assert!(fail.is_empty(), "{label}: {} test(s) failed", fail.len());
+}
+
+#[test]
+fn rv64ui_corpus() {
+    run_corpus("rv64ui", &PathBuf::from(RV64UI_DIR));
+}
+
+#[test]
+fn rv64um_corpus() {
+    run_corpus("rv64um", &PathBuf::from(RV64UM_DIR));
+}
+
+#[test]
+fn rv64uc_corpus() {
+    run_corpus("rv64uc", &PathBuf::from(RV64UC_DIR));
+}
+
+#[test]
+fn rv64ua_corpus() {
+    run_corpus("rv64ua", &PathBuf::from(RV64UA_DIR));
 }

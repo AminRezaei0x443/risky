@@ -1,31 +1,119 @@
 //! RV64 CPU state.
 
+use alloc::collections::BTreeMap;
+
 /// 64-bit RISC-V architectural state, userspace-only for v0.
 #[derive(Clone, Debug, Default)]
 pub struct Cpu64 {
     pub xregs: [u64; 32],
+    /// F-register file — 32 × 64-bit. Single-precision values are
+    /// NaN-boxed (upper 32 bits all 1).
+    pub fregs: [u64; 32],
     pub pc: u64,
     /// Retired instruction count. Engines bump this; useful for limits and obs.
     pub instret: u64,
+    /// A-extension reservation. `None` = no outstanding LR.
+    pub reservation: Option<Reservation>,
+    /// Sparse CSR file — read returns stored value or default; write stores.
+    /// Special CSRs (mhartid, cycle/time/instret, fcsr) are computed on the
+    /// fly by `read_csr`. M1 doesn't enforce any privilege checks.
+    pub csrs: BTreeMap<u16, u64>,
+    /// Floating-point control/status register. F/D mirror via CSRs 1/2/3.
+    pub fcsr: u32,
+}
+
+/// Active LR reservation. Single-hart: invalidated by any subsequent store
+/// or AMO that overlaps the range, by another LR, by a trap, or by a syscall.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reservation {
+    pub addr: u64,
+    pub size: u8, // 4 or 8
 }
 
 impl Cpu64 {
-    pub const fn new() -> Self {
-        Self { xregs: [0; 32], pc: 0, instret: 0 }
+    pub fn new() -> Self {
+        Self {
+            xregs: [0; 32],
+            fregs: [0; 32],
+            pc: 0,
+            instret: 0,
+            reservation: None,
+            csrs: BTreeMap::new(),
+            fcsr: 0,
+        }
+    }
+
+    // ---- F/D register access with NaN-boxing for single precision.
+
+    /// Read a single-precision value. Returns the canonical NaN if the
+    /// register holds a non-NaN-boxed value (upper 32 bits not all 1).
+    #[inline]
+    pub fn read_f32_bits(&self, idx: u8) -> u32 {
+        let raw = self.fregs[(idx & 0x1f) as usize];
+        if (raw >> 32) == 0xffff_ffff {
+            raw as u32
+        } else {
+            0x7fc0_0000 // canonical qNaN
+        }
+    }
+
+    /// Write a single-precision value, NaN-boxing into the upper bits.
+    #[inline]
+    pub fn write_f32_bits(&mut self, idx: u8, bits: u32) {
+        self.fregs[(idx & 0x1f) as usize] = (0xffff_ffffu64 << 32) | u64::from(bits);
+    }
+
+    #[inline]
+    pub fn read_f64_bits(&self, idx: u8) -> u64 {
+        self.fregs[(idx & 0x1f) as usize]
+    }
+
+    #[inline]
+    pub fn write_f64_bits(&mut self, idx: u8, bits: u64) {
+        self.fregs[(idx & 0x1f) as usize] = bits;
+    }
+
+    /// Accumulate FCSR exception flags (lower 5 bits).
+    #[inline]
+    pub fn raise_fflags(&mut self, flags: u32) {
+        self.fcsr |= flags & 0x1f;
+    }
+
+    /// Read a CSR. Returns a defined value for CSRs we model specially
+    /// (mhartid=0, cycle/time/instret=instret, fcsr/frm/fflags), else the
+    /// last value written, else 0.
+    pub fn read_csr(&self, csr: u16) -> u64 {
+        match csr {
+            0x001 => u64::from(self.fcsr & 0x1f),         // fflags
+            0x002 => u64::from((self.fcsr >> 5) & 0x7),   // frm
+            0x003 => u64::from(self.fcsr),                // fcsr
+            0xc00 | 0xc02 => self.instret,                // cycle, instret
+            0xc01 => 0,                                   // time
+            0xf14 => 0,                                   // mhartid
+            _ => self.csrs.get(&csr).copied().unwrap_or(0),
+        }
+    }
+
+    /// Write a CSR. Most CSRs are accept-and-store. Special CSRs route to
+    /// the dedicated field.
+    pub fn write_csr(&mut self, csr: u16, val: u64) {
+        match csr {
+            0x001 => self.fcsr = (self.fcsr & !0x1f) | (val as u32 & 0x1f),
+            0x002 => self.fcsr = (self.fcsr & !0xe0) | ((val as u32 & 0x7) << 5),
+            0x003 => self.fcsr = val as u32 & 0xff,
+            0xc00 | 0xc01 | 0xc02 | 0xf14 => {} // read-only counters / id
+            _ => {
+                self.csrs.insert(csr, val);
+            }
+        }
     }
 
     /// Read `xN`. `x0` always reads as 0.
     #[inline(always)]
     #[allow(clippy::inline_always)] // hot path: called once per register reference
     pub fn x(&self, idx: u8) -> u64 {
-        // SAFETY: `idx` is masked to 5 bits before indexing a 32-entry array,
-        // and `x0` is forced to 0. Hot path — bounds check elided.
         let i = (idx & 0x1f) as usize;
-        if i == 0 {
-            0
-        } else {
-            self.xregs[i]
-        }
+        if i == 0 { 0 } else { self.xregs[i] }
     }
 
     /// Write `xN`. Writes to `x0` are silently dropped.
@@ -37,4 +125,22 @@ impl Cpu64 {
             self.xregs[i] = val;
         }
     }
+
+    /// Clears the reservation if the given range overlaps it. Called from
+    /// the interpreter's store/AMO paths.
+    #[inline]
+    pub fn invalidate_reservation_if_overlaps(&mut self, addr: u64, size: u8) {
+        if let Some(r) = self.reservation
+            && ranges_overlap(addr, size as u64, r.addr, r.size as u64)
+        {
+            self.reservation = None;
+        }
+    }
+}
+
+#[inline]
+fn ranges_overlap(a_lo: u64, a_len: u64, b_lo: u64, b_len: u64) -> bool {
+    let a_hi = a_lo.saturating_add(a_len);
+    let b_hi = b_lo.saturating_add(b_len);
+    a_lo < b_hi && b_lo < a_hi
 }

@@ -1,31 +1,32 @@
-//! risky-syscall: SyscallHandler contract + LinuxLike implementation.
+//! risky-syscall: `SyscallHandler` contract + Linux-like userspace ABI.
 //!
-//! M0 implements only `exit` / `exit_group`. The full v0 syscall set
-//! (read/write/openat/...) lands in M1.
+//! M1 covers what static musl needs to start, print, and exit cleanly:
+//! `write`/`writev`, `brk`, `mmap`/`munmap`/`mprotect` (arena-carved),
+//! TTY-aware `fstat`/`ioctl`, deterministic `clock_gettime`/`getrandom`,
+//! `uname`, the `getuid` family, and a batch of accept-and-ignore stubs
+//! that libc startup pokes (`set_tid_address`, `rt_sigaction`,
+//! `set_robust_list`, `prlimit64`, etc.). Unknown syscalls return
+//! `-ENOSYS` by default.
+//!
+//! The handler is `&mut self` so state (brk, fd table) lives with it.
 
-use risky_core::Cpu64;
+use risky_core::{Cpu64, GuestMemory};
+use std::io::{self, Write};
 
-/// Linux RISC-V syscall numbers we care about in M0.
-pub mod nr {
-    pub const EXIT: u64 = 93;
-    pub const EXIT_GROUP: u64 = 94;
-}
+pub mod nr;
 
 /// Outcome of a syscall invocation.
 #[derive(Clone, Debug)]
 pub enum SyscallOutcome {
-    /// Syscall completed; CPU return register is set; resume execution.
+    /// Syscall completed; return value already placed in `a0`; resume.
     Continue,
-    /// Guest asked to exit with the given code.
+    /// Guest asked to exit.
     Exit(i32),
 }
 
-/// What an embedder gets to peek at when handling a syscall. Memory is
-/// passed by `&mut dyn` rather than generic so handler implementations stay
-/// object-safe.
 pub struct SyscallContext<'a> {
     pub cpu: &'a mut Cpu64,
-    pub mem: &'a mut dyn risky_core::GuestMemory,
+    pub mem: &'a mut dyn GuestMemory,
     pub nr: u64,
     pub args: [u64; 6],
 }
@@ -34,20 +35,60 @@ pub trait SyscallHandler {
     fn dispatch(&mut self, ctx: SyscallContext<'_>) -> SyscallOutcome;
 }
 
-/// Linux-like userspace syscall handler. M0 stub: exit only.
-#[derive(Default, Debug)]
-pub struct LinuxLike;
+/// Linux-like userspace handler. Holds the brk pointer and a small fd table.
+#[derive(Debug)]
+pub struct LinuxLike {
+    /// Configured initial program break (top of `.bss`, page-aligned).
+    pub brk_base: u64,
+    /// Current program break. `brk(0)` returns this.
+    pub brk_current: u64,
+    /// Upper bound for `brk` growth. Past this `brk` is no-op.
+    pub brk_max: u64,
+    /// Where `mmap(NULL, ...)` carves out anonymous regions. Bumps down on
+    /// each allocation. Initialized to a configured ceiling.
+    pub mmap_top: u64,
+    /// Lower bound for the mmap region. mmap fails past this.
+    pub mmap_floor: u64,
 
-impl SyscallHandler for LinuxLike {
-    fn dispatch(&mut self, ctx: SyscallContext<'_>) -> SyscallOutcome {
-        match ctx.nr {
-            nr::EXIT | nr::EXIT_GROUP => SyscallOutcome::Exit(ctx.args[0] as i32),
-            _ => {
-                // Default in M0: signal unknown via negative errno (-ENOSYS = -38).
-                ctx.cpu.set_x(10, (-38i64) as u64);
-                SyscallOutcome::Continue
-            }
+    /// Bytes written to stdout/stderr — collected so embedders can see them
+    /// without going through host I/O. Empty means writes pass through.
+    pub captured_stdout: Vec<u8>,
+    pub captured_stderr: Vec<u8>,
+    pub passthrough_io: bool,
+
+    /// Counts of unknown syscalls (number -> count) for observability.
+    pub unknown_counts: std::collections::BTreeMap<u64, u64>,
+}
+
+impl Default for LinuxLike {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LinuxLike {
+    pub fn new() -> Self {
+        Self {
+            brk_base: 0,
+            brk_current: 0,
+            brk_max: 0,
+            mmap_top: 0,
+            mmap_floor: 0,
+            captured_stdout: Vec::new(),
+            captured_stderr: Vec::new(),
+            passthrough_io: true,
+            unknown_counts: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// Configure the initial program break and mmap region. Called by the
+    /// runtime once the loader has placed `.bss`.
+    pub fn configure(&mut self, brk_base: u64, brk_max: u64, mmap_floor: u64, mmap_top: u64) {
+        self.brk_base = brk_base;
+        self.brk_current = brk_base;
+        self.brk_max = brk_max;
+        self.mmap_floor = mmap_floor;
+        self.mmap_top = mmap_top;
     }
 }
 
@@ -57,17 +98,282 @@ pub struct Deny;
 
 impl SyscallHandler for Deny {
     fn dispatch(&mut self, ctx: SyscallContext<'_>) -> SyscallOutcome {
-        ctx.cpu.set_x(10, (-1i64) as u64); // -EPERM
+        ctx.cpu.set_x(10, (-EPERM) as u64);
         SyscallOutcome::Continue
     }
 }
 
-/// Extract the standard 6 syscall arg registers (a0..a5 = x10..x15) and
-/// the syscall number (a7 = x17).
+/// Extract syscall number from `a7` and args from `a0..a5`.
 pub fn extract_args(cpu: &Cpu64) -> (u64, [u64; 6]) {
     let nr = cpu.x(17);
-    let args = [
-        cpu.x(10), cpu.x(11), cpu.x(12), cpu.x(13), cpu.x(14), cpu.x(15),
-    ];
+    let args = [cpu.x(10), cpu.x(11), cpu.x(12), cpu.x(13), cpu.x(14), cpu.x(15)];
     (nr, args)
+}
+
+// ---- errno values (Linux RISC-V uses generic Linux errno numbers)
+pub const EPERM: i64 = 1;
+pub const ENOENT: i64 = 2;
+pub const EBADF: i64 = 9;
+pub const EAGAIN: i64 = 11;
+pub const ENOMEM: i64 = 12;
+pub const EFAULT: i64 = 14;
+pub const EINVAL: i64 = 22;
+pub const ENOTTY: i64 = 25;
+pub const ENOSYS: i64 = 38;
+
+// ---- dispatcher
+
+impl SyscallHandler for LinuxLike {
+    #[allow(clippy::too_many_lines)]
+    fn dispatch(&mut self, ctx: SyscallContext<'_>) -> SyscallOutcome {
+        let SyscallContext { cpu, mem, nr, args } = ctx;
+        let ret: i64 = match nr {
+            nr::EXIT | nr::EXIT_GROUP => return SyscallOutcome::Exit(args[0] as i32),
+
+            nr::WRITE => self.sys_write(mem, args[0], args[1], args[2]),
+            nr::WRITEV => self.sys_writev(mem, args[0], args[1], args[2]),
+
+            nr::BRK => self.sys_brk(args[0]),
+
+            nr::MMAP => self.sys_mmap(args[0], args[1], args[2] as i64, args[3] as i64,
+                                     args[4] as i64, args[5] as i64),
+            nr::MUNMAP => self.sys_munmap(args[0], args[1]),
+            nr::MPROTECT => 0, // accept; arena doesn't enforce per-page perms in M1
+            nr::MADVISE => 0,
+
+            nr::CLOCK_GETTIME => self.sys_clock_gettime(mem, args[0], args[1]),
+            nr::GETTIMEOFDAY => self.sys_gettimeofday(mem, args[0]),
+            nr::GETRANDOM => self.sys_getrandom(mem, args[0], args[1], args[2]),
+
+            nr::UNAME => self.sys_uname(mem, args[0]),
+            nr::IOCTL => self.sys_ioctl(args[0], args[1]),
+            nr::FSTAT => self.sys_fstat(mem, args[0], args[1]),
+            nr::NEWFSTATAT => -ENOENT, // no filesystem in M1
+            nr::READLINKAT => -EINVAL,
+            nr::OPENAT => -ENOENT,
+            nr::CLOSE => 0, // closing a virtual fd is a noop
+            nr::LSEEK => -ESPIPE,
+            nr::READ => -EAGAIN,    // no stdin in M1
+            nr::READV => -EAGAIN,
+
+            // Process-identity
+            nr::GETPID | nr::GETTID => 1,
+            nr::GETUID | nr::GETEUID => 1000,
+            nr::GETGID | nr::GETEGID => 1000,
+
+            // libc startup compatibility stubs (accept and ignore)
+            nr::SET_TID_ADDRESS => 1,
+            nr::SET_ROBUST_LIST => 0,
+            nr::RSEQ => -ENOSYS,
+            nr::PRLIMIT64 => self.sys_prlimit64(mem, args[0], args[1], args[2], args[3]),
+            nr::RT_SIGACTION => 0,
+            nr::RT_SIGPROCMASK => 0,
+            nr::SIGALTSTACK => 0,
+            nr::FUTEX => -EAGAIN,
+
+            other => {
+                *self.unknown_counts.entry(other).or_insert(0) += 1;
+                -ENOSYS
+            }
+        };
+        cpu.set_x(10, ret as u64);
+        SyscallOutcome::Continue
+    }
+}
+
+const ESPIPE: i64 = 29;
+
+impl LinuxLike {
+    fn sys_write(&mut self, mem: &mut dyn GuestMemory, fd: u64, buf: u64, len: u64) -> i64 {
+        match fd {
+            0 => -EBADF,
+            1 | 2 => {
+                let bytes = match read_bytes(mem, buf, len as usize) {
+                    Ok(b) => b,
+                    Err(_) => return -EFAULT,
+                };
+                self.write_to_fd(fd, &bytes);
+                len as i64
+            }
+            _ => -EBADF,
+        }
+    }
+
+    fn sys_writev(&mut self, mem: &mut dyn GuestMemory, fd: u64, iov: u64, iovcnt: u64) -> i64 {
+        if fd != 1 && fd != 2 {
+            return -EBADF;
+        }
+        let mut total: i64 = 0;
+        for i in 0..iovcnt {
+            let base_addr = iov + i * 16;
+            let Ok(base) = mem.read_u64(base_addr) else { return -EFAULT };
+            let Ok(len) = mem.read_u64(base_addr + 8) else { return -EFAULT };
+            if len == 0 {
+                continue;
+            }
+            let bytes = match read_bytes(mem, base, len as usize) {
+                Ok(b) => b,
+                Err(_) => return -EFAULT,
+            };
+            self.write_to_fd(fd, &bytes);
+            total = total.saturating_add(len as i64);
+        }
+        total
+    }
+
+    fn write_to_fd(&mut self, fd: u64, bytes: &[u8]) {
+        // Always capture; optionally also forward to host.
+        let buf = if fd == 1 { &mut self.captured_stdout } else { &mut self.captured_stderr };
+        buf.extend_from_slice(bytes);
+        if self.passthrough_io {
+            if fd == 1 {
+                let _ = io::stdout().write_all(bytes);
+                let _ = io::stdout().flush();
+            } else {
+                let _ = io::stderr().write_all(bytes);
+                let _ = io::stderr().flush();
+            }
+        }
+    }
+
+    fn sys_brk(&mut self, new_brk: u64) -> i64 {
+        // Linux brk: brk(0) -> current; brk(addr) -> try to set, return new
+        // value (which may equal old on failure).
+        if new_brk == 0 {
+            return self.brk_current as i64;
+        }
+        if new_brk >= self.brk_base && new_brk <= self.brk_max {
+            self.brk_current = new_brk;
+        }
+        self.brk_current as i64
+    }
+
+    fn sys_mmap(
+        &mut self,
+        addr: u64,
+        length: u64,
+        _prot: i64,
+        flags: i64,
+        fd: i64,
+        _offset: i64,
+    ) -> i64 {
+        const MAP_FIXED: i64 = 0x10;
+        const MAP_ANONYMOUS: i64 = 0x20;
+        if fd != -1 && (flags & MAP_ANONYMOUS) == 0 {
+            // M1 doesn't back mmap with files.
+            return -ENOSYS;
+        }
+        if (flags & MAP_FIXED) != 0 && addr != 0 {
+            // We don't honor MAP_FIXED in M1 (would require carving at a
+            // specific address; the arena doesn't track that).
+            return -EINVAL;
+        }
+        let page = 0x1000u64;
+        let aligned_len = length.div_ceil(page) * page;
+        if aligned_len == 0 {
+            return -EINVAL;
+        }
+        if self.mmap_top.saturating_sub(aligned_len) < self.mmap_floor {
+            return -ENOMEM;
+        }
+        self.mmap_top -= aligned_len;
+        self.mmap_top as i64
+    }
+
+    fn sys_munmap(&mut self, _addr: u64, _len: u64) -> i64 {
+        // M1: best-effort. We don't return memory to the bump allocator.
+        0
+    }
+
+    fn sys_clock_gettime(&mut self, mem: &mut dyn GuestMemory, _clock_id: u64, tp: u64) -> i64 {
+        // Deterministic: always return zero. Embedders override via custom handler.
+        let _ = (mem.write_u64(tp, 0), mem.write_u64(tp + 8, 0));
+        0
+    }
+
+    fn sys_gettimeofday(&mut self, mem: &mut dyn GuestMemory, tv: u64) -> i64 {
+        if tv != 0 {
+            let _ = (mem.write_u64(tv, 0), mem.write_u64(tv + 8, 0));
+        }
+        0
+    }
+
+    fn sys_getrandom(&mut self, mem: &mut dyn GuestMemory, buf: u64, len: u64, _flags: u64) -> i64 {
+        // Deterministic: zero-fill. Real RNG comes with the Random component.
+        for i in 0..len {
+            if mem.write_u8(buf + i, 0).is_err() {
+                return -EFAULT;
+            }
+        }
+        len as i64
+    }
+
+    fn sys_uname(&mut self, mem: &mut dyn GuestMemory, buf: u64) -> i64 {
+        // struct utsname { char sysname[65]; nodename[65]; release[65];
+        //                  version[65]; machine[65]; domainname[65]; }
+        let fields = [
+            ("Linux", 0),
+            ("risky", 65),
+            ("6.6.0-risky", 130),
+            ("#1", 195),
+            ("riscv64", 260),
+            ("(none)", 325),
+        ];
+        for (s, off) in fields {
+            for i in 0..65 {
+                let b = if i < s.len() { s.as_bytes()[i] } else { 0 };
+                if mem.write_u8(buf + off + i as u64, b).is_err() {
+                    return -EFAULT;
+                }
+            }
+        }
+        0
+    }
+
+    fn sys_ioctl(&mut self, _fd: u64, _request: u64) -> i64 {
+        // M1: pretend nothing is a TTY. musl's isatty() reads as false; OK.
+        -ENOTTY
+    }
+
+    fn sys_fstat(&mut self, mem: &mut dyn GuestMemory, fd: u64, statbuf: u64) -> i64 {
+        // Zero-fill struct stat (144 bytes on RV64 Linux). Set st_mode so
+        // stdin/out/err look like a character device.
+        for i in 0..144u64 {
+            if mem.write_u8(statbuf + i, 0).is_err() {
+                return -EFAULT;
+            }
+        }
+        // st_mode is at offset 16; S_IFCHR = 0o020000
+        if fd <= 2 {
+            let mode: u32 = 0o020000 | 0o666;
+            if mem.write_u32(statbuf + 16, mode).is_err() {
+                return -EFAULT;
+            }
+        }
+        0
+    }
+
+    fn sys_prlimit64(
+        &mut self,
+        mem: &mut dyn GuestMemory,
+        _pid: u64,
+        _resource: u64,
+        _new_limit: u64,
+        old_limit: u64,
+    ) -> i64 {
+        if old_limit != 0 {
+            // rlim_t cur, max — return "no limit" (-1).
+            let _ = (mem.write_u64(old_limit, u64::MAX), mem.write_u64(old_limit + 8, u64::MAX));
+        }
+        0
+    }
+}
+
+fn read_bytes(mem: &mut dyn GuestMemory, addr: u64, len: usize) -> Result<Vec<u8>, ()> {
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let Ok(b) = mem.read_u8(addr + i as u64) else { return Err(()) };
+        out.push(b);
+    }
+    Ok(out)
 }

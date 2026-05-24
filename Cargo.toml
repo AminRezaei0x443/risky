@@ -52,6 +52,19 @@ redundant_closure_for_method_calls = "allow"
 unnecessary_wraps = "allow"
 field_reassign_with_default = "allow"
 map_clone = "allow"
+identity_op = "allow"   # explicit << 0 makes RVC bit scrambling readable
+unnested_or_patterns = "allow"
+verbose_bit_mask = "allow"
+if_not_else = "allow"
+unusual_byte_groupings = "allow"   # RVC test bit-literals match the spec layout
+unnecessary_debug_formatting = "allow"
+unused_self = "allow"   # syscall handlers symmetrically take &mut self
+match_wildcard_for_single_variants = "allow"
+manual_let_else = "allow"
+ignored_unit_patterns = "allow"
+float_cmp = "allow"   # exact f-bit compares are intentional for IEEE 754 conformance
+many_single_char_names = "allow"
+case_sensitive_file_extension_comparisons = "allow"
 
 [workspace.dependencies]
 risky-core = { path = "crates/risky-core" }
@@ -60,6 +73,7 @@ risky-elf = { path = "crates/risky-elf" }
 risky-syscall = { path = "crates/risky-syscall" }
 risky-runtime = { path = "crates/risky-runtime" }
 thiserror = "2"
+libm = "0.2"
 
 [profile.release]
 opt-level = 3

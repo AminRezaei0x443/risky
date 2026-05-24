@@ -49,7 +49,12 @@ pub trait GuestMemory {
     fn write_u32(&mut self, addr: u64, val: u32) -> Result<(), MemFault>;
     fn write_u64(&mut self, addr: u64, val: u64) -> Result<(), MemFault>;
 
-    /// Instruction fetch. Requires `X` permission. Always a 32-bit word in v0
-    /// (no `C` yet).
+    /// Instruction fetch — 16-bit half. Requires `X` permission. RVC sets
+    /// `IALIGN=16` so all instruction addresses must be 2-byte aligned.
+    fn fetch_u16(&self, addr: u64) -> Result<u16, MemFault>;
+
+    /// Instruction fetch — 32-bit word. Requires `X` permission. With C
+    /// enabled the address need only be 2-byte aligned; backends may split
+    /// the read into two halves if the word spans a region/page boundary.
     fn fetch_u32(&self, addr: u64) -> Result<u32, MemFault>;
 }

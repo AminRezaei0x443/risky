@@ -10,5 +10,5 @@
 mod parse;
 mod load;
 
-pub use load::{LoadError, LoadOptions, LoadedImage, load_into};
+pub use load::{HWCAP_IMAC, HWCAP_IMAFDC, LoadError, LoadOptions, LoadedImage, load_into};
 pub use parse::{Elf64, ElfError};

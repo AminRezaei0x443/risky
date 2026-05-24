@@ -125,6 +125,81 @@ fn load_store_round_trip() {
 }
 
 #[test]
+fn lr_sc_round_trip() {
+    // addi  x1, x0, 0x100      ; x1 = address (data page)
+    // addi  x2, x0, 42
+    // sd    x2, 0(x1)          ; mem[0x100] = 42
+    // lr.d  x3, (x1)            ; x3 = 42, reservation = (0x100, 8)
+    // addi  x4, x3, 1           ; x4 = 43
+    // sc.d  x5, x4, (x1)        ; mem[0x100] = 43, x5 = 0 (success)
+    // ld    x6, 0(x1)           ; x6 = 43
+    // ebreak
+    let prog = [
+        0x10000093,  // addi x1, x0, 0x100
+        0x02a00113,  // addi x2, x0, 42
+        0x0020b023,  // sd x2, 0(x1)
+        0x1000b1af,  // lr.d x3, (x1)
+        0x00118213,  // addi x4, x3, 1
+        0x1840b2af,  // sc.d x5, x4, (x1)
+        0x0000b303,  // ld x6, 0(x1)
+        0x00100073,  // ebreak
+    ];
+
+    let base = 0x10000;
+    let mut mem = ContigArena::new(0, 0x100000);
+    mem.map(base, 0x1000, Perm::RX).unwrap();
+    mem.map(0, 0x1000, Perm::RW).unwrap();
+    let prog_bytes: Vec<u8> = prog.iter().flat_map(|w: &u32| w.to_le_bytes()).collect();
+    mem.write_bytes_unchecked(base, &prog_bytes).unwrap();
+
+    let mut cpu = Cpu64::new();
+    cpu.pc = base;
+    for _ in 0..100 {
+        if let StepOutcome::Trapped(t) = step(&mut cpu, &mut mem) {
+            assert!(matches!(t, Trap::Breakpoint { .. }));
+            break;
+        }
+    }
+    assert_eq!(cpu.x(3), 42, "LR.D loaded value");
+    assert_eq!(cpu.x(5), 0, "SC.D succeeded");
+    assert_eq!(cpu.x(6), 43, "post-SC memory has new value");
+}
+
+#[test]
+fn sc_fails_after_intervening_store() {
+    // addi  x1, x0, 0x100
+    // addi  x2, x0, 7
+    // lr.d  x3, (x1)            ; reservation = (0x100, 8)
+    // sd    x2, 0(x1)            ; intervening store invalidates
+    // sc.d  x5, x2, (x1)         ; expected: x5 = 1 (fail)
+    // ebreak
+    let prog = [
+        0x10000093,  // addi x1, x0, 0x100
+        0x00700113,  // addi x2, x0, 7
+        0x1000b1af,  // lr.d x3, (x1)
+        0x0020b023,  // sd x2, 0(x1)
+        0x1820b2af,  // sc.d x5, x2, (x1)
+        0x00100073,  // ebreak
+    ];
+    let base = 0x10000;
+    let mut mem = ContigArena::new(0, 0x100000);
+    mem.map(base, 0x1000, Perm::RX).unwrap();
+    mem.map(0, 0x1000, Perm::RW).unwrap();
+    let prog_bytes: Vec<u8> = prog.iter().flat_map(|w: &u32| w.to_le_bytes()).collect();
+    mem.write_bytes_unchecked(base, &prog_bytes).unwrap();
+
+    let mut cpu = Cpu64::new();
+    cpu.pc = base;
+    for _ in 0..100 {
+        if let StepOutcome::Trapped(t) = step(&mut cpu, &mut mem) {
+            assert!(matches!(t, Trap::Breakpoint { .. }));
+            break;
+        }
+    }
+    assert_eq!(cpu.x(5), 1, "SC.D should fail after intervening store");
+}
+
+#[test]
 fn w_ops_sign_extend() {
     // lui  x1, 0x80000     ; x1 = 0xffffffff_80000000 after sign-extend? No — LUI is unsigned 20-bit.
     // Actually LUI loads the constant into bits 31:12 sign-extended to 64 bits.

@@ -53,7 +53,7 @@ struct RunOpts {
     instructions: Option<u64>,
     stack_top: Option<u64>,
     no_stack: bool,
-    _guest_args: Vec<String>,
+    guest_args: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -80,7 +80,7 @@ impl Cmd {
                         "--stack-top" => o.stack_top = Some(parse_u64(iter.next())?),
                         "--no-stack" => o.no_stack = true,
                         "--" => {
-                            o._guest_args = iter.map(|s| s.clone()).collect();
+                            o.guest_args = iter.map(|s| s.clone()).collect();
                             break;
                         }
                         s if !s.starts_with('-') && o.elf.is_empty() => o.elf = s.to_string(),
@@ -134,9 +134,13 @@ fn run_cmd(opts: RunOpts) -> ExitCode {
     let mut cfg = RuntimeConfig::default();
     if let Some(m) = opts.mem { cfg.mem_size = m; }
     if let Some(b) = opts.mem_base { cfg.mem_base = b; }
-    if let Some(i) = opts.instructions { cfg.instruction_limit = i; }
+    if let Some(i) = opts.instructions { cfg.limits.instruction_limit = i; }
     if let Some(s) = opts.stack_top { cfg.stack_top = s; }
     if opts.no_stack { cfg.linux_stack = false; }
+    // argv[0] = program path, plus any -- args after.
+    cfg.argv = std::iter::once(opts.elf.as_bytes().to_vec())
+        .chain(opts.guest_args.iter().map(|s| s.as_bytes().to_vec()))
+        .collect();
 
     let mut rt = match Runtime::instantiate(&module, cfg) {
         Ok(r) => r,
@@ -173,7 +177,7 @@ fn test_cmd(opts: TestOpts) -> ExitCode {
 
     let mut cfg = RuntimeConfig::default();
     if let Some(m) = opts.mem { cfg.mem_size = m; }
-    if let Some(i) = opts.instructions { cfg.instruction_limit = i; }
+    if let Some(i) = opts.instructions { cfg.limits.instruction_limit = i; }
     cfg.linux_stack = false;
     cfg.mode = risky_runtime::RunMode::TestRunner { tohost_addr: tohost };
 

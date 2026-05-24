@@ -10,10 +10,11 @@ pub mod cpu;
 pub mod decode;
 pub mod interp;
 pub mod mem;
+pub mod rvc;
 pub mod trap;
 pub mod xlen;
 
-pub use cpu::Cpu64;
+pub use cpu::{Cpu64, Reservation};
 pub use decode::{Instr, decode};
 pub use interp::{StepOutcome, step};
 pub use mem::{GuestMemory, MemFault, Perm};

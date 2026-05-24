@@ -29,10 +29,9 @@ fn panic(_: &PanicInfo) -> ! {
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
+    // RVC is allowed — the assembler may emit compressed encoding where
+    // applicable. risky decodes it as of M1.
     naked_asm!(
-        ".option push",
-        ".option norvc",
-        ".option arch, -c",
         // a0 = accumulator, a1 = counter, a2 = limit
         "li   a0, 0",
         "li   a1, 1",
@@ -48,6 +47,5 @@ pub extern "C" fn _start() -> ! {
         "ecall",
         // unreachable; spin if ecall somehow returns
         "2: j 2b",
-        ".option pop",
     )
 }

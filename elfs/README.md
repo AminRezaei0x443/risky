@@ -28,9 +28,30 @@ cargo run -p risky-cli -- run \
 
 ## Fixtures
 
-| Name    | What it does                                         | Exit |
-| ------- | ---------------------------------------------------- | ---- |
-| `arith` | Sum 1..=10, double, subtract 12; ecall exit.         | 98   |
+| Name         | What it does                                                          | Exit |
+| ------------ | --------------------------------------------------------------------- | ---- |
+| `arith`      | Sum 1..=10, double, subtract 12; ecall exit.                          | 98   |
+| `hello`      | Writes "hello from risky\n" via raw write(2), exits.                  | 0    |
+| `echo_argc`  | Reads argc from sp; exits with that. Validates stack/argv setup.      | argc |
+| `musl_hello` | C program linked against static musl; printf via write/writev/_Exit.  | 0    |
+
+### Building `musl_hello`
+
+Requires Zig (`brew install zig`). Cache uses a project-local `.zig-cache`
+to avoid touching `~/.cache/zig`:
+
+```sh
+cd elfs/musl_hello
+ZIG_GLOBAL_CACHE_DIR=$PWD/.zig-cache \
+ZIG_LOCAL_CACHE_DIR=$PWD/.zig-cache \
+zig cc -target riscv64-linux-musl \
+       -mcpu=generic_rv64+m+a+c-d-f \
+       -static -O2 \
+       -o musl_hello main.c
+```
+
+`-mcpu=generic_rv64+m+a+c-d-f` enables IMAC and disables D/F — risky M1
+has no F+D support yet, so the soft-float musl ABI is required.
 
 ## Why naked asm?
 

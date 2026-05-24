@@ -227,8 +227,18 @@ impl GuestMemory for ContigArena {
     }
 
     #[inline]
+    fn fetch_u16(&self, addr: u64) -> Result<u16, MemFault> {
+        if addr & 1 != 0 {
+            return Err(MemFault::Misaligned { addr, len: 2 });
+        }
+        let off = self.check_access(addr, 2, Perm::X)?;
+        Ok(u16::from_le_bytes(self.bytes[off..off + 2].try_into().unwrap()))
+    }
+
+    #[inline]
     fn fetch_u32(&self, addr: u64) -> Result<u32, MemFault> {
-        if addr & 3 != 0 {
+        // RVC: IALIGN=16, so 2-byte alignment is sufficient.
+        if addr & 1 != 0 {
             return Err(MemFault::Misaligned { addr, len: 4 });
         }
         let off = self.check_access(addr, 4, Perm::X)?;
@@ -264,10 +274,13 @@ mod tests {
     }
 
     #[test]
-    fn misaligned_fetch() {
+    fn fetch_u32_accepts_2_aligned() {
+        // With RVC support, fetch_u32 only requires 2-byte alignment.
         let mut a = ContigArena::new(0x1000, 0x4000);
         a.map(0x1000, 0x1000, Perm::RX).unwrap();
-        let err = a.fetch_u32(0x1002).unwrap_err();
+        assert!(a.fetch_u32(0x1002).is_ok());
+        // 1-aligned still errors.
+        let err = a.fetch_u32(0x1001).unwrap_err();
         assert!(matches!(err, MemFault::Misaligned { .. }));
     }
 
