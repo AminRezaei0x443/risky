@@ -835,7 +835,16 @@ fn execute<M: GuestMemory>(
     }
 
     cpu.pc = next_pc;
-    cpu.instret = cpu.instret.wrapping_add(1);
+    // Fused ops represent two original RISC-V instructions; count both.
+    let inc = match instr {
+        Instr::FusedAuipcAddi { .. }
+        | Instr::FusedLuiAddi { .. }
+        | Instr::FusedAuipcJalr { .. }
+        | Instr::FusedZext32 { .. }
+        | Instr::FusedSext32 { .. } => 2,
+        _ => 1,
+    };
+    cpu.instret = cpu.instret.wrapping_add(inc);
     StepOutcome::Ok
 }
 

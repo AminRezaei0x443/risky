@@ -243,13 +243,18 @@ impl<H: SyscallHandler> Runtime<H> {
                     break StepOutcome::Ok;
                 }
                 let pc = self.cpu.pc;
-                let outcome = if let Some(slot) = pre.slot(pc) {
-                    step_with_instr(&mut self.cpu, &mut self.mem, pc, slot.instr, u64::from(slot.length))
+                let (outcome, retired) = if let Some(slot) = pre.slot(pc) {
+                    // Fused slots (length == 8) represent two original
+                    // RISC-V instructions; count both for instret/limit
+                    // accounting so the count matches the reference interp.
+                    let n = if slot.length == 8 { 2 } else { 1 };
+                    let r = step_with_instr(&mut self.cpu, &mut self.mem, pc, slot.instr, u64::from(slot.length));
+                    (r, n)
                 } else {
-                    step(&mut self.cpu, &mut self.mem)
+                    (step(&mut self.cpu, &mut self.mem), 1)
                 };
                 match outcome {
-                    StepOutcome::Ok => state.retired += 1,
+                    StepOutcome::Ok => state.retired += retired,
                     other => break other,
                 }
             };

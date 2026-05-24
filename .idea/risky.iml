@@ -7,10 +7,13 @@
       <sourceFolder url="file://$MODULE_DIR$/crates/risky-core/tests" isTestSource="true" />
       <sourceFolder url="file://$MODULE_DIR$/crates/risky-elf/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/risky-memory/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/risky-memory/tests" isTestSource="true" />
       <sourceFolder url="file://$MODULE_DIR$/crates/risky-runtime/benches" isTestSource="true" />
       <sourceFolder url="file://$MODULE_DIR$/crates/risky-runtime/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/risky-runtime/tests" isTestSource="true" />
       <sourceFolder url="file://$MODULE_DIR$/crates/risky-syscall/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/risky-syscall/tests" isTestSource="true" />
+      <excludeFolder url="file://$MODULE_DIR$/crates/risky-runtime/target" />
       <excludeFolder url="file://$MODULE_DIR$/target" />
     </content>
     <orderEntry type="inheritedJdk" />

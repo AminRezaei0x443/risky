@@ -14,6 +14,9 @@ use risky_core::{Cpu64, GuestMemory};
 use std::io::{self, Write};
 
 pub mod nr;
+pub mod vfs;
+
+use vfs::{VirtualFs, vfs_errno};
 
 /// Outcome of a syscall invocation.
 #[derive(Clone, Debug)]
@@ -36,7 +39,6 @@ pub trait SyscallHandler {
 }
 
 /// Linux-like userspace handler. Holds the brk pointer and a small fd table.
-#[derive(Debug)]
 pub struct LinuxLike {
     /// Configured initial program break (top of `.bss`, page-aligned).
     pub brk_base: u64,
@@ -58,6 +60,30 @@ pub struct LinuxLike {
 
     /// Counts of unknown syscalls (number -> count) for observability.
     pub unknown_counts: std::collections::BTreeMap<u64, u64>,
+
+    /// Virtual filesystem routing for `openat`/`close`/`read`/`lseek`/
+    /// `fstat`. Default is [`vfs::Empty`] — no files visible to the guest.
+    pub vfs: Box<dyn VirtualFs + Send>,
+}
+
+impl std::fmt::Debug for LinuxLike {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `vfs` is `dyn VirtualFs + Send` (no Debug bound). Format only
+        // the introspectable fields; this is for diagnostics, not for
+        // round-tripping state.
+        f.debug_struct("LinuxLike")
+            .field("brk_base", &self.brk_base)
+            .field("brk_current", &self.brk_current)
+            .field("brk_max", &self.brk_max)
+            .field("mmap_top", &self.mmap_top)
+            .field("mmap_floor", &self.mmap_floor)
+            .field("captured_stdout_len", &self.captured_stdout.len())
+            .field("captured_stderr_len", &self.captured_stderr.len())
+            .field("passthrough_io", &self.passthrough_io)
+            .field("unknown_counts", &self.unknown_counts)
+            .field("vfs", &"<dyn VirtualFs>")
+            .finish()
+    }
 }
 
 impl Default for LinuxLike {
@@ -78,7 +104,15 @@ impl LinuxLike {
             captured_stderr: Vec::new(),
             passthrough_io: true,
             unknown_counts: std::collections::BTreeMap::new(),
+            vfs: Box::new(vfs::Empty),
         }
+    }
+
+    /// Install a custom `VirtualFs`. Default is [`vfs::Empty`].
+    #[must_use]
+    pub fn with_vfs(mut self, vfs: impl VirtualFs + Send + 'static) -> Self {
+        self.vfs = Box::new(vfs);
+        self
     }
 
     /// Configure the initial program break and mmap region. Called by the
@@ -148,12 +182,12 @@ impl SyscallHandler for LinuxLike {
             nr::UNAME => self.sys_uname(mem, args[0]),
             nr::IOCTL => self.sys_ioctl(args[0], args[1]),
             nr::FSTAT => self.sys_fstat(mem, args[0], args[1]),
-            nr::NEWFSTATAT => -ENOENT, // no filesystem in M1
+            nr::NEWFSTATAT => -ENOENT, // path-based fstat not yet wired through VFS
             nr::READLINKAT => -EINVAL,
-            nr::OPENAT => -ENOENT,
-            nr::CLOSE => 0, // closing a virtual fd is a noop
-            nr::LSEEK => -ESPIPE,
-            nr::READ => -EAGAIN,    // no stdin in M1
+            nr::OPENAT => self.sys_openat(mem, args[0] as i32, args[1], args[2] as i32, args[3] as u32),
+            nr::CLOSE => self.sys_close(args[0] as i32),
+            nr::LSEEK => self.sys_lseek(args[0] as i32, args[1] as i64, args[2] as i32),
+            nr::READ => self.sys_read(mem, args[0] as i32, args[1], args[2]),
             nr::READV => -EAGAIN,
 
             // Process-identity
@@ -336,21 +370,99 @@ impl LinuxLike {
     }
 
     fn sys_fstat(&mut self, mem: &mut dyn GuestMemory, fd: u64, statbuf: u64) -> i64 {
-        // Zero-fill struct stat (144 bytes on RV64 Linux). Set st_mode so
-        // stdin/out/err look like a character device.
         for i in 0..144u64 {
             if mem.write_u8(statbuf + i, 0).is_err() {
                 return -EFAULT;
             }
         }
-        // st_mode is at offset 16; S_IFCHR = 0o020000
+        // st_mode is at offset 16 in struct stat.
         if fd <= 2 {
-            let mode: u32 = 0o020000 | 0o666;
-            if mem.write_u32(statbuf + 16, mode).is_err() {
+            // stdio is a character device.
+            let m: u32 = vfs::mode::S_IFCHR | 0o666;
+            if mem.write_u32(statbuf + 16, m).is_err() {
+                return -EFAULT;
+            }
+            return 0;
+        }
+        // Route through the VFS for any other fd.
+        let st = match self.vfs.fstat(fd as i32) {
+            Ok(s) => s,
+            Err(e) => return vfs_errno(e),
+        };
+        if mem.write_u32(statbuf + 16, st.mode).is_err()
+            || mem.write_u64(statbuf + 48, st.size).is_err()
+            || mem.write_u64(statbuf + 0, st.ino).is_err()
+        {
+            return -EFAULT;
+        }
+        0
+    }
+
+    fn sys_openat(
+        &mut self,
+        mem: &mut dyn GuestMemory,
+        dirfd: i32,
+        path_ptr: u64,
+        flags: i32,
+        mode: u32,
+    ) -> i64 {
+        // Read a NUL-terminated path string from guest memory (cap 4096).
+        let mut path = Vec::with_capacity(64);
+        for i in 0..4096u64 {
+            let Ok(b) = mem.read_u8(path_ptr + i) else {
+                return -EFAULT;
+            };
+            if b == 0 {
+                break;
+            }
+            path.push(b);
+            if path.len() >= 4096 {
+                return -EINVAL;
+            }
+        }
+        match self.vfs.openat(dirfd, &path, flags, mode) {
+            Ok(fd) => fd as i64,
+            Err(e) => vfs_errno(e),
+        }
+    }
+
+    fn sys_close(&mut self, fd: i32) -> i64 {
+        if (0..=2).contains(&fd) {
+            // Don't close stdio — embedders rely on it staying open.
+            return 0;
+        }
+        match self.vfs.close(fd) {
+            Ok(()) => 0,
+            Err(e) => vfs_errno(e),
+        }
+    }
+
+    fn sys_read(&mut self, mem: &mut dyn GuestMemory, fd: i32, buf_ptr: u64, count: u64) -> i64 {
+        if fd == 0 {
+            // No stdin in M3.
+            return -EAGAIN;
+        }
+        let mut tmp = vec![0u8; count.min(1 << 20) as usize];
+        let n = match self.vfs.read(fd, &mut tmp) {
+            Ok(n) => n,
+            Err(e) => return vfs_errno(e),
+        };
+        for (i, b) in tmp[..n].iter().enumerate() {
+            if mem.write_u8(buf_ptr + i as u64, *b).is_err() {
                 return -EFAULT;
             }
         }
-        0
+        n as i64
+    }
+
+    fn sys_lseek(&mut self, fd: i32, offset: i64, whence: i32) -> i64 {
+        if (0..=2).contains(&fd) {
+            return -ESPIPE;
+        }
+        match self.vfs.lseek(fd, offset, whence) {
+            Ok(off) => off,
+            Err(e) => vfs_errno(e),
+        }
     }
 
     fn sys_prlimit64(
