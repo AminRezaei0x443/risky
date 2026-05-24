@@ -55,6 +55,13 @@ pub struct ExecMem {
 // finalizes on one thread.
 unsafe impl Send for ExecMem {}
 
+// Safe to share immutable references between threads. After `finalize`,
+// the mapping is exec-only and never written through `&self`. Mutating
+// methods (`write`, `finalize`) take `&mut self`, so the only operation
+// that can race is reading the function pointer / dispatching into the
+// code — both are race-free on read-only executable memory.
+unsafe impl Sync for ExecMem {}
+
 impl ExecMem {
     /// Allocate `size` bytes of executable memory rounded up to a page.
     pub fn alloc(size: usize) -> Result<Self, ExecError> {

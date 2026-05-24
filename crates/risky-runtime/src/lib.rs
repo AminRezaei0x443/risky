@@ -5,6 +5,8 @@
 //! Engines, sparse pages, snapshots, and cancellation land in later
 //! milestones.
 
+#[cfg(target_arch = "aarch64")]
+mod jit;
 mod limits;
 mod module;
 mod runtime;

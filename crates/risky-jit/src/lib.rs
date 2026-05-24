@@ -12,6 +12,7 @@ pub mod aarch64;
 #[cfg(target_arch = "aarch64")]
 pub mod codegen;
 pub mod execmem;
+pub mod helpers;
 
 pub use execmem::{ExecError, ExecMem};
 

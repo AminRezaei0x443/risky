@@ -3,11 +3,16 @@
 //!
 //! ## Calling convention
 //!
-//! Compiled block: `extern "C" fn(cpu: *mut Cpu64) -> u64`.
-//! - Argument: pointer to the guest CPU state in `x0`.
+//! Compiled block: `extern "C" fn(cpu: *mut Cpu64, arena: *mut ContigArena) -> u64`.
+//! - `x0`: pointer to the guest CPU state.
+//! - `x1`: pointer to the guest memory backend (only ContigArena in M6).
 //! - Returns: the "stop reason" code (`STOP_*` constants). The runtime
 //!   inspects the code + reads `cpu.pc` to decide whether to call the
 //!   next block, fall back to the interpreter, or exit.
+//!
+//! The arena pointer is saved into a callee-saved (`x22`) on entry so
+//! the block body can call helper functions and use the arena from
+//! anywhere.
 //!
 //! ## Register strategy
 //!
@@ -60,17 +65,109 @@ fn instret_off() -> u32 { core::mem::offset_of!(Cpu64, instret) as u32 }
 
 // ---- Host register choices.
 //
-// x0      = cpu base pointer (preserved across block; AAPCS callee
-//           clobbers but we never call into helpers in M5 baseline so
-//           keeping it live across the whole block is fine).
+// x0      = scratch + first arg to helpers (entry-time: cpu pointer)
+// x1      = scratch + second arg to helpers (entry-time: arena pointer)
 // x9-x15  = caller-saved scratch we freely clobber.
+// x21     = pinned cpu pointer (callee-saved; survives helper calls)
+// x22     = pinned arena pointer (callee-saved; survives helper calls)
+// x23..x28 = pinned guest registers (callee-saved; survive helper calls)
+//
+// We pin x21/x22 in a prologue/epilogue so helper calls don't clobber
+// them. For self-loop blocks the prologue also saves x19/x20 (instret
+// accumulator + iter budget). Pinned guest regs (x23..x28) are loaded
+// from `cpu.xregs[]` at block entry and flushed back at exit.
 
-const CPU_BASE: Reg = Reg(0);
+const CPU_BASE: Reg = Reg(21);
+const ARENA_PTR: Reg = Reg(22);
 
 const T_RS1: Reg = Reg(9);
 const T_RS2: Reg = Reg(10);
 const T_RD:  Reg = Reg(11);
 const T_TMP: Reg = Reg(12);
+
+/// Host callee-saved registers available for guest-register pinning.
+/// Picked to avoid x19/x20 (self-loop accumulator + iter budget),
+/// x21/x22 (cpu/arena), and x29/x30 (FP/LR).
+const PIN_HOSTS: [Reg; 6] = [Reg(23), Reg(24), Reg(25), Reg(26), Reg(27), Reg(28)];
+
+/// Per-block mapping from guest register index → host pinned register.
+/// `map[i]` is `Some(host)` when guest reg `i` is pinned.
+#[derive(Default, Debug, Clone)]
+struct Pinning {
+    map: [Option<Reg>; 32],
+    /// Ordered list of `(guest_idx, host_reg)` pairs for prologue load
+    /// + epilogue flush.
+    pinned: Vec<(u8, Reg)>,
+}
+
+impl Pinning {
+    fn host_for(&self, guest_idx: u8) -> Option<Reg> {
+        if guest_idx as usize >= 32 { return None; }
+        self.map[guest_idx as usize]
+    }
+}
+
+/// Pick up to `PIN_HOSTS.len()` hot guest registers from a sequence of
+/// instructions and assign them to host pinned registers. The scanner
+/// counts every read + write of every guest reg across the body, then
+/// picks the most-frequent (skipping `x0` and any reg with fewer than
+/// `min_uses` references — pinning costs ~3 memory ops per reg in
+/// prologue/epilogue, so a reg with 1-2 uses is a net loss).
+fn pin_for_ops<'a>(ops: impl IntoIterator<Item = &'a Instr>, min_uses: u32) -> Pinning {
+    let mut counts = [0u32; 32];
+    for instr in ops {
+        for r in instr_xregs(instr) {
+            counts[r as usize] += 1;
+        }
+    }
+    let mut indexed: Vec<(u8, u32)> = counts
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| *i != 0 && **c >= min_uses)
+        .map(|(i, c)| (i as u8, *c))
+        .collect();
+    indexed.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut pin = Pinning::default();
+    for ((guest_idx, _), host) in indexed.iter().zip(PIN_HOSTS.iter()) {
+        pin.map[*guest_idx as usize] = Some(*host);
+        pin.pinned.push((*guest_idx, *host));
+    }
+    pin
+}
+
+/// Minimum body references for a guest reg to be worth pinning in a
+/// `compile_normal` block — the block pays prologue+epilogue cost on
+/// every re-entry from the runtime, so we need ≥3 uses to amortize.
+const NORMAL_PIN_MIN_USES: u32 = 3;
+
+/// Minimum body references for `compile_self_loop` — the inner-loop
+/// iteration count (`SELF_LOOP_BUDGET`) amortizes prologue cost, so any
+/// reg referenced at all benefits from pinning.
+const LOOP_PIN_MIN_USES: u32 = 1;
+
+/// Every guest x-register read or written by `instr`. Used by the
+/// pinning scanner; ordering doesn't matter (we count).
+#[allow(clippy::enum_glob_use)]
+fn instr_xregs(instr: &Instr) -> Vec<u8> {
+    use risky_core::decode::Instr::*;
+    match *instr {
+        Lui { rd, .. } | Auipc { rd, .. }
+        | FusedLuiAddi { rd, .. } | FusedAuipcAddi { rd, .. } => vec![rd],
+        Addi { rd, rs1, .. } | Slti { rd, rs1, .. } | Sltiu { rd, rs1, .. }
+        | Xori { rd, rs1, .. } | Ori { rd, rs1, .. } | Andi { rd, rs1, .. } => vec![rd, rs1],
+        Add { rd, rs1, rs2 } | Sub { rd, rs1, rs2 }
+        | And { rd, rs1, rs2 } | Or  { rd, rs1, rs2 } | Xor { rd, rs1, rs2 } => vec![rd, rs1, rs2],
+        Beq { rs1, rs2, .. } | Bne { rs1, rs2, .. }
+        | Blt { rs1, rs2, .. } | Bge { rs1, rs2, .. }
+        | Bltu { rs1, rs2, .. } | Bgeu { rs1, rs2, .. } => vec![rs1, rs2],
+        Jal  { rd, .. } => vec![rd],
+        Lb { rd, rs1, .. } | Lh { rd, rs1, .. } | Lw { rd, rs1, .. } | Ld { rd, rs1, .. }
+        | Lbu { rd, rs1, .. } | Lhu { rd, rs1, .. } | Lwu { rd, rs1, .. } => vec![rd, rs1],
+        Sb { rs1, rs2, .. } | Sh { rs1, rs2, .. }
+        | Sw { rs1, rs2, .. } | Sd { rs1, rs2, .. } => vec![rs1, rs2],
+        _ => vec![],
+    }
+}
 
 // ---- Codegen entry
 
@@ -84,6 +181,15 @@ pub struct CompiledBlock {
     pub instr_count: u32,
 }
 
+/// Max RISC-V instructions per JIT block.
+pub const MAX_BLOCK_INSTS: u32 = 256;
+
+/// Iteration budget for in-place self-loops. After this many iterations
+/// the block bails to the runtime so limit-checks and `tohost` polling
+/// can happen. 4096 iters × small block ≈ tens of thousands of ops per
+/// JIT entry, which dwarfs the per-iter check cost.
+pub const SELF_LOOP_BUDGET: u32 = 4096;
+
 /// Compile a basic block starting at `start_pc` by walking the
 /// predecoded slot table. Stops at the first unsupported op (memory,
 /// syscall, indirect branch, etc.), at a direct branch or jump
@@ -92,72 +198,483 @@ pub fn compile_block(
     predecoded: &risky_core::Predecoded,
     start_pc: u64,
 ) -> Option<CompiledBlock> {
-    const MAX_BLOCK_INSTS: u32 = 256;
+    // First scan: figure out the shape so we can pick the best codegen.
+    let shape = classify(predecoded, start_pc)?;
+    match shape {
+        BlockShape::SelfLoop { body, branch, exit_pc, retire_per_iter } => {
+            Some(compile_self_loop(start_pc, body, branch, exit_pc, retire_per_iter))
+        }
+        BlockShape::Normal => compile_normal(predecoded, start_pc),
+    }
+}
 
-    let mut e = Emit::new();
+#[derive(Debug)]
+enum BlockShape {
+    /// Straight-line block; use the default codegen path.
+    Normal,
+    /// Block ends in a direct conditional branch back to `start_pc`.
+    /// Body holds every op before the branch.
+    SelfLoop {
+        body: Vec<(u64, Instr, u64)>, // (pc, instr, length)
+        branch: BranchInfo,
+        /// PC the not-taken branch falls through to (= terminator_pc + length).
+        exit_pc: u64,
+        /// Total RISC-V instructions retired per loop iteration.
+        retire_per_iter: u32,
+    },
+}
+
+#[derive(Copy, Clone, Debug)]
+struct BranchInfo {
+    rs1: u8,
+    rs2: u8,
+    cond: Cond,
+}
+
+/// Pre-scan a block to decide whether it qualifies for the self-loop
+/// optimization. Returns `None` if the block is empty / starts at an
+/// unhandleable op (so the runtime falls back to interp immediately).
+fn classify(predecoded: &risky_core::Predecoded, start_pc: u64) -> Option<BlockShape> {
     let mut pc = start_pc;
-    let mut count: u32 = 0;
+    let mut body: Vec<(u64, Instr, u64)> = Vec::new();
+    let mut retire_per_iter: u32 = 0;
 
-    // Emit fall-through prologue: we don't need to save/restore anything
-    // because we use only caller-saved registers. (x0 is the only "live"
-    // register at entry — the cpu pointer.)
+    for _ in 0..MAX_BLOCK_INSTS {
+        let slot = predecoded.slot(pc)?;
+        let length = u64::from(slot.length);
+        let delta: u32 = if slot.length == 8 { 2 } else { 1 };
 
-    loop {
-        if count >= MAX_BLOCK_INSTS {
-            // End of cap — exit cleanly with cpu.pc set to current.
-            emit_set_pc_imm(&mut e, pc);
-            emit_bump_instret(&mut e, count as i64);
-            emit_return(&mut e, STOP_NEXT_BLOCK);
-            break;
+        // Direct conditional branches → terminator. Detect self-loop.
+        if let Some(cond) = branch_cond(&slot.instr) {
+            let imm = branch_imm(&slot.instr);
+            let target = pc.wrapping_add(imm as u64);
+            let exit_pc = pc.wrapping_add(length);
+            retire_per_iter += delta;
+            if target == start_pc && !body.is_empty() {
+                let (rs1, rs2) = branch_regs(&slot.instr);
+                return Some(BlockShape::SelfLoop {
+                    body,
+                    branch: BranchInfo { rs1, rs2, cond },
+                    exit_pc,
+                    retire_per_iter,
+                });
+            }
+            // Conditional branch but not self-loop: default codegen.
+            return Some(BlockShape::Normal);
         }
 
+        // Any other op — record and continue, unless not lowerable.
+        if !op_is_straight_lowerable(&slot.instr) {
+            return Some(BlockShape::Normal);
+        }
+        body.push((pc, slot.instr, length));
+        retire_per_iter += delta;
+        pc += length;
+    }
+    Some(BlockShape::Normal)
+}
+
+/// Whether `try_emit` can handle this op as a `Straight` outcome (no
+/// branches, no `Unsupported`). Used by the classifier to validate
+/// candidate self-loop body ops.
+fn op_is_straight_lowerable(instr: &Instr) -> bool {
+    matches!(
+        instr,
+        Instr::Lui { .. }
+        | Instr::Auipc { .. }
+        | Instr::FusedLuiAddi { .. }
+        | Instr::FusedAuipcAddi { .. }
+        | Instr::Addi { .. }
+        | Instr::Slti { .. } | Instr::Sltiu { .. }
+        | Instr::Xori { .. } | Instr::Ori { .. } | Instr::Andi { .. }
+        | Instr::Add { .. } | Instr::Sub { .. }
+        | Instr::And { .. } | Instr::Or { .. } | Instr::Xor { .. }
+    )
+}
+
+fn branch_cond(instr: &Instr) -> Option<Cond> {
+    Some(match instr {
+        Instr::Beq  { .. } => Cond::EQ,
+        Instr::Bne  { .. } => Cond::NE,
+        Instr::Blt  { .. } => Cond::LT,
+        Instr::Bge  { .. } => Cond::GE,
+        Instr::Bltu { .. } => Cond::LO,
+        Instr::Bgeu { .. } => Cond::HS,
+        _ => return None,
+    })
+}
+
+fn branch_imm(instr: &Instr) -> i64 {
+    match *instr {
+        Instr::Beq  { imm, .. }
+        | Instr::Bne  { imm, .. }
+        | Instr::Blt  { imm, .. }
+        | Instr::Bge  { imm, .. }
+        | Instr::Bltu { imm, .. }
+        | Instr::Bgeu { imm, .. } => imm,
+        _ => 0,
+    }
+}
+
+fn branch_regs(instr: &Instr) -> (u8, u8) {
+    match *instr {
+        Instr::Beq  { rs1, rs2, .. }
+        | Instr::Bne  { rs1, rs2, .. }
+        | Instr::Blt  { rs1, rs2, .. }
+        | Instr::Bge  { rs1, rs2, .. }
+        | Instr::Bltu { rs1, rs2, .. }
+        | Instr::Bgeu { rs1, rs2, .. } => (rs1, rs2),
+        _ => (0, 0),
+    }
+}
+
+/// Synthesize a placeholder Instr representing a self-loop's back-branch
+/// for the pinning scanner — the scanner only inspects rs1/rs2.
+fn synthetic_branch(b: BranchInfo) -> Instr {
+    Instr::Beq { rs1: b.rs1, rs2: b.rs2, imm: 0 }
+}
+
+/// How a scanned normal block ended. Drives the epilogue stop-code +
+/// whether we have to write `cpu.pc` ourselves (terminators already did).
+enum NormalEnd {
+    /// Last collected op is a Terminator (branch/JAL) — it already
+    /// wrote `cpu.pc`. Emit `STOP_NEXT_BLOCK`.
+    Terminator,
+    /// `pc` reached `MAX_BLOCK_INSTS` worth of retires before a
+    /// terminator. Need to write `cpu.pc = at`. Emit `STOP_NEXT_BLOCK`.
+    MaxReached(u64),
+    /// `pc` hit an unsupported op or a missing slot. Need to write
+    /// `cpu.pc = at`. Emit `STOP_UNSUPPORTED`.
+    Stop(u64),
+}
+
+/// Predicate matching [`try_emit`]'s outcome shape, used by the scanner.
+#[allow(clippy::enum_glob_use)]
+fn classify_emit(instr: &Instr) -> EmitOutcome {
+    use Instr::*;
+    match instr {
+        Lui { .. } | Auipc { .. } | FusedLuiAddi { .. } | FusedAuipcAddi { .. }
+        | Addi { .. } | Slti { .. } | Sltiu { .. }
+        | Xori { .. } | Ori { .. } | Andi { .. }
+        | Add { .. } | Sub { .. } | And { .. } | Or { .. } | Xor { .. }
+        | Lb { .. } | Lh { .. } | Lw { .. } | Ld { .. }
+        | Lbu { .. } | Lhu { .. } | Lwu { .. }
+        | Sb { .. } | Sh { .. } | Sw { .. } | Sd { .. } => EmitOutcome::Straight,
+        Beq { .. } | Bne { .. } | Blt { .. } | Bge { .. } | Bltu { .. } | Bgeu { .. }
+        | Jal { .. } => EmitOutcome::Terminator,
+        _ => EmitOutcome::Unsupported,
+    }
+}
+
+/// Default (non-self-loop) codegen path. Walks the slot table to
+/// collect ops first so we can compute pinning, then emits with that
+/// pinning in effect.
+fn compile_normal(
+    predecoded: &risky_core::Predecoded,
+    start_pc: u64,
+) -> Option<CompiledBlock> {
+    let mut ops: Vec<(Instr, u64, u64)> = Vec::new();
+    let mut retired: u32 = 0;
+    let mut pc = start_pc;
+    let end = loop {
+        if retired >= MAX_BLOCK_INSTS {
+            break NormalEnd::MaxReached(pc);
+        }
         let Some(slot) = predecoded.slot(pc) else {
-            // Off the predecoded map (e.g. fell into trap_vector).
-            emit_set_pc_imm(&mut e, pc);
-            emit_bump_instret(&mut e, count as i64);
-            emit_return(&mut e, STOP_UNSUPPORTED);
-            break;
+            break NormalEnd::Stop(pc);
         };
-
         let length = u64::from(slot.length);
-
-        // Fused ops (length == 8) represent two RISC-V instructions for
-        // retired-count purposes — match the interpreter's convention.
-        let retire_delta: u32 = if slot.length == 8 { 2 } else { 1 };
-
-        match try_emit(&mut e, slot.instr, pc, length) {
+        let delta: u32 = if slot.length == 8 { 2 } else { 1 };
+        match classify_emit(&slot.instr) {
             EmitOutcome::Straight => {
+                ops.push((slot.instr, pc, length));
+                retired += delta;
                 pc += length;
-                count += retire_delta;
             }
             EmitOutcome::Terminator => {
-                count += retire_delta;
-                emit_bump_instret(&mut e, count as i64);
-                emit_return(&mut e, STOP_NEXT_BLOCK);
-                break;
+                ops.push((slot.instr, pc, length));
+                retired += delta;
+                pc += length;
+                break NormalEnd::Terminator;
             }
             EmitOutcome::Unsupported => {
-                // Can't lower this op. Set cpu.pc so the interpreter
-                // resumes at the right place; return with stop code.
-                emit_set_pc_imm(&mut e, pc);
-                emit_bump_instret(&mut e, count as i64);
-                emit_return(&mut e, STOP_UNSUPPORTED);
-                break;
+                break NormalEnd::Stop(pc);
             }
         }
-    }
+    };
 
-    if count == 0 {
-        // We produced no useful work — don't bother caching.
+    if retired == 0 {
         return None;
     }
 
-    Some(CompiledBlock {
+    let pin = pin_for_ops(ops.iter().map(|(i, _, _)| i), NORMAL_PIN_MIN_USES);
+
+    let mut e = Emit::new();
+    emit_normal_prologue(&mut e, &pin);
+
+    for (instr, op_pc, length) in &ops {
+        match try_emit(&mut e, &pin, *instr, *op_pc, *length) {
+            EmitOutcome::Straight | EmitOutcome::Terminator => {}
+            EmitOutcome::Unsupported => {
+                unreachable!("classifier accepted op that doesn't lower");
+            }
+        }
+    }
+
+    match end {
+        NormalEnd::Terminator => {
+            // Terminator wrote cpu.pc itself.
+            emit_bump_instret(&mut e, retired as i64);
+            emit_normal_epilogue(&mut e, &pin, STOP_NEXT_BLOCK);
+        }
+        NormalEnd::MaxReached(at) => {
+            emit_set_pc_imm(&mut e, at);
+            emit_bump_instret(&mut e, retired as i64);
+            emit_normal_epilogue(&mut e, &pin, STOP_NEXT_BLOCK);
+        }
+        NormalEnd::Stop(at) => {
+            emit_set_pc_imm(&mut e, at);
+            emit_bump_instret(&mut e, retired as i64);
+            emit_normal_epilogue(&mut e, &pin, STOP_UNSUPPORTED);
+        }
+    }
+
+    Some(CompiledBlock { start_pc, end_pc: pc, bytes: e.buf, instr_count: retired })
+}
+
+/// Pinned-host save pairs. Saved/restored as `stp`/`ldp` even if only
+/// the first reg of the pair is in use — wastes 8 bytes per unused
+/// half but keeps the stack layout simple.
+const PIN_PAIRS: [(Reg, Reg); 3] = [
+    (Reg(23), Reg(24)),
+    (Reg(25), Reg(26)),
+    (Reg(27), Reg(28)),
+];
+
+/// Number of pin-save pairs required for `pin`.
+fn pin_num_pairs(pin: &Pinning) -> usize {
+    pin.pinned.len().div_ceil(2)
+}
+
+/// `stp Rt1, Rt2, [sp, #off]` (signed-offset form, 64-bit, off must be
+/// a multiple of 8 in -512..512).
+fn stp_sp_off(e: &mut Emit, rt1: Reg, rt2: Reg, off: i16) {
+    let imm7 = (((off / 8) as i32) as u32) & 0x7f;
+    e.raw(0xa9000000 | (imm7 << 15) | (rt2.idx() << 10) | (31u32 << 5) | rt1.idx());
+}
+/// `ldp Rt1, Rt2, [sp, #off]`.
+fn ldp_sp_off(e: &mut Emit, rt1: Reg, rt2: Reg, off: i16) {
+    let imm7 = (((off / 8) as i32) as u32) & 0x7f;
+    e.raw(0xa9400000 | (imm7 << 15) | (rt2.idx() << 10) | (31u32 << 5) | rt1.idx());
+}
+/// `stp Rt1, Rt2, [sp, #off]!` (pre-indexed; updates SP).
+fn stp_sp_pre(e: &mut Emit, rt1: Reg, rt2: Reg, off: i16) {
+    let imm7 = (((off / 8) as i32) as u32) & 0x7f;
+    e.raw(0xa9800000 | (imm7 << 15) | (rt2.idx() << 10) | (31u32 << 5) | rt1.idx());
+}
+/// `ldp Rt1, Rt2, [sp], #off` (post-indexed; updates SP).
+fn ldp_sp_post(e: &mut Emit, rt1: Reg, rt2: Reg, off: i16) {
+    let imm7 = (((off / 8) as i32) as u32) & 0x7f;
+    e.raw(0xa8c00000 | (imm7 << 15) | (rt2.idx() << 10) | (31u32 << 5) | rt1.idx());
+}
+
+/// Save x21/x22, x29/x30 (LR), and any pinned host regs on the stack;
+/// pin x21/x22 to the cpu and arena pointers; load each pinned guest
+/// reg from `cpu.xregs[i]` into its assigned host reg.
+///
+/// Stack frame (offsets from new SP, low to high):
+///   `0`: x21, x22                  (saved on pre-index)
+///   `16`: x29, x30 (LR)
+///   `32..32+16*pairs`: pinned host regs
+fn emit_normal_prologue(e: &mut Emit, pin: &Pinning) {
+    let pairs = pin_num_pairs(pin);
+    let total: i16 = 32 + 16 * (pairs as i16);
+    stp_sp_pre(e, Reg(21), Reg(22), -total);
+    stp_sp_off(e, Reg(29), Reg(30), 16);
+    for (k, (a, b)) in PIN_PAIRS.iter().enumerate().take(pairs) {
+        stp_sp_off(e, *a, *b, 32 + 16 * (k as i16));
+    }
+    e.mov_reg(Reg(21), Reg(0)); // CPU
+    e.mov_reg(Reg(22), Reg(1)); // ARENA
+    // Load each pinned guest reg from cpu.xregs[i] into its host reg.
+    for (guest_idx, host) in &pin.pinned {
+        e.ldr64(*host, CPU_BASE, xreg_off(*guest_idx));
+    }
+}
+
+/// Flush each pinned host reg back to `cpu.xregs[i]`, restore saved
+/// callee-saves, and return with `code` in x0.
+fn emit_normal_epilogue(e: &mut Emit, pin: &Pinning, code: u64) {
+    for (guest_idx, host) in &pin.pinned {
+        e.str64(*host, CPU_BASE, xreg_off(*guest_idx));
+    }
+    let pairs = pin_num_pairs(pin);
+    let total: i16 = 32 + 16 * (pairs as i16);
+    ldp_sp_off(e, Reg(29), Reg(30), 16);
+    for (k, (a, b)) in PIN_PAIRS.iter().enumerate().take(pairs) {
+        ldp_sp_off(e, *a, *b, 32 + 16 * (k as i16));
+    }
+    ldp_sp_post(e, Reg(21), Reg(22), total);
+    e.mov_u64(Reg(0), code);
+    e.ret();
+}
+
+/// Specialized codegen for blocks whose terminating conditional branch
+/// loops back to `start_pc`. Layout:
+///
+/// ```text
+///   stp  x19, x20, [sp, #-16]!     ; save callee-saves
+///   ldr  x19, [cpu, #instret_off]  ; x19 = local instret
+///   movz x20, #SELF_LOOP_BUDGET    ; x20 = iter budget
+/// loop_top:
+///   sub  x20, x20, #1
+///   cbz  x20, bail
+///   [body ops...]
+///   add  x19, x19, #retire_per_iter
+///   [load rs1, rs2; cmp]
+///   b.cond loop_top                 ; taken → loop
+/// fallthrough:
+///   movz/k T, exit_pc
+///   str  T, [cpu, #pc_off]
+///   b    exit
+/// bail:
+///   movz/k T, start_pc              ; re-enter at the loop head
+///   str  T, [cpu, #pc_off]
+/// exit:
+///   str  x19, [cpu, #instret_off]   ; flush local instret
+///   ldp  x19, x20, [sp], #16
+///   movz x0, #STOP_NEXT_BLOCK
+///   ret
+/// ```
+fn compile_self_loop(
+    start_pc: u64,
+    body: Vec<(u64, Instr, u64)>,
+    branch: BranchInfo,
+    exit_pc: u64,
+    retire_per_iter: u32,
+) -> CompiledBlock {
+    // Build pinning from the body + branch operands (rs1/rs2 of the
+    // back-branch are also reads on every iter).
+    let mut pin_ops: Vec<Instr> = body.iter().map(|(_, i, _)| *i).collect();
+    pin_ops.push(synthetic_branch(branch));
+    let pin = pin_for_ops(pin_ops.iter(), LOOP_PIN_MIN_USES);
+
+    let pairs = pin_num_pairs(&pin);
+    let total: i16 = 32 + 16 * (pairs as i16);
+
+    let mut e = Emit::new();
+
+    // Prologue: save x19/x20 (instret + budget), x21/x22 (cpu/arena),
+    // and any pinned-host pairs. Stack layout:
+    //   #0: x19, x20  (pre-indexed)
+    //   #16: x21, x22
+    //   #32..#32+16*pairs: pinned hosts
+    stp_sp_pre(&mut e, Reg(19), Reg(20), -total);
+    stp_sp_off(&mut e, Reg(21), Reg(22), 16);
+    for (k, (a, b)) in PIN_PAIRS.iter().enumerate().take(pairs) {
+        stp_sp_off(&mut e, *a, *b, 32 + 16 * (k as i16));
+    }
+    e.mov_reg(Reg(21), Reg(0));   // CPU_BASE = x21 = x0
+    e.mov_reg(Reg(22), Reg(1));   // ARENA_PTR = x22 = x1
+    // x19 = cpu.instret
+    e.ldr64(Reg(19), CPU_BASE, instret_off());
+    // x20 = SELF_LOOP_BUDGET
+    e.mov_u64(Reg(20), u64::from(SELF_LOOP_BUDGET));
+    // Load each pinned guest reg from cpu.xregs[i] into its host reg.
+    for (guest_idx, host) in &pin.pinned {
+        e.ldr64(*host, CPU_BASE, xreg_off(*guest_idx));
+    }
+
+    let loop_top = e.pc();
+
+    // Decrement x20; conditional bail if zero. We don't know the bail
+    // address yet — emit a placeholder b.eq and patch it later.
+    e.sub_imm(Reg(20), Reg(20), 1);
+    // CMP x20, #0 not needed: sub_imm already sets flags? No, SUB-imm
+    // doesn't set flags; SUBS would. Use cmp_imm.
+    e.cmp_imm(Reg(20), 0);
+    let bail_branch_pc = e.pc();
+    e.b_cond(Cond::EQ, 0); // placeholder — patched after bail label is known
+
+    // Body ops: same as Straight emission, except we never call
+    // emit_store_xreg for x0 etc. (already handled).
+    for (pc, instr, length) in &body {
+        match try_emit(&mut e, &pin, *instr, *pc, *length) {
+            EmitOutcome::Straight => {}
+            EmitOutcome::Terminator | EmitOutcome::Unsupported => {
+                // Classifier vetted these — shouldn't happen.
+                unreachable!("classifier accepted op that doesn't lower as Straight");
+            }
+        }
+    }
+
+    // Local instret accumulator: add retire_per_iter.
+    emit_add_const_self(&mut e, Reg(19), Reg(19), u64::from(retire_per_iter));
+
+    // Loop terminator: load rs1, rs2; cmp; conditional backward branch.
+    emit_load_xreg(&mut e, &pin, T_RS1, branch.rs1);
+    emit_load_xreg(&mut e, &pin, T_RS2, branch.rs2);
+    e.cmp_reg(T_RS1, T_RS2);
+    let back_branch_pc = e.pc();
+    let back_offset = loop_top as i32 - back_branch_pc as i32;
+    e.b_cond(branch.cond, back_offset);
+
+    // Fall-through path (branch not taken): store cpu.pc = exit_pc, jump to common exit.
+    e.mov_u64(T_TMP, exit_pc);
+    e.str64(T_TMP, CPU_BASE, pc_off());
+    let fall_to_exit_pc = e.pc();
+    e.b(0); // placeholder forward jump to `exit` — patched below
+
+    // Bail path: store cpu.pc = start_pc (so the runtime re-enters here).
+    let bail_label = e.pc();
+    e.mov_u64(T_TMP, start_pc);
+    e.str64(T_TMP, CPU_BASE, pc_off());
+
+    // Common exit: flush pinned host regs + x19 (local instret),
+    // restore callee-saves, return STOP_NEXT_BLOCK.
+    let exit_label = e.pc();
+    for (guest_idx, host) in &pin.pinned {
+        e.str64(*host, CPU_BASE, xreg_off(*guest_idx));
+    }
+    e.str64(Reg(19), CPU_BASE, instret_off());
+    ldp_sp_off(&mut e, Reg(21), Reg(22), 16);
+    for (k, (a, b)) in PIN_PAIRS.iter().enumerate().take(pairs) {
+        ldp_sp_off(&mut e, *a, *b, 32 + 16 * (k as i16));
+    }
+    ldp_sp_post(&mut e, Reg(19), Reg(20), total);
+    e.mov_u64(Reg(0), STOP_NEXT_BLOCK);
+    e.ret();
+
+    // Patch the bail b.cond to point at bail_label.
+    let bail_offset = bail_label as i32 - bail_branch_pc as i32;
+    let imm19 = ((bail_offset >> 2) as u32) & 0x0007_ffff;
+    e.patch(bail_branch_pc, 0x54000000 | (imm19 << 5) | (Cond::EQ as u32));
+
+    // Patch the fall-through forward jump to point at exit_label.
+    let exit_offset = exit_label as i32 - fall_to_exit_pc as i32;
+    let imm26 = ((exit_offset >> 2) as u32) & 0x03ff_ffff;
+    e.patch(fall_to_exit_pc, 0x14000000 | imm26);
+
+    CompiledBlock {
         start_pc,
-        end_pc: pc,
+        end_pc: exit_pc,
         bytes: e.buf,
-        instr_count: count,
-    })
+        instr_count: retire_per_iter, // per-iteration; not the total
+    }
+}
+
+/// Like `emit_add_const` but for non-temp registers (no `T_TMP`
+/// clobbering). Uses a different scratch (T_RS1) for materialization.
+fn emit_add_const_self(e: &mut Emit, dst: Reg, src: Reg, imm: u64) {
+    let signed = imm as i64;
+    if (0..(1 << 12)).contains(&signed) {
+        e.add_imm(dst, src, signed as u16);
+    } else if (-(1 << 12) + 1..=0).contains(&signed) {
+        e.sub_imm(dst, src, (-signed) as u16);
+    } else {
+        e.mov_u64(T_RS1, imm);
+        e.add_reg(dst, src, T_RS1);
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -167,23 +684,23 @@ enum EmitOutcome {
     Unsupported, // give up — caller emits the stop sequence
 }
 
-fn try_emit(e: &mut Emit, instr: Instr, pc: u64, length: u64) -> EmitOutcome {
+fn try_emit(e: &mut Emit, pin: &Pinning, instr: Instr, pc: u64, length: u64) -> EmitOutcome {
     match instr {
         // ----- Constant materialization
         Instr::Lui { rd, imm } => {
-            emit_set_xreg_imm(e, rd, imm as u64);
+            emit_set_xreg_imm(e, pin, rd, imm as u64);
             EmitOutcome::Straight
         }
         Instr::Auipc { rd, imm } => {
-            emit_set_xreg_imm(e, rd, pc.wrapping_add(imm as u64));
+            emit_set_xreg_imm(e, pin, rd, pc.wrapping_add(imm as u64));
             EmitOutcome::Straight
         }
         Instr::FusedLuiAddi { rd, imm } => {
-            emit_set_xreg_imm(e, rd, imm as u64);
+            emit_set_xreg_imm(e, pin, rd, imm as u64);
             EmitOutcome::Straight
         }
         Instr::FusedAuipcAddi { rd, imm } => {
-            emit_set_xreg_imm(e, rd, pc.wrapping_add(imm as u64));
+            emit_set_xreg_imm(e, pin, rd, pc.wrapping_add(imm as u64));
             EmitOutcome::Straight
         }
 
@@ -192,92 +709,182 @@ fn try_emit(e: &mut Emit, instr: Instr, pc: u64, length: u64) -> EmitOutcome {
             // Use the host operation: load rs1, add immediate (as u64).
             // For immediates that don't fit AArch64's 12-bit unsigned
             // ADD/SUB, we materialize into T_TMP and add reg-reg.
-            emit_load_xreg(e, T_RS1, rs1);
+            emit_load_xreg(e, pin, T_RS1, rs1);
             emit_add_const(e, T_RD, T_RS1, imm as u64);
-            emit_store_xreg(e, rd, T_RD);
+            emit_store_xreg(e, pin, rd, T_RD);
             EmitOutcome::Straight
         }
         Instr::Slti { rd, rs1, imm } => {
-            emit_load_xreg(e, T_RS1, rs1);
+            emit_load_xreg(e, pin, T_RS1, rs1);
             emit_load_imm(e, T_RS2, imm as u64);
             // signed comparison: result = if rs1 < imm { 1 } else { 0 }
             e.cmp_reg(T_RS1, T_RS2);
             emit_cset(e, T_RD, Cond::LT);
-            emit_store_xreg(e, rd, T_RD);
+            emit_store_xreg(e, pin, rd, T_RD);
             EmitOutcome::Straight
         }
         Instr::Sltiu { rd, rs1, imm } => {
-            emit_load_xreg(e, T_RS1, rs1);
+            emit_load_xreg(e, pin, T_RS1, rs1);
             emit_load_imm(e, T_RS2, imm as u64);
             e.cmp_reg(T_RS1, T_RS2);
             emit_cset(e, T_RD, Cond::LO);
-            emit_store_xreg(e, rd, T_RD);
+            emit_store_xreg(e, pin, rd, T_RD);
             EmitOutcome::Straight
         }
         Instr::Xori { rd, rs1, imm } => {
-            emit_load_xreg(e, T_RS1, rs1);
+            emit_load_xreg(e, pin, T_RS1, rs1);
             emit_load_imm(e, T_RS2, imm as u64);
             emit_xor_reg(e, T_RD, T_RS1, T_RS2);
-            emit_store_xreg(e, rd, T_RD);
+            emit_store_xreg(e, pin, rd, T_RD);
             EmitOutcome::Straight
         }
         Instr::Ori { rd, rs1, imm } => {
-            emit_load_xreg(e, T_RS1, rs1);
+            emit_load_xreg(e, pin, T_RS1, rs1);
             emit_load_imm(e, T_RS2, imm as u64);
             emit_or_reg(e, T_RD, T_RS1, T_RS2);
-            emit_store_xreg(e, rd, T_RD);
+            emit_store_xreg(e, pin, rd, T_RD);
             EmitOutcome::Straight
         }
         Instr::Andi { rd, rs1, imm } => {
-            emit_load_xreg(e, T_RS1, rs1);
+            emit_load_xreg(e, pin, T_RS1, rs1);
             emit_load_imm(e, T_RS2, imm as u64);
             emit_and_reg(e, T_RD, T_RS1, T_RS2);
-            emit_store_xreg(e, rd, T_RD);
+            emit_store_xreg(e, pin, rd, T_RD);
             EmitOutcome::Straight
         }
 
         // ----- R-type ALU
         Instr::Add { rd, rs1, rs2 } => {
-            emit_rrr(e, rd, rs1, rs2, RrrOp::Add);
+            emit_rrr(e, pin, rd, rs1, rs2, RrrOp::Add);
             EmitOutcome::Straight
         }
         Instr::Sub { rd, rs1, rs2 } => {
-            emit_rrr(e, rd, rs1, rs2, RrrOp::Sub);
+            emit_rrr(e, pin, rd, rs1, rs2, RrrOp::Sub);
             EmitOutcome::Straight
         }
         Instr::And { rd, rs1, rs2 } => {
-            emit_rrr(e, rd, rs1, rs2, RrrOp::And);
+            emit_rrr(e, pin, rd, rs1, rs2, RrrOp::And);
             EmitOutcome::Straight
         }
         Instr::Or { rd, rs1, rs2 } => {
-            emit_rrr(e, rd, rs1, rs2, RrrOp::Or);
+            emit_rrr(e, pin, rd, rs1, rs2, RrrOp::Or);
             EmitOutcome::Straight
         }
         Instr::Xor { rd, rs1, rs2 } => {
-            emit_rrr(e, rd, rs1, rs2, RrrOp::Xor);
+            emit_rrr(e, pin, rd, rs1, rs2, RrrOp::Xor);
             EmitOutcome::Straight
         }
 
         // ----- Direct branches
-        Instr::Beq { rs1, rs2, imm } => emit_branch(e, pc, length, rs1, rs2, imm, Cond::EQ),
-        Instr::Bne { rs1, rs2, imm } => emit_branch(e, pc, length, rs1, rs2, imm, Cond::NE),
-        Instr::Blt { rs1, rs2, imm } => emit_branch(e, pc, length, rs1, rs2, imm, Cond::LT),
-        Instr::Bge { rs1, rs2, imm } => emit_branch(e, pc, length, rs1, rs2, imm, Cond::GE),
-        Instr::Bltu { rs1, rs2, imm } => emit_branch(e, pc, length, rs1, rs2, imm, Cond::LO),
-        Instr::Bgeu { rs1, rs2, imm } => emit_branch(e, pc, length, rs1, rs2, imm, Cond::HS),
+        Instr::Beq { rs1, rs2, imm } => emit_branch(e, pin, pc, length, rs1, rs2, imm, Cond::EQ),
+        Instr::Bne { rs1, rs2, imm } => emit_branch(e, pin, pc, length, rs1, rs2, imm, Cond::NE),
+        Instr::Blt { rs1, rs2, imm } => emit_branch(e, pin, pc, length, rs1, rs2, imm, Cond::LT),
+        Instr::Bge { rs1, rs2, imm } => emit_branch(e, pin, pc, length, rs1, rs2, imm, Cond::GE),
+        Instr::Bltu { rs1, rs2, imm } => emit_branch(e, pin, pc, length, rs1, rs2, imm, Cond::LO),
+        Instr::Bgeu { rs1, rs2, imm } => emit_branch(e, pin, pc, length, rs1, rs2, imm, Cond::HS),
 
         // ----- JAL (direct call/jump with computed target)
         Instr::Jal { rd, imm } => {
             // Set rd = pc + length (link).
-            emit_set_xreg_imm(e, rd, pc.wrapping_add(length));
+            emit_set_xreg_imm(e, pin, rd, pc.wrapping_add(length));
             // Set cpu.pc = pc + imm.
             emit_set_pc_imm(e, pc.wrapping_add(imm as u64));
             EmitOutcome::Terminator
         }
 
+        // ----- Loads (helper-based). Helper returns the loaded value
+        // (zero on fault — sandbox correctness for fault reporting will
+        // be tightened with the inline fast path).
+        Instr::Lb { rd, rs1, imm } => emit_load_call(e, pin, rd, rs1, imm, LoadKind::I8),
+        Instr::Lh { rd, rs1, imm } => emit_load_call(e, pin, rd, rs1, imm, LoadKind::I16),
+        Instr::Lw { rd, rs1, imm } => emit_load_call(e, pin, rd, rs1, imm, LoadKind::I32),
+        Instr::Ld { rd, rs1, imm } => emit_load_call(e, pin, rd, rs1, imm, LoadKind::I64),
+        Instr::Lbu { rd, rs1, imm } => emit_load_call(e, pin, rd, rs1, imm, LoadKind::U8),
+        Instr::Lhu { rd, rs1, imm } => emit_load_call(e, pin, rd, rs1, imm, LoadKind::U16),
+        Instr::Lwu { rd, rs1, imm } => emit_load_call(e, pin, rd, rs1, imm, LoadKind::U32),
+        Instr::Sb { rs1, rs2, imm } => emit_store_call(e, pin, rs1, rs2, imm, StoreSize::B),
+        Instr::Sh { rs1, rs2, imm } => emit_store_call(e, pin, rs1, rs2, imm, StoreSize::H),
+        Instr::Sw { rs1, rs2, imm } => emit_store_call(e, pin, rs1, rs2, imm, StoreSize::W),
+        Instr::Sd { rs1, rs2, imm } => emit_store_call(e, pin, rs1, rs2, imm, StoreSize::D),
+
         // ----- Anything else → fall back to interpreter.
         _ => EmitOutcome::Unsupported,
     }
+}
+
+#[derive(Copy, Clone)]
+enum LoadKind { I8, I16, I32, I64, U8, U16, U32 }
+#[derive(Copy, Clone)]
+enum StoreSize { B, H, W, D }
+
+/// Emit a call to the load helper, sign- or zero-extend the result,
+/// and stash it in `rd`. Touches x0/x1 (arg regs); ARENA_PTR (x22) and
+/// CPU_BASE (x21) survive because the helper is a regular C ABI call
+/// that preserves callee-saves.
+fn emit_load_call(e: &mut Emit, pin: &Pinning, rd: u8, rs1: u8, imm: i64, kind: LoadKind) -> EmitOutcome {
+    // x0 = arena (helper arg 0)
+    e.mov_reg(Reg(0), ARENA_PTR);
+    // x1 = addr (helper arg 1) = rs1 + imm
+    emit_load_xreg(e, pin, T_RS1, rs1);
+    emit_add_const(e, Reg(1), T_RS1, imm as u64);
+    // call helper
+    let target = match kind {
+        LoadKind::I8 | LoadKind::U8 => crate::helpers::addr_load_u8(),
+        LoadKind::I16 | LoadKind::U16 => crate::helpers::addr_load_u16(),
+        LoadKind::I32 | LoadKind::U32 => crate::helpers::addr_load_u32(),
+        LoadKind::I64 => crate::helpers::addr_load_u64(),
+    };
+    emit_blr_const(e, target as u64);
+    // x0 = result. Extend per signed/unsigned shape.
+    match kind {
+        LoadKind::I8  => emit_sxtb(e, T_RD, Reg(0)),
+        LoadKind::I16 => emit_sxth(e, T_RD, Reg(0)),
+        LoadKind::I32 => emit_sxtw(e, T_RD, Reg(0)),
+        LoadKind::I64 | LoadKind::U8 | LoadKind::U16 | LoadKind::U32 => {
+            e.mov_reg(T_RD, Reg(0));
+        }
+    }
+    emit_store_xreg(e, pin, rd, T_RD);
+    EmitOutcome::Straight
+}
+
+fn emit_store_call(e: &mut Emit, pin: &Pinning, rs1: u8, rs2: u8, imm: i64, size: StoreSize) -> EmitOutcome {
+    // x0 = arena (helper arg 0)
+    e.mov_reg(Reg(0), ARENA_PTR);
+    // x1 = addr = rs1 + imm   (helper arg 1)
+    emit_load_xreg(e, pin, T_RS1, rs1);
+    emit_add_const(e, Reg(1), T_RS1, imm as u64);
+    // x2 = val = rs2          (helper arg 2)
+    emit_load_xreg(e, pin, Reg(2), rs2);
+    let target = match size {
+        StoreSize::B => crate::helpers::addr_store_u8(),
+        StoreSize::H => crate::helpers::addr_store_u16(),
+        StoreSize::W => crate::helpers::addr_store_u32(),
+        StoreSize::D => crate::helpers::addr_store_u64(),
+    };
+    emit_blr_const(e, target as u64);
+    EmitOutcome::Straight
+}
+
+/// Materialize `target` into a scratch reg and BLR it.
+fn emit_blr_const(e: &mut Emit, target: u64) {
+    e.mov_u64(T_TMP, target);
+    e.blr(T_TMP);
+}
+
+/// `SXTB Xd, Wn` — sign-extend low 8 bits of Wn into Xd.
+/// Encoded as `SBFM Xd, Xn, #0, #7`.
+fn emit_sxtb(e: &mut Emit, rd: Reg, rn: Reg) {
+    // sf=1 opc=00 100110 N=1 immr=000000 imms=000111 Rn Rd
+    e.raw(0x93401c00 | (rn.idx() << 5) | rd.idx());
+}
+/// `SXTH Xd, Wn` — sign-extend low 16 bits. `SBFM Xd, Xn, #0, #15`.
+fn emit_sxth(e: &mut Emit, rd: Reg, rn: Reg) {
+    e.raw(0x93403c00 | (rn.idx() << 5) | rd.idx());
+}
+/// `SXTW Xd, Wn` — sign-extend low 32 bits. `SBFM Xd, Xn, #0, #31`.
+fn emit_sxtw(e: &mut Emit, rd: Reg, rn: Reg) {
+    e.raw(0x93407c00 | (rn.idx() << 5) | rd.idx());
 }
 
 // ---- Host emit primitives
@@ -285,9 +892,9 @@ fn try_emit(e: &mut Emit, instr: Instr, pc: u64, length: u64) -> EmitOutcome {
 #[derive(Copy, Clone)]
 enum RrrOp { Add, Sub, And, Or, Xor }
 
-fn emit_rrr(e: &mut Emit, rd: u8, rs1: u8, rs2: u8, op: RrrOp) {
-    emit_load_xreg(e, T_RS1, rs1);
-    emit_load_xreg(e, T_RS2, rs2);
+fn emit_rrr(e: &mut Emit, pin: &Pinning, rd: u8, rs1: u8, rs2: u8, op: RrrOp) {
+    emit_load_xreg(e, pin, T_RS1, rs1);
+    emit_load_xreg(e, pin, T_RS2, rs2);
     match op {
         RrrOp::Add => e.add_reg(T_RD, T_RS1, T_RS2),
         RrrOp::Sub => e.sub_reg(T_RD, T_RS1, T_RS2),
@@ -295,7 +902,7 @@ fn emit_rrr(e: &mut Emit, rd: u8, rs1: u8, rs2: u8, op: RrrOp) {
         RrrOp::Or  => emit_or_reg(e, T_RD, T_RS1, T_RS2),
         RrrOp::Xor => emit_xor_reg(e, T_RD, T_RS1, T_RS2),
     }
-    emit_store_xreg(e, rd, T_RD);
+    emit_store_xreg(e, pin, rd, T_RD);
 }
 
 /// AND Rd, Rn, Rm (shifted register, no shift).
@@ -320,18 +927,28 @@ fn emit_cset(e: &mut Emit, rd: Reg, cond: Cond) {
     e.raw(0x9a800400 | (XZR.idx() << 16) | (inv << 12) | (XZR.idx() << 5) | rd.idx());
 }
 
-fn emit_load_xreg(e: &mut Emit, host: Reg, guest_idx: u8) {
+fn emit_load_xreg(e: &mut Emit, pin: &Pinning, host: Reg, guest_idx: u8) {
     if guest_idx == 0 {
         // Hardwired zero — emit MOV host, XZR.
         e.mov_reg(host, XZR);
-    } else {
-        e.ldr64(host, CPU_BASE, xreg_off(guest_idx));
+        return;
     }
+    if let Some(pinned) = pin.host_for(guest_idx) {
+        // Pinned in a host callee-save — one mov instead of a memory load.
+        e.mov_reg(host, pinned);
+        return;
+    }
+    e.ldr64(host, CPU_BASE, xreg_off(guest_idx));
 }
 
-fn emit_store_xreg(e: &mut Emit, guest_idx: u8, host: Reg) {
+fn emit_store_xreg(e: &mut Emit, pin: &Pinning, guest_idx: u8, host: Reg) {
     if guest_idx == 0 {
         // Writes to x0 are dropped.
+        return;
+    }
+    if let Some(pinned) = pin.host_for(guest_idx) {
+        // Pinned: update the host reg, flush to memory only at block exit.
+        e.mov_reg(pinned, host);
         return;
     }
     e.str64(host, CPU_BASE, xreg_off(guest_idx));
@@ -341,8 +958,13 @@ fn emit_load_imm(e: &mut Emit, host: Reg, imm: u64) {
     e.mov_u64(host, imm);
 }
 
-fn emit_set_xreg_imm(e: &mut Emit, guest_idx: u8, imm: u64) {
+fn emit_set_xreg_imm(e: &mut Emit, pin: &Pinning, guest_idx: u8, imm: u64) {
     if guest_idx == 0 {
+        return;
+    }
+    if let Some(pinned) = pin.host_for(guest_idx) {
+        // Pinned: materialize directly into the host reg.
+        e.mov_u64(pinned, imm);
         return;
     }
     e.mov_u64(T_TMP, imm);
@@ -378,6 +1000,7 @@ fn emit_bump_instret(e: &mut Emit, n: i64) {
     e.str64(T_TMP, CPU_BASE, instret_off());
 }
 
+#[allow(dead_code)] // kept for the self-loop path's exit sequence
 fn emit_return(e: &mut Emit, code: u64) {
     e.mov_u64(Reg(0), code);
     e.ret();
@@ -386,8 +1009,10 @@ fn emit_return(e: &mut Emit, code: u64) {
 /// Conditional branch. Loads both operands, compares, and writes the
 /// appropriate target into cpu.pc — `pc + imm` for the taken branch,
 /// `pc + length` for the not-taken. Always ends the block.
+#[allow(clippy::too_many_arguments)]
 fn emit_branch(
     e: &mut Emit,
+    pin: &Pinning,
     pc: u64,
     length: u64,
     rs1: u8,
@@ -398,8 +1023,8 @@ fn emit_branch(
     let taken = pc.wrapping_add(imm as u64);
     let nottaken = pc.wrapping_add(length);
 
-    emit_load_xreg(e, T_RS1, rs1);
-    emit_load_xreg(e, T_RS2, rs2);
+    emit_load_xreg(e, pin, T_RS1, rs1);
+    emit_load_xreg(e, pin, T_RS2, rs2);
     e.cmp_reg(T_RS1, T_RS2);
     // CSEL T_TMP, taken, nottaken, cond — but T_TMP needs the actual
     // values loaded. Easier: use CSET, then materialize via cmp/sel.
@@ -525,6 +1150,73 @@ mod tests {
         assert_eq!(cpu.x(2), 5);
         // x3 not yet set (next block).
         assert_eq!(cpu.x(3), 0);
+    }
+
+    #[test]
+    fn cpu64_layout() {
+        eprintln!("Cpu64 size = {}", core::mem::size_of::<Cpu64>());
+        eprintln!("xregs offset = {}", core::mem::offset_of!(Cpu64, xregs));
+        eprintln!("fregs offset = {}", core::mem::offset_of!(Cpu64, fregs));
+        eprintln!("pc offset = {}", core::mem::offset_of!(Cpu64, pc));
+        eprintln!("instret offset = {}", core::mem::offset_of!(Cpu64, instret));
+    }
+
+    /// Sanity: the helper itself works when called directly from Rust.
+    /// Isolates whether the SEGV in the JIT path is in the helper
+    /// (would crash here) or in the JIT-emitted call sequence.
+    #[test]
+    fn helper_load_u64_direct_call_works() {
+        use risky_memory::{ContigArena, Perm};
+        let mut arena = ContigArena::new(0, 0x10000);
+        arena.map(0x4000, 0x1000, Perm::RW).unwrap();
+        arena.write_bytes_unchecked(0x4040, &0xdeadbeefcafef00du64.to_le_bytes()).unwrap();
+        let v = unsafe {
+            crate::helpers::jit_load_u64(&raw const arena, 0x4040)
+        };
+        assert_eq!(v, 0xdeadbeefcafef00d);
+    }
+
+    /// Smoke test: compile a block whose first op is `ld a0, 0(t4)`
+    /// and call it. This exercises the helper-call path in isolation.
+    #[test]
+    fn jit_load_via_helper_does_not_segv() {
+        use risky_memory::{ContigArena, Perm};
+
+        // Program: ld a0, 0(t4) ; ebreak
+        let prog = [
+            0x000eb503u32, // ld x10, 0(x29)  (a0 = mem[t4])
+            0x00100073,    // ebreak
+        ];
+        let pre = predecode(&prog, 0x1000);
+        let block = compile_block(&pre, 0x1000).unwrap();
+
+        // Print the helper address + the generated block bytes for debug.
+        eprintln!("jit_load_u64 addr = {:#018x}", crate::helpers::addr_load_u64());
+        eprintln!("block bytes = {} bytes", block.bytes.len());
+        for (i, chunk) in block.bytes.chunks(4).enumerate() {
+            if chunk.len() == 4 {
+                let w = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                eprintln!("  [{:#06x}] = {:#010x}", i * 4, w);
+            }
+        }
+
+        let mut arena = ContigArena::new(0, 0x10000);
+        arena.map(0x4000, 0x1000, Perm::RW).unwrap();
+        arena.write_bytes_unchecked(0x4040, &0xdeadbeefcafef00du64.to_le_bytes()).unwrap();
+
+        let mut cpu = Cpu64::new();
+        cpu.xregs[29] = 0x4040;
+
+        let mut mem = ExecMem::alloc(block.bytes.len()).unwrap();
+        mem.write(&block.bytes);
+        mem.finalize();
+        let f: extern "C" fn(*mut Cpu64, *mut ContigArena) -> u64 = unsafe { mem.as_fn() };
+
+        let code = f(&raw mut cpu, &raw mut arena);
+        std::mem::forget(mem);
+
+        assert_eq!(cpu.xregs[10], 0xdeadbeefcafef00d);
+        assert_eq!(code, STOP_UNSUPPORTED);
     }
 
     #[test]

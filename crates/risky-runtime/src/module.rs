@@ -28,7 +28,7 @@ impl ModuleConfig {
 /// SparsePages-backed Runtimes), see the `instantiate_sparse_from`
 /// path — currently each instance gets its own page copies; a COW-page
 /// optimization is tracked as M4+ follow-up.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Module {
     pub(crate) bytes: Arc<[u8]>,
     pub(crate) entry: u64,
@@ -37,6 +37,22 @@ pub struct Module {
     /// Predecoded executable regions — slot per 2-byte half-word.
     /// Shared via Arc across Runtime instances of the same Module.
     pub(crate) predecoded: Arc<Predecoded>,
+    /// Per-Module shared JIT block cache. Multiple Runtime instances of
+    /// the same Module hit the same cache; snapshot/reset cycles also
+    /// preserve it. `Arc` because it's read concurrently by Runtimes
+    /// running on different threads.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) jit_cache: Arc<crate::jit::JitBlockCache>,
+}
+
+impl std::fmt::Debug for Module {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Module")
+            .field("entry", &format_args!("{:#x}", self.entry))
+            .field("page_size", &self.page_size)
+            .field("symbols", &self.symbols.len())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Error)]
@@ -81,6 +97,8 @@ impl Module {
             symbols,
             page_size,
             predecoded: Arc::new(predecoded),
+            #[cfg(target_arch = "aarch64")]
+            jit_cache: Arc::new(crate::jit::JitBlockCache::new()),
         })
     }
 
