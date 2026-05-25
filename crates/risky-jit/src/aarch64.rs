@@ -136,6 +136,73 @@ impl Emit {
         self.raw(0xf9000000 | (imm12 << 10) | (rn.idx() << 5) | rt.idx());
     }
 
+    /// `LDRB Wt, [Xn, #off]` — load a zero-extended byte into the
+    /// low 32 bits of `rt` (upper 32 bits zeroed). `off` in 0..=4095.
+    pub fn ldrb(&mut self, rt: Reg, rn: Reg, off_bytes: u32) {
+        debug_assert!(off_bytes <= 4095);
+        self.raw(0x39400000 | (off_bytes << 10) | (rn.idx() << 5) | rt.idx());
+    }
+
+    /// `CBNZ Xt, offset_bytes` — compare-and-branch on non-zero,
+    /// 64-bit form. `offset_bytes` is added to this instruction's PC,
+    /// must be a multiple of 4, and fit in ±1 MiB (19-bit imm × 4).
+    pub fn cbnz_x(&mut self, rt: Reg, offset_bytes: i32) {
+        debug_assert!(offset_bytes & 0x3 == 0);
+        let imm19 = ((offset_bytes >> 2) as u32) & 0x0007_ffff;
+        self.raw(0xb5000000 | (imm19 << 5) | rt.idx());
+    }
+
+    // ---- Register-offset loads/stores (used by the JIT inline fast
+    // path for guest memory accesses inside the cached RW region).
+    //
+    // Addressing form: `LDR/STR Rt, [Xn, Xm{, UXTX}]` — no LSL.
+    // Encoding pattern: <size> 1 1 1 0 0 0 <opc1> 1 Rm 011 0 10 Rn Rt.
+
+    /// `LDR Xt, [Xn, Xm]` — 64-bit load, register offset, no shift.
+    pub fn ldr64_rr(&mut self, rt: Reg, rn: Reg, rm: Reg) {
+        self.raw(0xf8606800 | (rm.idx() << 16) | (rn.idx() << 5) | rt.idx());
+    }
+    /// `STR Xt, [Xn, Xm]` — 64-bit store, register offset.
+    pub fn str64_rr(&mut self, rt: Reg, rn: Reg, rm: Reg) {
+        self.raw(0xf8206800 | (rm.idx() << 16) | (rn.idx() << 5) | rt.idx());
+    }
+    /// `LDR Wt, [Xn, Xm]` — 32-bit zero-extended into Xt.
+    pub fn ldr32_rr(&mut self, rt: Reg, rn: Reg, rm: Reg) {
+        self.raw(0xb8606800 | (rm.idx() << 16) | (rn.idx() << 5) | rt.idx());
+    }
+    /// `LDRSW Xt, [Xn, Xm]` — 32-bit sign-extended into Xt.
+    pub fn ldrsw_rr(&mut self, rt: Reg, rn: Reg, rm: Reg) {
+        self.raw(0xb8a06800 | (rm.idx() << 16) | (rn.idx() << 5) | rt.idx());
+    }
+    /// `STR Wt, [Xn, Xm]` — 32-bit store.
+    pub fn str32_rr(&mut self, rt: Reg, rn: Reg, rm: Reg) {
+        self.raw(0xb8206800 | (rm.idx() << 16) | (rn.idx() << 5) | rt.idx());
+    }
+    /// `LDRH Wt, [Xn, Xm]` — 16-bit zero-extended into Wt.
+    pub fn ldrh_rr(&mut self, rt: Reg, rn: Reg, rm: Reg) {
+        self.raw(0x78606800 | (rm.idx() << 16) | (rn.idx() << 5) | rt.idx());
+    }
+    /// `LDRSH Xt, [Xn, Xm]` — 16-bit sign-extended into Xt.
+    pub fn ldrsh_rr(&mut self, rt: Reg, rn: Reg, rm: Reg) {
+        self.raw(0x78a06800 | (rm.idx() << 16) | (rn.idx() << 5) | rt.idx());
+    }
+    /// `STRH Wt, [Xn, Xm]` — 16-bit store.
+    pub fn strh_rr(&mut self, rt: Reg, rn: Reg, rm: Reg) {
+        self.raw(0x78206800 | (rm.idx() << 16) | (rn.idx() << 5) | rt.idx());
+    }
+    /// `LDRB Wt, [Xn, Xm]` — byte zero-extended into Wt.
+    pub fn ldrb_rr(&mut self, rt: Reg, rn: Reg, rm: Reg) {
+        self.raw(0x38606800 | (rm.idx() << 16) | (rn.idx() << 5) | rt.idx());
+    }
+    /// `LDRSB Xt, [Xn, Xm]` — byte sign-extended into Xt.
+    pub fn ldrsb_rr(&mut self, rt: Reg, rn: Reg, rm: Reg) {
+        self.raw(0x38a06800 | (rm.idx() << 16) | (rn.idx() << 5) | rt.idx());
+    }
+    /// `STRB Wt, [Xn, Xm]` — byte store.
+    pub fn strb_rr(&mut self, rt: Reg, rn: Reg, rm: Reg) {
+        self.raw(0x38206800 | (rm.idx() << 16) | (rn.idx() << 5) | rt.idx());
+    }
+
     // ---- Branching
 
     /// `B offset_bytes` — PC-relative. `offset_bytes` is added to the

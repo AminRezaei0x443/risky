@@ -37,23 +37,110 @@ pub struct ContigArena {
     /// scan into a single compare on the steady state. Invalidated by
     /// `map` / `protect` / `unmap`.
     last_region: Cell<u32>,
+    /// JIT inline-load/store fast path — describes the *largest contiguous*
+    /// `RW` mapped region. The aarch64 JIT loads these fields per access:
+    /// if `addr ∈ [jit_fast_base, jit_fast_base + jit_fast_size)` it
+    /// emits an inline `LDR/STR` against `jit_data_ptr + (addr - base)`
+    /// directly. Otherwise it falls back to a helper call (which
+    /// re-validates and reports precise faults). `jit_fast_size == 0`
+    /// disables the fast path (no RW region or no mappings yet).
+    pub jit_fast_base: u64,
+    pub jit_fast_size: u64,
+    /// Host pointer to the start of the fast region — that is,
+    /// `bytes.as_mut_ptr() + (jit_fast_base - base)`. The JIT does
+    /// `LDR/STR Xt, [jit_fast_host_ptr, off]` where
+    /// `off = addr - jit_fast_base` (verified to be in
+    /// `[0, jit_fast_size)`). Recomputed alongside `jit_fast_base`/
+    /// `jit_fast_size` whenever the region table changes.
+    pub jit_fast_host_ptr: *mut u8,
 }
+
+// SAFETY: `jit_data_ptr` points into `bytes` (which is owned by `self`)
+// and never aliases. The lifetime of the pointer is tied to `self`, so
+// sending the arena to another thread is equivalent to sending the Vec.
+unsafe impl Send for ContigArena {}
 
 impl ContigArena {
     /// Create an empty arena with `size` bytes spanning `[base, base+size)`.
     /// No regions are mapped initially.
     pub fn new(base: u64, size: usize) -> Self {
+        let bytes = vec![0u8; size];
+        // No fast region yet — host_ptr is benign garbage, never read
+        // while jit_fast_size = 0 (the inline check fails first).
+        let jit_fast_host_ptr = core::ptr::null_mut();
         Self {
             base,
-            bytes: vec![0u8; size],
+            bytes,
             regions: Vec::new(),
             last_region: Cell::new(u32::MAX),
+            jit_fast_base: 0,
+            jit_fast_size: 0,
+            jit_fast_host_ptr,
         }
     }
 
     #[inline]
     fn invalidate_cache(&mut self) {
         self.last_region.set(u32::MAX);
+        self.recompute_jit_fast_region();
+    }
+
+    /// Recompute the JIT inline-access fast region — picks the largest
+    /// contiguous RW region. Called whenever the region table changes.
+    /// If no RW region exists, sets size=0 (disabling the fast path).
+    fn recompute_jit_fast_region(&mut self) {
+        // Walk regions in sorted order and find the largest contiguous
+        // RW run — adjacent RW regions count as one span. This matters
+        // because the loader emits separate regions for `.data`/`.bss`
+        // and the runtime appends the heap right after; the JIT wants
+        // the *combined* span so accesses across both hit the fast path.
+        // (`self.regions` is kept sorted by `map`.)
+        let mut best: Option<(u64, u64)> = None;
+        let mut cur: Option<(u64, u64)> = None; // (start, end) of current run
+        for r in &self.regions {
+            let is_rw = r.perm.contains(Perm::R) && r.perm.contains(Perm::W);
+            if is_rw {
+                match cur {
+                    Some((start, end)) if end == r.start => {
+                        cur = Some((start, r.end));
+                    }
+                    _ => {
+                        // close prior run, start a new one
+                        if let Some((s, e)) = cur {
+                            if best.is_none_or(|(_, span)| e - s > span) {
+                                best = Some((s, e - s));
+                            }
+                        }
+                        cur = Some((r.start, r.end));
+                    }
+                }
+            } else if let Some((s, e)) = cur.take() {
+                if best.is_none_or(|(_, span)| e - s > span) {
+                    best = Some((s, e - s));
+                }
+            }
+        }
+        // Final pending run.
+        if let Some((s, e)) = cur
+            && best.is_none_or(|(_, span)| e - s > span)
+        {
+            best = Some((s, e - s));
+        }
+
+        if let Some((start, span)) = best {
+            self.jit_fast_base = start;
+            self.jit_fast_size = span;
+            // SAFETY: `start` is in `[base, end)` because it came from
+            // `map`, which validated the region against the arena
+            // bounds. `bytes` is at least `(end - base)` long.
+            let off_into_bytes = (start - self.base) as usize;
+            self.jit_fast_host_ptr =
+                unsafe { self.bytes.as_mut_ptr().add(off_into_bytes) };
+        } else {
+            self.jit_fast_base = 0;
+            self.jit_fast_size = 0;
+            self.jit_fast_host_ptr = core::ptr::null_mut();
+        }
     }
 
     pub fn base(&self) -> u64 {
@@ -134,14 +221,20 @@ impl ContigArena {
     /// the zero-init + restore-overwrite that `ContigArena::new` +
     /// `restore_from` would do.
     pub fn from_snapshot(snap: &ArenaSnapshot) -> Self {
-        Self {
+        let bytes = snap.bytes.clone();
+        let mut s = Self {
             base: snap.base,
-            bytes: snap.bytes.clone(),
+            bytes,
             regions: snap.regions.iter()
                 .map(|(s, e, p)| Region { start: *s, end: *e, perm: *p })
                 .collect(),
             last_region: Cell::new(u32::MAX),
-        }
+            jit_fast_base: 0,
+            jit_fast_size: 0,
+            jit_fast_host_ptr: core::ptr::null_mut(),
+        };
+        s.recompute_jit_fast_region();
+        s
     }
 
     /// Capture a snapshot of the arena state. The returned struct can be
@@ -164,6 +257,8 @@ impl ContigArena {
             });
         }
         self.bytes.copy_from_slice(&snap.bytes);
+        // bytes filled in place; jit_fast_host_ptr recomputed below
+        // via invalidate_cache → recompute_jit_fast_region.
         self.regions = snap
             .regions
             .iter()
@@ -369,6 +464,27 @@ mod tests {
         // 1-aligned still errors.
         let err = a.fetch_u32(0x1001).unwrap_err();
         assert!(matches!(err, MemFault::Misaligned { .. }));
+    }
+
+    #[test]
+    fn jit_fast_region_picks_largest_rw() {
+        let mut a = ContigArena::new(0x1000, 0x20_0000);
+        // .text RX, .data RW (small standalone), .bss RW (adjacent to heap),
+        // heap RW (adjacent to .bss). The .bss + heap span must merge.
+        a.map(0x1000, 0x1000, Perm::RX).unwrap();
+        a.map(0x2000, 0x1000, Perm::RW).unwrap();   // .data — standalone (gap after)
+        a.map(0x10000, 0x2000, Perm::RW).unwrap();  // .bss
+        a.map(0x12000, 0x100000, Perm::RW).unwrap(); // heap (adjacent to .bss)
+        // Expected: merged .bss+heap span wins (.data is isolated).
+        assert_eq!(a.jit_fast_base, 0x10000);
+        assert_eq!(a.jit_fast_size, 0x2000 + 0x100000);
+    }
+
+    #[test]
+    fn jit_fast_region_disabled_when_no_rw() {
+        let mut a = ContigArena::new(0x1000, 0x4000);
+        a.map(0x1000, 0x1000, Perm::RX).unwrap();
+        assert_eq!(a.jit_fast_size, 0);
     }
 
     #[test]

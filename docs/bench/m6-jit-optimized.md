@@ -5,20 +5,20 @@ Captured 2026-05-24 on Apple Silicon (development host) with
 
 ## Headline numbers
 
-| Bench                       | M1 ref   | M2 fast  | M5 jit (baseline) | M6 jit (pre-pin) | M6 jit (pinned) | **M6 jit (shared cache)** | vs ref    | vs fast |
-| --------------------------- | -------- | -------- | ----------------- | ---------------- | --------------- | ------------------------- | --------- | ------- |
-| `interp/loop_int` (2M)      | 17.7 ms  | 9.9 ms   | 16.2 ms           | 3.0 ms           | 2.49 ms         | **2.65 ms**               | **6.7×**  | **3.7×** |
-| `interp/loop_branch` (600K) | 6.84 ms  | 4.61 ms  | 6.4 ms            | 4.73 ms          | 4.61 ms         | **4.65 ms**               | 1.47×     | matches |
-| `interp/memcpy_1mib` (786K) | 8.39 ms  | 5.53 ms  | 12.2 ms           | 3.56 ms          | 3.52 ms         | **3.70 ms**               | **2.27×** | **1.49×** |
-| `interp/fib28` (14.9M)      | 153.8 ms | 80.4 ms  | 273 ms            | 57.0 ms          | 54.3 ms         | **54.0 ms**               | **2.85×** | **1.49×** |
-| `syscall/write_1byte_x10k`  | 3.05 ms  | 2.71 ms  | 2.60 ms           | 2.64 ms          | 2.56 ms         | 2.55 ms                   | 1.20×     | matches |
-| `one_shot/musl_hello_world` | 2.71 ms  | 2.73 ms  | n/a               | n/a              | n/a             | n/a                       | parse-bound | — |
+| Bench                       | M1 ref   | M2 fast  | M5 jit  | M6 (pin) | M6 (shared) | **M6 (precise + inline)** | vs ref    | vs fast |
+| --------------------------- | -------- | -------- | ------- | -------- | ----------- | ------------------------- | --------- | ------- |
+| `interp/loop_int` (2M)      | 17.7 ms  | 9.9 ms   | 16.2 ms | 2.49 ms  | 2.65 ms     | **2.65 ms**               | **6.7×**  | **3.7×** |
+| `interp/loop_branch` (600K) | 6.84 ms  | 4.61 ms  | 6.4 ms  | 4.61 ms  | 4.65 ms     | **4.65 ms**               | 1.47×     | matches |
+| `interp/memcpy_1mib` (786K) | 8.39 ms  | 5.53 ms  | 12.2 ms | 3.52 ms  | 3.70 ms     | **4.47 ms**               | 1.88×     | 1.24×   |
+| `interp/fib28` (14.9M)      | 153.8 ms | 80.4 ms  | 273 ms  | 54.3 ms  | 54.0 ms     | **49.4 ms**               | **3.11×** | **1.63×** |
+| `syscall/write_1byte_x10k`  | 3.05 ms  | 2.71 ms  | 2.60 ms | 2.56 ms  | 2.55 ms     | 2.55 ms                   | 1.20×     | matches |
+| `one_shot/musl_hello_world` | 2.71 ms  | 2.73 ms  | n/a     | n/a      | n/a         | n/a                       | parse-bound | — |
 
 (Small one-shots are parse-bound; M4 snapshot is the right lever there.)
 
 ## What changed M5 → M6
 
-Five optimizations, all correctness-preserving (differential vs
+Seven optimizations, all correctness-preserving (differential vs
 interpreter + 109/109 conformance binaries):
 
 1. **Self-loop in-place codegen.** When a basic block's terminating
@@ -95,6 +95,49 @@ interpreter + 109/109 conformance binaries):
    ~5% noise on tight loops); snapshot/replay scenarios materially
    faster (no JIT re-warm). Block linking deferred to M7.
 
+6. **Precise JIT memory faults.** M5 helper calls were "best-effort
+   silent" — on a fault they returned zero and the block continued,
+   making it impossible to surface a precise `LoadFault`/`StoreFault`
+   to the runtime. Now: helpers take `cpu` + `pc` as extra args and on
+   error set `cpu.jit_fault = 1` plus `cpu.pending_trap = Some(Trap::…)`.
+   The JIT emits `ldrb + cbnz` after every helper call; on fault, it
+   branches to a per-block fault-exit that flushes pinned regs +
+   instret, restores callee-saves, and returns the new `STOP_FAULT`
+   stop code. Runtime consumes `pending_trap` and returns
+   `RunOutcome::Trapped`. Test coverage: a new
+   `jit_load_unmapped_addr_reports_load_fault` test exercises the path
+   end-to-end.
+
+   *Impact:* correctness fix — closes the M5 "silent fault" gap. Cost
+   was ~2 ops per helper call (initially regressing memcpy 3.5 → 5.0
+   ms), recovered by #7 below.
+
+7. **Inline load/store fast path.** Each block that contains a
+   load/store reserves three host callee-saves (x26/x27/x28) for a
+   cached fast-region descriptor — base, size, and host pointer — read
+   once from the arena in the prologue. Per-access emit is then just
+   `sub off, addr, base; cmp off, size; b.hs slow; ldr/str value,
+   [host_ptr, off]` — four ops on the fast path, no helper call at
+   all. The slow path is the existing precise-fault helper call, taken
+   on bounds/perm misses. Native LDR/STR variants do sign/zero
+   extension inline (LDRSB → Xt, LDRH → Wt, etc.), eliminating the
+   post-helper `sxtb/sxth/sxtw`.
+
+   The fast region is computed in `ContigArena::recompute_jit_fast_region`
+   as the largest **contiguous** RW span — adjacent RW regions are
+   merged. This matters because the ELF loader emits separate regions
+   for `.data`/`.bss` and the runtime appends the heap right after;
+   without merging, memcpy's `.bss`-resident buffer would miss the
+   fast region entirely.
+
+   Trade-off: when the block has memory ops, pinning gets 3 host regs
+   instead of 6 (since x26-x28 are reserved). ALU-only blocks keep all
+   6 pin slots.
+
+   *Impact:* memcpy 5.0 → 4.5 ms (recovers ~half of the precise-faults
+   cost); fib28 54 → 49 ms (function prologue/epilogue stack saves hit
+   the fast path); pure-ALU benches unchanged.
+
 ## Subtle bugs caught en route
 
 - **`stp`/`ldp` immediate encoding off by one bit.** The pre-decrement
@@ -119,17 +162,20 @@ interpreter + 109/109 conformance binaries):
 
 | Metric                                  | Target (M5) | Actual    | Verdict     |
 | --------------------------------------- | ----------- | --------- | ----------- |
-| Tight integer loop (1e8 iters)          | ≤ 200 ms    | ~125 ms   | **meets**   |
-| Branch-heavy loop (1e8 iters)           | ≤ 400 ms    | ~770 ms   | misses ~2× |
-| `memcpy` 1 MiB                          | ≤ 500 µs    | 3.52 ms   | misses (7×) |
+| Tight integer loop (1e8 iters)          | ≤ 200 ms    | ~133 ms   | **meets**   |
+| Branch-heavy loop (1e8 iters)           | ≤ 400 ms    | ~775 ms   | misses ~2× |
+| `memcpy` 1 MiB                          | ≤ 500 µs    | 4.47 ms   | misses (9×) |
 
-The tight-int target is now MET (~125 ms extrapolated from 2.49 ms /
-2M iters scaled to 1e8). Remaining slack on the other two:
+The tight-int target is met. Remaining slack:
 
 - Branch-heavy: needs block linking (avoid runtime↔JIT round-trip
-  between blocks) — that's M6 task #44.
-- memcpy: needs an inline fast-path load/store (skip the BLR helper
-  when the access is in a perm-OK cached region).
+  between basic blocks); explicitly an M7 item per DESIGN.
+- memcpy: the inline fast path closes the helper-call gap but each
+  access still costs ~8 host ops (addr compute + bounds check +
+  inline LDR/STR + extension + xreg store). Hitting 500µs needs
+  loop-aware optimization — e.g. promoting per-block loads/stores into
+  the self-loop in-place codegen (currently only ALU is in-place), or
+  generating fused memcpy-shape templates. M7+ work.
 
 ## Status
 

@@ -13,47 +13,121 @@
 //!    requires dispatching through a Rust trait object, which isn't
 //!    callable from raw assembly without a wrapper.
 //!
-//! Faults: on any access error the helper sets a "fault sticky" flag
-//! ([`Cpu64::pending_fault`]) and returns sentinel bytes (zero or the
-//! requested value). The JIT block continues — the runtime checks
-//! `pending_fault` after the block returns and surfaces the trap. This
-//! design avoids emitting a fault-exit branch after every memory access
-//! at the cost of a slightly delayed fault report.
+//! ## Fault reporting
+//!
+//! Each helper takes the current guest PC as its last argument. On a
+//! memory fault the helper:
+//! 1. Sets `cpu.jit_fault = 1` (cheap one-byte poll for the JIT).
+//! 2. Sets `cpu.pending_trap = Some(Trap::{Load,Store,Misaligned*}Fault {
+//!    pc, addr })` (full trap data the runtime surfaces).
+//! 3. Returns a sentinel (zero for loads).
+//!
+//! The JIT-emitted code inspects `cpu.jit_fault` after each helper call
+//! (`ldrb + cbnz`) and branches to the block's fault exit — which
+//! flushes pinned regs, restores callee-saves, and returns
+//! `STOP_FAULT`. The runtime then consumes `cpu.pending_trap` via
+//! [`Cpu64::take_pending_trap`] and surfaces a `RunOutcome::Trapped`.
 
-use risky_core::GuestMemory;
+use risky_core::{Cpu64, GuestMemory, MemFault, Trap};
 use risky_memory::ContigArena;
 
-// ---- Loads. Caller is responsible for guarantees on the pointers.
+fn load_trap(pc: u64, addr: u64, fault: MemFault) -> Trap {
+    match fault {
+        MemFault::Misaligned { .. } => Trap::MisalignedLoad { pc, addr },
+        _ => Trap::LoadFault { pc, addr },
+    }
+}
+
+fn store_trap(pc: u64, addr: u64, fault: MemFault) -> Trap {
+    match fault {
+        MemFault::Misaligned { .. } => Trap::MisalignedStore { pc, addr },
+        _ => Trap::StoreFault { pc, addr },
+    }
+}
+
+#[inline]
+unsafe fn record_fault(cpu: *mut Cpu64, trap: Trap) {
+    let cpu = unsafe { &mut *cpu };
+    cpu.jit_fault = 1;
+    cpu.pending_trap = Some(trap);
+}
+
+// ---- Loads.
 //
 // # Safety
 //
-// All load helpers require: `arena` points to a live, exclusively-owned
-// `ContigArena` for the duration of the call. The risky runtime upholds
-// this by holding `&mut self` across the JIT block invocation; raw
-// pointers passed to the JIT are derived from that exclusive borrow.
+// All load helpers require: `cpu` and `arena` point to live,
+// exclusively-owned `Cpu64`/`ContigArena` instances for the duration of
+// the call. The risky runtime upholds this by holding `&mut self` across
+// the JIT block invocation; raw pointers passed to the JIT are derived
+// from that exclusive borrow.
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn jit_load_u8(arena: *const ContigArena, addr: u64) -> u64 {
+pub unsafe extern "C" fn jit_load_u8(
+    cpu: *mut Cpu64,
+    arena: *const ContigArena,
+    addr: u64,
+    pc: u64,
+) -> u64 {
     let a = unsafe { &*arena };
-    u64::from(a.read_u8(addr).unwrap_or(0))
+    match a.read_u8(addr) {
+        Ok(v) => u64::from(v),
+        Err(f) => {
+            unsafe { record_fault(cpu, load_trap(pc, addr, f)) };
+            0
+        }
+    }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn jit_load_u16(arena: *const ContigArena, addr: u64) -> u64 {
+pub unsafe extern "C" fn jit_load_u16(
+    cpu: *mut Cpu64,
+    arena: *const ContigArena,
+    addr: u64,
+    pc: u64,
+) -> u64 {
     let a = unsafe { &*arena };
-    u64::from(a.read_u16(addr).unwrap_or(0))
+    match a.read_u16(addr) {
+        Ok(v) => u64::from(v),
+        Err(f) => {
+            unsafe { record_fault(cpu, load_trap(pc, addr, f)) };
+            0
+        }
+    }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn jit_load_u32(arena: *const ContigArena, addr: u64) -> u64 {
+pub unsafe extern "C" fn jit_load_u32(
+    cpu: *mut Cpu64,
+    arena: *const ContigArena,
+    addr: u64,
+    pc: u64,
+) -> u64 {
     let a = unsafe { &*arena };
-    u64::from(a.read_u32(addr).unwrap_or(0))
+    match a.read_u32(addr) {
+        Ok(v) => u64::from(v),
+        Err(f) => {
+            unsafe { record_fault(cpu, load_trap(pc, addr, f)) };
+            0
+        }
+    }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn jit_load_u64(arena: *const ContigArena, addr: u64) -> u64 {
+pub unsafe extern "C" fn jit_load_u64(
+    cpu: *mut Cpu64,
+    arena: *const ContigArena,
+    addr: u64,
+    pc: u64,
+) -> u64 {
     let a = unsafe { &*arena };
-    a.read_u64(addr).unwrap_or(0)
+    match a.read_u64(addr) {
+        Ok(v) => v,
+        Err(f) => {
+            unsafe { record_fault(cpu, load_trap(pc, addr, f)) };
+            0
+        }
+    }
 }
 
-// ---- Stores. Return 0 on success, non-zero on fault.
+// ---- Stores. Return value unused — fault state is in cpu.jit_fault.
 //
 // # Safety
 //
@@ -61,24 +135,60 @@ pub unsafe extern "C" fn jit_load_u64(arena: *const ContigArena, addr: u64) -> u
 // uniquely accessed (no other `&` or `&mut` to the same memory).
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn jit_store_u8(arena: *mut ContigArena, addr: u64, val: u64) -> u64 {
+pub unsafe extern "C" fn jit_store_u8(
+    cpu: *mut Cpu64,
+    arena: *mut ContigArena,
+    addr: u64,
+    val: u64,
+    pc: u64,
+) -> u64 {
     let a = unsafe { &mut *arena };
-    u64::from(a.write_u8(addr, val as u8).is_err())
+    if let Err(f) = a.write_u8(addr, val as u8) {
+        unsafe { record_fault(cpu, store_trap(pc, addr, f)) };
+    }
+    0
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn jit_store_u16(arena: *mut ContigArena, addr: u64, val: u64) -> u64 {
+pub unsafe extern "C" fn jit_store_u16(
+    cpu: *mut Cpu64,
+    arena: *mut ContigArena,
+    addr: u64,
+    val: u64,
+    pc: u64,
+) -> u64 {
     let a = unsafe { &mut *arena };
-    u64::from(a.write_u16(addr, val as u16).is_err())
+    if let Err(f) = a.write_u16(addr, val as u16) {
+        unsafe { record_fault(cpu, store_trap(pc, addr, f)) };
+    }
+    0
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn jit_store_u32(arena: *mut ContigArena, addr: u64, val: u64) -> u64 {
+pub unsafe extern "C" fn jit_store_u32(
+    cpu: *mut Cpu64,
+    arena: *mut ContigArena,
+    addr: u64,
+    val: u64,
+    pc: u64,
+) -> u64 {
     let a = unsafe { &mut *arena };
-    u64::from(a.write_u32(addr, val as u32).is_err())
+    if let Err(f) = a.write_u32(addr, val as u32) {
+        unsafe { record_fault(cpu, store_trap(pc, addr, f)) };
+    }
+    0
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn jit_store_u64(arena: *mut ContigArena, addr: u64, val: u64) -> u64 {
+pub unsafe extern "C" fn jit_store_u64(
+    cpu: *mut Cpu64,
+    arena: *mut ContigArena,
+    addr: u64,
+    val: u64,
+    pc: u64,
+) -> u64 {
     let a = unsafe { &mut *arena };
-    u64::from(a.write_u64(addr, val).is_err())
+    if let Err(f) = a.write_u64(addr, val) {
+        unsafe { record_fault(cpu, store_trap(pc, addr, f)) };
+    }
+    0
 }
 
 // ---- Helper address table — JIT codegen uses these to materialize

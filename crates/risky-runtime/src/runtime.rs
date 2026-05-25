@@ -576,6 +576,16 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
 
             match stop_code {
                 Some(risky_jit::STOP_NEXT_BLOCK) => {}
+                Some(risky_jit::STOP_FAULT) => {
+                    // A JIT load/store helper set cpu.pending_trap.
+                    // Consume it and surface as a precise trap.
+                    let trap = self
+                        .cpu
+                        .take_pending_trap()
+                        .expect("STOP_FAULT without pending_trap");
+                    self.cpu.instret = state.retired;
+                    return RunOutcome::Trapped(trap);
+                }
                 Some(risky_jit::STOP_UNSUPPORTED) | None => {
                     match step(&mut self.cpu, &mut self.mem) {
                         StepOutcome::Ok => {

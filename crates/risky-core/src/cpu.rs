@@ -2,6 +2,8 @@
 
 use alloc::collections::BTreeMap;
 
+use crate::Trap;
+
 /// 64-bit RISC-V architectural state, userspace-only for v0.
 #[derive(Clone, Debug, Default)]
 pub struct Cpu64 {
@@ -20,6 +22,17 @@ pub struct Cpu64 {
     pub csrs: BTreeMap<u16, u64>,
     /// Floating-point control/status register. F/D mirror via CSRs 1/2/3.
     pub fcsr: u32,
+    /// JIT memory-fault flag — non-zero when a load/store helper raised
+    /// a fault during the current block. JIT-emitted code polls this
+    /// after every helper call (`ldrb + cbnz`) and branches to the
+    /// block's fault-exit when set. Cleared by the runtime after
+    /// consuming [`pending_trap`].
+    pub jit_fault: u64,
+    /// Full trap data accompanying [`jit_fault`]. The flag is a cheap
+    /// host-readable bool; this carries the variant + pc + addr. The
+    /// pair is set together by the helper and consumed atomically by
+    /// the runtime.
+    pub pending_trap: Option<Trap>,
 }
 
 /// Active LR reservation. Single-hart: invalidated by any subsequent store
@@ -40,7 +53,17 @@ impl Cpu64 {
             reservation: None,
             csrs: BTreeMap::new(),
             fcsr: 0,
+            jit_fault: 0,
+            pending_trap: None,
         }
+    }
+
+    /// JIT-only: consume a pending memory-fault trap, if any. Called
+    /// by the runtime when a block exits with `STOP_FAULT`.
+    #[inline]
+    pub fn take_pending_trap(&mut self) -> Option<Trap> {
+        self.jit_fault = 0;
+        self.pending_trap.take()
     }
 
     // ---- F/D register access with NaN-boxing for single precision.

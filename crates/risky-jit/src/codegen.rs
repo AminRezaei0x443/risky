@@ -52,6 +52,12 @@ pub const STOP_NEXT_BLOCK: u64 = 0;
 /// runtime should call the interpreter for one step.
 pub const STOP_UNSUPPORTED: u64 = 1;
 
+/// A memory-access helper raised a precise fault. `cpu.pending_trap`
+/// carries the `LoadFault`/`StoreFault`/`MisalignedLoad`/`MisalignedStore`
+/// variant; `cpu.jit_fault` is the cheap host-readable bool the JIT
+/// polls after every helper call.
+pub const STOP_FAULT: u64 = 2;
+
 // ---- Cpu64 field offsets, computed at runtime via std::mem::offset_of.
 
 #[inline]
@@ -62,6 +68,27 @@ fn xreg_off(i: u8) -> u32 {
 fn pc_off() -> u32 { core::mem::offset_of!(Cpu64, pc) as u32 }
 #[inline]
 fn instret_off() -> u32 { core::mem::offset_of!(Cpu64, instret) as u32 }
+/// Offset of the `jit_fault` byte-flag the JIT polls after each
+/// memory-helper call. The full Trap data lives in `cpu.pending_trap`
+/// (consumed from Rust via `take_pending_trap`).
+#[inline]
+fn jit_fault_off() -> u32 { core::mem::offset_of!(Cpu64, jit_fault) as u32 }
+
+/// ContigArena field offsets used by the JIT inline load/store fast
+/// path. Computed at runtime via `offset_of!` — Rust's default layout
+/// reorders fields, so we never hard-code these.
+#[inline]
+fn arena_fast_base_off() -> u32 {
+    core::mem::offset_of!(risky_memory::ContigArena, jit_fast_base) as u32
+}
+#[inline]
+fn arena_fast_size_off() -> u32 {
+    core::mem::offset_of!(risky_memory::ContigArena, jit_fast_size) as u32
+}
+#[inline]
+fn arena_data_ptr_off() -> u32 {
+    core::mem::offset_of!(risky_memory::ContigArena, jit_fast_host_ptr) as u32
+}
 
 // ---- Host register choices.
 //
@@ -85,10 +112,24 @@ const T_RS2: Reg = Reg(10);
 const T_RD:  Reg = Reg(11);
 const T_TMP: Reg = Reg(12);
 
-/// Host callee-saved registers available for guest-register pinning.
-/// Picked to avoid x19/x20 (self-loop accumulator + iter budget),
-/// x21/x22 (cpu/arena), and x29/x30 (FP/LR).
-const PIN_HOSTS: [Reg; 6] = [Reg(23), Reg(24), Reg(25), Reg(26), Reg(27), Reg(28)];
+/// Host callee-saved registers available for guest-register pinning
+/// when the block has *no* memory ops. Picked to avoid x19/x20
+/// (self-loop accumulator + iter budget), x21/x22 (cpu/arena), and
+/// x29/x30 (FP/LR).
+const PIN_HOSTS_FULL: [Reg; 6] = [Reg(23), Reg(24), Reg(25), Reg(26), Reg(27), Reg(28)];
+
+/// When the block has memory ops, x26/x27/x28 are reserved for the
+/// inline fast-path region cache, so pinning gets the other three.
+const PIN_HOSTS_NARROW: [Reg; 3] = [Reg(23), Reg(24), Reg(25)];
+
+/// Host regs caching `arena.jit_fast_base`, `arena.jit_fast_size`, and
+/// `arena.jit_fast_host_ptr` for the duration of a block that contains
+/// at least one load/store. Loaded once in the prologue so per-access
+/// inline checks only do `sub + cmp + b.cond + ldr/str` (4 ops on hit)
+/// instead of re-reading the three fields from `arena` every time.
+const FAST_BASE_REG: Reg = Reg(26);
+const FAST_SIZE_REG: Reg = Reg(27);
+const FAST_HOST_PTR_REG: Reg = Reg(28);
 
 /// Per-block mapping from guest register index → host pinned register.
 /// `map[i]` is `Some(host)` when guest reg `i` is pinned.
@@ -113,7 +154,11 @@ impl Pinning {
 /// picks the most-frequent (skipping `x0` and any reg with fewer than
 /// `min_uses` references — pinning costs ~3 memory ops per reg in
 /// prologue/epilogue, so a reg with 1-2 uses is a net loss).
-fn pin_for_ops<'a>(ops: impl IntoIterator<Item = &'a Instr>, min_uses: u32) -> Pinning {
+fn pin_for_ops<'a>(
+    ops: impl IntoIterator<Item = &'a Instr>,
+    min_uses: u32,
+    has_mem_ops: bool,
+) -> Pinning {
     let mut counts = [0u32; 32];
     for instr in ops {
         for r in instr_xregs(instr) {
@@ -128,11 +173,30 @@ fn pin_for_ops<'a>(ops: impl IntoIterator<Item = &'a Instr>, min_uses: u32) -> P
         .collect();
     indexed.sort_by(|a, b| b.1.cmp(&a.1));
     let mut pin = Pinning::default();
-    for ((guest_idx, _), host) in indexed.iter().zip(PIN_HOSTS.iter()) {
+    let hosts: &[Reg] = if has_mem_ops {
+        &PIN_HOSTS_NARROW
+    } else {
+        &PIN_HOSTS_FULL
+    };
+    for ((guest_idx, _), host) in indexed.iter().zip(hosts.iter()) {
         pin.map[*guest_idx as usize] = Some(*host);
         pin.pinned.push((*guest_idx, *host));
     }
     pin
+}
+
+/// True if any instr in the sequence is a load or store (and so the
+/// block needs the inline fast-path region cache hoisted into
+/// callee-saves).
+fn block_has_mem_ops<'a>(ops: impl IntoIterator<Item = &'a Instr>) -> bool {
+    ops.into_iter().any(|i| {
+        matches!(
+            i,
+            Instr::Lb { .. } | Instr::Lh { .. } | Instr::Lw { .. } | Instr::Ld { .. }
+            | Instr::Lbu { .. } | Instr::Lhu { .. } | Instr::Lwu { .. }
+            | Instr::Sb { .. } | Instr::Sh { .. } | Instr::Sw { .. } | Instr::Sd { .. }
+        )
+    })
 }
 
 /// Minimum body references for a guest reg to be worth pinning in a
@@ -407,13 +471,15 @@ fn compile_normal(
         return None;
     }
 
-    let pin = pin_for_ops(ops.iter().map(|(i, _, _)| i), NORMAL_PIN_MIN_USES);
+    let has_mem = block_has_mem_ops(ops.iter().map(|(i, _, _)| i));
+    let pin = pin_for_ops(ops.iter().map(|(i, _, _)| i), NORMAL_PIN_MIN_USES, has_mem);
 
     let mut e = Emit::new();
-    emit_normal_prologue(&mut e, &pin);
+    let mut fault_branches: Vec<usize> = Vec::new();
+    emit_normal_prologue(&mut e, &pin, has_mem);
 
     for (instr, op_pc, length) in &ops {
-        match try_emit(&mut e, &pin, *instr, *op_pc, *length) {
+        match try_emit(&mut e, &pin, &mut fault_branches, *instr, *op_pc, *length) {
             EmitOutcome::Straight | EmitOutcome::Terminator => {}
             EmitOutcome::Unsupported => {
                 unreachable!("classifier accepted op that doesn't lower");
@@ -425,35 +491,68 @@ fn compile_normal(
         NormalEnd::Terminator => {
             // Terminator wrote cpu.pc itself.
             emit_bump_instret(&mut e, retired as i64);
-            emit_normal_epilogue(&mut e, &pin, STOP_NEXT_BLOCK);
+            emit_normal_epilogue(&mut e, &pin, has_mem, STOP_NEXT_BLOCK);
         }
         NormalEnd::MaxReached(at) => {
             emit_set_pc_imm(&mut e, at);
             emit_bump_instret(&mut e, retired as i64);
-            emit_normal_epilogue(&mut e, &pin, STOP_NEXT_BLOCK);
+            emit_normal_epilogue(&mut e, &pin, has_mem, STOP_NEXT_BLOCK);
         }
         NormalEnd::Stop(at) => {
             emit_set_pc_imm(&mut e, at);
             emit_bump_instret(&mut e, retired as i64);
-            emit_normal_epilogue(&mut e, &pin, STOP_UNSUPPORTED);
+            emit_normal_epilogue(&mut e, &pin, has_mem, STOP_UNSUPPORTED);
         }
+    }
+
+    // Fault exit: bump instret with however many ops fully retired
+    // before the fault, then run the same flush/restore as the normal
+    // epilogue but return STOP_FAULT. The faulting instruction's pc is
+    // already in cpu.pending_trap (set by the helper).
+    if !fault_branches.is_empty() {
+        let fault_label = e.pc();
+        emit_bump_instret(&mut e, retired as i64);
+        emit_normal_epilogue(&mut e, &pin, has_mem, STOP_FAULT);
+        patch_fault_branches(&mut e, &fault_branches, fault_label);
     }
 
     Some(CompiledBlock { start_pc, end_pc: pc, bytes: e.buf, instr_count: retired })
 }
 
-/// Pinned-host save pairs. Saved/restored as `stp`/`ldp` even if only
-/// the first reg of the pair is in use — wastes 8 bytes per unused
-/// half but keeps the stack layout simple.
+/// Patch each placeholder `cbnz` at the recorded sites to target
+/// `fault_label`. Encodes a 64-bit `cbnz X12, (label - site)` with
+/// the standard 19-bit signed immediate.
+fn patch_fault_branches(e: &mut Emit, sites: &[usize], fault_label: usize) {
+    for &site in sites {
+        let off = fault_label as i32 - site as i32;
+        debug_assert!(off & 0x3 == 0, "branch target misaligned");
+        let imm19 = ((off >> 2) as u32) & 0x0007_ffff;
+        e.patch(site, 0xb5000000 | (imm19 << 5) | T_TMP.idx());
+    }
+}
+
+/// Pinned-host save pairs (pairs containing only pin-eligible hosts).
+/// Saved/restored as `stp`/`ldp` even if only the first reg of the
+/// pair is in use — wastes 8 bytes per unused half but keeps the
+/// stack layout simple.
 const PIN_PAIRS: [(Reg, Reg); 3] = [
     (Reg(23), Reg(24)),
     (Reg(25), Reg(26)),
     (Reg(27), Reg(28)),
 ];
 
-/// Number of pin-save pairs required for `pin`.
-fn pin_num_pairs(pin: &Pinning) -> usize {
-    pin.pinned.len().div_ceil(2)
+/// Number of pin-save pairs required for `pin`. When the block has
+/// memory ops, x26/x27/x28 are also live (cached fast-region info), so
+/// at least 2 pairs (covering x25/x26 and x27/x28) need saving — but
+/// since these always come *after* the pin-only pairs in our layout,
+/// using `max(pin_pairs, 3)` whenever `has_mem` is true suffices.
+fn save_pairs(pin: &Pinning, has_mem: bool) -> usize {
+    let pin_pairs = pin.pinned.len().div_ceil(2);
+    if has_mem {
+        pin_pairs.max(3)
+    } else {
+        pin_pairs
+    }
 }
 
 /// `stp Rt1, Rt2, [sp, #off]` (signed-offset form, 64-bit, off must be
@@ -480,14 +579,17 @@ fn ldp_sp_post(e: &mut Emit, rt1: Reg, rt2: Reg, off: i16) {
 
 /// Save x21/x22, x29/x30 (LR), and any pinned host regs on the stack;
 /// pin x21/x22 to the cpu and arena pointers; load each pinned guest
-/// reg from `cpu.xregs[i]` into its assigned host reg.
+/// reg from `cpu.xregs[i]` into its assigned host reg. When `has_mem`,
+/// also caches `arena.jit_fast_base/size/host_ptr` into
+/// `x26`/`x27`/`x28` for the inline load/store fast path.
 ///
 /// Stack frame (offsets from new SP, low to high):
 ///   `0`: x21, x22                  (saved on pre-index)
 ///   `16`: x29, x30 (LR)
-///   `32..32+16*pairs`: pinned host regs
-fn emit_normal_prologue(e: &mut Emit, pin: &Pinning) {
-    let pairs = pin_num_pairs(pin);
+///   `32..32+16*pairs`: callee-saves used by the block (pinning +
+///   optional fast-region cache)
+fn emit_normal_prologue(e: &mut Emit, pin: &Pinning, has_mem: bool) {
+    let pairs = save_pairs(pin, has_mem);
     let total: i16 = 32 + 16 * (pairs as i16);
     stp_sp_pre(e, Reg(21), Reg(22), -total);
     stp_sp_off(e, Reg(29), Reg(30), 16);
@@ -500,15 +602,21 @@ fn emit_normal_prologue(e: &mut Emit, pin: &Pinning) {
     for (guest_idx, host) in &pin.pinned {
         e.ldr64(*host, CPU_BASE, xreg_off(*guest_idx));
     }
+    // Cache the arena's fast-region info if the block has memory ops.
+    if has_mem {
+        e.ldr64(FAST_BASE_REG, ARENA_PTR, arena_fast_base_off());
+        e.ldr64(FAST_SIZE_REG, ARENA_PTR, arena_fast_size_off());
+        e.ldr64(FAST_HOST_PTR_REG, ARENA_PTR, arena_data_ptr_off());
+    }
 }
 
 /// Flush each pinned host reg back to `cpu.xregs[i]`, restore saved
 /// callee-saves, and return with `code` in x0.
-fn emit_normal_epilogue(e: &mut Emit, pin: &Pinning, code: u64) {
+fn emit_normal_epilogue(e: &mut Emit, pin: &Pinning, has_mem: bool, code: u64) {
     for (guest_idx, host) in &pin.pinned {
         e.str64(*host, CPU_BASE, xreg_off(*guest_idx));
     }
-    let pairs = pin_num_pairs(pin);
+    let pairs = save_pairs(pin, has_mem);
     let total: i16 = 32 + 16 * (pairs as i16);
     ldp_sp_off(e, Reg(29), Reg(30), 16);
     for (k, (a, b)) in PIN_PAIRS.iter().enumerate().take(pairs) {
@@ -557,9 +665,10 @@ fn compile_self_loop(
     // back-branch are also reads on every iter).
     let mut pin_ops: Vec<Instr> = body.iter().map(|(_, i, _)| *i).collect();
     pin_ops.push(synthetic_branch(branch));
-    let pin = pin_for_ops(pin_ops.iter(), LOOP_PIN_MIN_USES);
+    // Self-loop body never contains memory ops in M6 (classifier filters).
+    let pin = pin_for_ops(pin_ops.iter(), LOOP_PIN_MIN_USES, false);
 
-    let pairs = pin_num_pairs(&pin);
+    let pairs = save_pairs(&pin, false);
     let total: i16 = 32 + 16 * (pairs as i16);
 
     let mut e = Emit::new();
@@ -597,9 +706,13 @@ fn compile_self_loop(
     e.b_cond(Cond::EQ, 0); // placeholder — patched after bail label is known
 
     // Body ops: same as Straight emission, except we never call
-    // emit_store_xreg for x0 etc. (already handled).
+    // emit_store_xreg for x0 etc. (already handled). Current
+    // self-loop classifier (`op_is_straight_lowerable`) only accepts
+    // ALU ops, so no loads/stores → no fault branches; the Vec stays
+    // empty and we assert as much below.
+    let mut fault_branches: Vec<usize> = Vec::new();
     for (pc, instr, length) in &body {
-        match try_emit(&mut e, &pin, *instr, *pc, *length) {
+        match try_emit(&mut e, &pin, &mut fault_branches, *instr, *pc, *length) {
             EmitOutcome::Straight => {}
             EmitOutcome::Terminator | EmitOutcome::Unsupported => {
                 // Classifier vetted these — shouldn't happen.
@@ -607,6 +720,10 @@ fn compile_self_loop(
             }
         }
     }
+    debug_assert!(
+        fault_branches.is_empty(),
+        "self-loop body shouldn't contain memory ops in M6"
+    );
 
     // Local instret accumulator: add retire_per_iter.
     emit_add_const_self(&mut e, Reg(19), Reg(19), u64::from(retire_per_iter));
@@ -684,7 +801,14 @@ enum EmitOutcome {
     Unsupported, // give up — caller emits the stop sequence
 }
 
-fn try_emit(e: &mut Emit, pin: &Pinning, instr: Instr, pc: u64, length: u64) -> EmitOutcome {
+fn try_emit(
+    e: &mut Emit,
+    pin: &Pinning,
+    fault_branches: &mut Vec<usize>,
+    instr: Instr,
+    pc: u64,
+    length: u64,
+) -> EmitOutcome {
     match instr {
         // ----- Constant materialization
         Instr::Lui { rd, imm } => {
@@ -795,17 +919,17 @@ fn try_emit(e: &mut Emit, pin: &Pinning, instr: Instr, pc: u64, length: u64) -> 
         // ----- Loads (helper-based). Helper returns the loaded value
         // (zero on fault — sandbox correctness for fault reporting will
         // be tightened with the inline fast path).
-        Instr::Lb { rd, rs1, imm } => emit_load_call(e, pin, rd, rs1, imm, LoadKind::I8),
-        Instr::Lh { rd, rs1, imm } => emit_load_call(e, pin, rd, rs1, imm, LoadKind::I16),
-        Instr::Lw { rd, rs1, imm } => emit_load_call(e, pin, rd, rs1, imm, LoadKind::I32),
-        Instr::Ld { rd, rs1, imm } => emit_load_call(e, pin, rd, rs1, imm, LoadKind::I64),
-        Instr::Lbu { rd, rs1, imm } => emit_load_call(e, pin, rd, rs1, imm, LoadKind::U8),
-        Instr::Lhu { rd, rs1, imm } => emit_load_call(e, pin, rd, rs1, imm, LoadKind::U16),
-        Instr::Lwu { rd, rs1, imm } => emit_load_call(e, pin, rd, rs1, imm, LoadKind::U32),
-        Instr::Sb { rs1, rs2, imm } => emit_store_call(e, pin, rs1, rs2, imm, StoreSize::B),
-        Instr::Sh { rs1, rs2, imm } => emit_store_call(e, pin, rs1, rs2, imm, StoreSize::H),
-        Instr::Sw { rs1, rs2, imm } => emit_store_call(e, pin, rs1, rs2, imm, StoreSize::W),
-        Instr::Sd { rs1, rs2, imm } => emit_store_call(e, pin, rs1, rs2, imm, StoreSize::D),
+        Instr::Lb { rd, rs1, imm } => emit_load_call(e, pin, fault_branches, pc, rd, rs1, imm, LoadKind::I8),
+        Instr::Lh { rd, rs1, imm } => emit_load_call(e, pin, fault_branches, pc, rd, rs1, imm, LoadKind::I16),
+        Instr::Lw { rd, rs1, imm } => emit_load_call(e, pin, fault_branches, pc, rd, rs1, imm, LoadKind::I32),
+        Instr::Ld { rd, rs1, imm } => emit_load_call(e, pin, fault_branches, pc, rd, rs1, imm, LoadKind::I64),
+        Instr::Lbu { rd, rs1, imm } => emit_load_call(e, pin, fault_branches, pc, rd, rs1, imm, LoadKind::U8),
+        Instr::Lhu { rd, rs1, imm } => emit_load_call(e, pin, fault_branches, pc, rd, rs1, imm, LoadKind::U16),
+        Instr::Lwu { rd, rs1, imm } => emit_load_call(e, pin, fault_branches, pc, rd, rs1, imm, LoadKind::U32),
+        Instr::Sb { rs1, rs2, imm } => emit_store_call(e, pin, fault_branches, pc, rs1, rs2, imm, StoreSize::B),
+        Instr::Sh { rs1, rs2, imm } => emit_store_call(e, pin, fault_branches, pc, rs1, rs2, imm, StoreSize::H),
+        Instr::Sw { rs1, rs2, imm } => emit_store_call(e, pin, fault_branches, pc, rs1, rs2, imm, StoreSize::W),
+        Instr::Sd { rs1, rs2, imm } => emit_store_call(e, pin, fault_branches, pc, rs1, rs2, imm, StoreSize::D),
 
         // ----- Anything else → fall back to interpreter.
         _ => EmitOutcome::Unsupported,
@@ -821,13 +945,58 @@ enum StoreSize { B, H, W, D }
 /// and stash it in `rd`. Touches x0/x1 (arg regs); ARENA_PTR (x22) and
 /// CPU_BASE (x21) survive because the helper is a regular C ABI call
 /// that preserves callee-saves.
-fn emit_load_call(e: &mut Emit, pin: &Pinning, rd: u8, rs1: u8, imm: i64, kind: LoadKind) -> EmitOutcome {
-    // x0 = arena (helper arg 0)
-    e.mov_reg(Reg(0), ARENA_PTR);
-    // x1 = addr (helper arg 1) = rs1 + imm
+/// Reg used to hold the computed guest address for the duration of a
+/// load/store. Also serves as the helper's `addr` arg (x2). The inline
+/// fast path and the slow path both read it.
+const ADDR_REG: Reg = Reg(2);
+/// Reg used for the offset-into-fast-region during the inline check
+/// and as the index register for the inline LDR/STR. `T_RS2` is free
+/// at this point in emission (we only need rs2 for stores, where it
+/// lands in `x3` and is loaded later).
+const OFF_REG: Reg = T_RS2;
+
+#[allow(clippy::too_many_arguments)]
+fn emit_load_call(
+    e: &mut Emit,
+    pin: &Pinning,
+    fault_branches: &mut Vec<usize>,
+    pc: u64,
+    rd: u8,
+    rs1: u8,
+    imm: i64,
+    kind: LoadKind,
+) -> EmitOutcome {
+    // Compute addr = rs1 + imm in ADDR_REG (= x2 = helper arg 2).
     emit_load_xreg(e, pin, T_RS1, rs1);
-    emit_add_const(e, Reg(1), T_RS1, imm as u64);
-    // call helper
+    emit_add_const(e, ADDR_REG, T_RS1, imm as u64);
+
+    // Inline fast-path check: if addr ∈ [fast_base, fast_base+size),
+    // do an inline LDR with native sign/zero extension; otherwise BLR
+    // the helper. fast_base/size/host_ptr are cached in callee-saves
+    // by the block prologue (see `emit_normal_prologue`).
+    e.sub_reg(OFF_REG, ADDR_REG, FAST_BASE_REG);
+    e.cmp_reg(OFF_REG, FAST_SIZE_REG);
+    let to_slow = e.pc();
+    e.b_cond(Cond::HS, 0); // patched once slow_path label is known
+
+    // Fast path: ldr T_RD, [FAST_HOST_PTR_REG, OFF_REG]
+    match kind {
+        LoadKind::I8  => e.ldrsb_rr(T_RD, FAST_HOST_PTR_REG, OFF_REG),
+        LoadKind::U8  => e.ldrb_rr(T_RD, FAST_HOST_PTR_REG, OFF_REG),
+        LoadKind::I16 => e.ldrsh_rr(T_RD, FAST_HOST_PTR_REG, OFF_REG),
+        LoadKind::U16 => e.ldrh_rr(T_RD, FAST_HOST_PTR_REG, OFF_REG),
+        LoadKind::I32 => e.ldrsw_rr(T_RD, FAST_HOST_PTR_REG, OFF_REG),
+        LoadKind::U32 => e.ldr32_rr(T_RD, FAST_HOST_PTR_REG, OFF_REG),
+        LoadKind::I64 => e.ldr64_rr(T_RD, FAST_HOST_PTR_REG, OFF_REG),
+    }
+    let to_after = e.pc();
+    e.b(0); // unconditional jump past slow path; patched below
+
+    // Slow path: BLR helper. addr already in x2.
+    let slow_label = e.pc();
+    e.mov_reg(Reg(0), CPU_BASE);   // x0 = cpu
+    e.mov_reg(Reg(1), ARENA_PTR);  // x1 = arena
+    e.mov_u64(Reg(3), pc);          // x3 = pc (for fault reporting)
     let target = match kind {
         LoadKind::I8 | LoadKind::U8 => crate::helpers::addr_load_u8(),
         LoadKind::I16 | LoadKind::U16 => crate::helpers::addr_load_u16(),
@@ -835,7 +1004,9 @@ fn emit_load_call(e: &mut Emit, pin: &Pinning, rd: u8, rs1: u8, imm: i64, kind: 
         LoadKind::I64 => crate::helpers::addr_load_u64(),
     };
     emit_blr_const(e, target as u64);
-    // x0 = result. Extend per signed/unsigned shape.
+    emit_fault_check(e, fault_branches);
+    // Helper returned the value in x0 zero-extended; apply the same
+    // extension the inline LDR variants do.
     match kind {
         LoadKind::I8  => emit_sxtb(e, T_RD, Reg(0)),
         LoadKind::I16 => emit_sxth(e, T_RD, Reg(0)),
@@ -844,18 +1015,54 @@ fn emit_load_call(e: &mut Emit, pin: &Pinning, rd: u8, rs1: u8, imm: i64, kind: 
             e.mov_reg(T_RD, Reg(0));
         }
     }
+
+    // After label: store the loaded value into rd.
+    let after_label = e.pc();
+    patch_b_cond(e, to_slow, slow_label, Cond::HS);
+    patch_b(e, to_after, after_label);
     emit_store_xreg(e, pin, rd, T_RD);
     EmitOutcome::Straight
 }
 
-fn emit_store_call(e: &mut Emit, pin: &Pinning, rs1: u8, rs2: u8, imm: i64, size: StoreSize) -> EmitOutcome {
-    // x0 = arena (helper arg 0)
-    e.mov_reg(Reg(0), ARENA_PTR);
-    // x1 = addr = rs1 + imm   (helper arg 1)
+#[allow(clippy::too_many_arguments)]
+fn emit_store_call(
+    e: &mut Emit,
+    pin: &Pinning,
+    fault_branches: &mut Vec<usize>,
+    pc: u64,
+    rs1: u8,
+    rs2: u8,
+    imm: i64,
+    size: StoreSize,
+) -> EmitOutcome {
+    // x3 = val (also helper arg 3). Load it first so it's live across
+    // both fast and slow paths.
+    emit_load_xreg(e, pin, Reg(3), rs2);
+    // Compute addr = rs1 + imm in ADDR_REG (= x2 = helper arg 2).
     emit_load_xreg(e, pin, T_RS1, rs1);
-    emit_add_const(e, Reg(1), T_RS1, imm as u64);
-    // x2 = val = rs2          (helper arg 2)
-    emit_load_xreg(e, pin, Reg(2), rs2);
+    emit_add_const(e, ADDR_REG, T_RS1, imm as u64);
+
+    // Inline fast-path check against cached fast region.
+    e.sub_reg(OFF_REG, ADDR_REG, FAST_BASE_REG);
+    e.cmp_reg(OFF_REG, FAST_SIZE_REG);
+    let to_slow = e.pc();
+    e.b_cond(Cond::HS, 0);
+
+    // Fast path: str x3, [FAST_HOST_PTR_REG, OFF_REG]
+    match size {
+        StoreSize::B => e.strb_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
+        StoreSize::H => e.strh_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
+        StoreSize::W => e.str32_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
+        StoreSize::D => e.str64_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
+    }
+    let to_after = e.pc();
+    e.b(0);
+
+    // Slow path: BLR helper. x2 (addr), x3 (val) already set.
+    let slow_label = e.pc();
+    e.mov_reg(Reg(0), CPU_BASE);
+    e.mov_reg(Reg(1), ARENA_PTR);
+    e.mov_u64(Reg(4), pc); // x4 = pc
     let target = match size {
         StoreSize::B => crate::helpers::addr_store_u8(),
         StoreSize::H => crate::helpers::addr_store_u16(),
@@ -863,7 +1070,38 @@ fn emit_store_call(e: &mut Emit, pin: &Pinning, rs1: u8, rs2: u8, imm: i64, size
         StoreSize::D => crate::helpers::addr_store_u64(),
     };
     emit_blr_const(e, target as u64);
+    emit_fault_check(e, fault_branches);
+
+    let after_label = e.pc();
+    patch_b_cond(e, to_slow, slow_label, Cond::HS);
+    patch_b(e, to_after, after_label);
     EmitOutcome::Straight
+}
+
+/// Patch a placeholder `b.cond` at `site` to target `label`.
+fn patch_b_cond(e: &mut Emit, site: usize, label: usize, cond: Cond) {
+    let off = label as i32 - site as i32;
+    debug_assert!(off & 0x3 == 0);
+    let imm19 = ((off >> 2) as u32) & 0x0007_ffff;
+    e.patch(site, 0x54000000 | (imm19 << 5) | (cond as u32));
+}
+
+/// Patch a placeholder unconditional `b` at `site` to target `label`.
+fn patch_b(e: &mut Emit, site: usize, label: usize) {
+    let off = label as i32 - site as i32;
+    debug_assert!(off & 0x3 == 0);
+    let imm26 = ((off >> 2) as u32) & 0x03ff_ffff;
+    e.patch(site, 0x14000000 | imm26);
+}
+
+/// Emit a post-helper fault check: `ldrb T_TMP, [cpu, jit_fault_off];
+/// cbnz T_TMP, fault_exit`. Records the cbnz offset so the caller can
+/// patch it once the fault-exit label is known.
+fn emit_fault_check(e: &mut Emit, fault_branches: &mut Vec<usize>) {
+    e.ldrb(T_TMP, CPU_BASE, jit_fault_off());
+    let site = e.pc();
+    e.cbnz_x(T_TMP, 0); // placeholder offset; patched after fault_exit emitted
+    fault_branches.push(site);
 }
 
 /// Materialize `target` into a scratch reg and BLR it.
@@ -1170,10 +1408,12 @@ mod tests {
         let mut arena = ContigArena::new(0, 0x10000);
         arena.map(0x4000, 0x1000, Perm::RW).unwrap();
         arena.write_bytes_unchecked(0x4040, &0xdeadbeefcafef00du64.to_le_bytes()).unwrap();
+        let mut cpu = Cpu64::new();
         let v = unsafe {
-            crate::helpers::jit_load_u64(&raw const arena, 0x4040)
+            crate::helpers::jit_load_u64(&raw mut cpu, &raw const arena, 0x4040, 0x1000)
         };
         assert_eq!(v, 0xdeadbeefcafef00d);
+        assert_eq!(cpu.jit_fault, 0);
     }
 
     /// Smoke test: compile a block whose first op is `ld a0, 0(t4)`
@@ -1231,5 +1471,90 @@ mod tests {
         run_block(&block, &mut cpu);
         assert_eq!(cpu.x(1), 0x1004);
         assert_eq!(cpu.pc, 0x1040);
+    }
+
+    /// Confirms the inline fast-path produces the same value as the
+    /// helper path. The arena has one RW region, so the JIT prologue
+    /// will cache it in x26/x27/x28 and emit an inline LDR — the
+    /// `0xdeadbeefcafef00d` payload must come back unchanged.
+    #[test]
+    fn jit_inline_fast_path_loads_correct_value() {
+        use risky_memory::{ContigArena, Perm};
+
+        // ld a0, 0(t4) ; ebreak
+        let prog = [
+            0x000eb503u32, // ld x10, 0(x29)
+            0x00100073,    // ebreak
+        ];
+        let pre = predecode(&prog, 0x1000);
+        let block = compile_block(&pre, 0x1000).unwrap();
+
+        let mut arena = ContigArena::new(0, 0x10000);
+        arena.map(0x4000, 0x1000, Perm::RW).unwrap();
+        // Sanity: arena should expose the fast region.
+        assert_eq!(arena.jit_fast_base, 0x4000);
+        assert_eq!(arena.jit_fast_size, 0x1000);
+        arena.write_bytes_unchecked(0x4040, &0xdeadbeefcafef00du64.to_le_bytes()).unwrap();
+
+        let mut cpu = Cpu64::new();
+        cpu.xregs[29] = 0x4040;
+
+        let mut mem = ExecMem::alloc(block.bytes.len()).unwrap();
+        mem.write(&block.bytes);
+        mem.finalize();
+        let f: extern "C" fn(*mut Cpu64, *mut ContigArena) -> u64 = unsafe { mem.as_fn() };
+        let code = f(&raw mut cpu, &raw mut arena);
+        std::mem::forget(mem);
+
+        assert_eq!(code, STOP_UNSUPPORTED);  // ebreak terminates
+        assert_eq!(cpu.xregs[10], 0xdeadbeefcafef00d);
+        assert_eq!(cpu.jit_fault, 0, "should not have faulted");
+    }
+
+    /// A load to an unmapped address should set `cpu.pending_trap`
+    /// to `LoadFault` and the block should return `STOP_FAULT`. The
+    /// faulting pc should be the pc of the `ld` instruction.
+    #[test]
+    fn jit_load_unmapped_addr_reports_load_fault() {
+        use risky_memory::ContigArena;
+        // ld a0, 0(t4) ; addi a1, a0, 1 ; ebreak
+        // t4 (x29) will hold an unmapped address; a1 update must NOT
+        // be observable (we branched to fault_exit before storing).
+        let prog = [
+            0x000eb503u32, // ld   x10, 0(x29)
+            0x00150593,    // addi x11, x10, 1
+            0x00100073,    // ebreak
+        ];
+        let pre = predecode(&prog, 0x1000);
+        let block = compile_block(&pre, 0x1000).unwrap();
+
+        let mut arena = ContigArena::new(0, 0x10000);
+        // No region mapped — any access faults.
+        let mut cpu = Cpu64::new();
+        cpu.xregs[29] = 0xdead_beef_0000; // way out of arena bounds
+        cpu.xregs[11] = 0xaaaa;            // sentinel — must stay
+
+        let mut mem = ExecMem::alloc(block.bytes.len()).unwrap();
+        mem.write(&block.bytes);
+        mem.finalize();
+        let f: extern "C" fn(*mut Cpu64, *mut ContigArena) -> u64 = unsafe { mem.as_fn() };
+        let code = f(&raw mut cpu, &raw mut arena);
+        std::mem::forget(mem);
+
+        assert_eq!(code, STOP_FAULT, "should exit via the fault path");
+        assert_eq!(cpu.jit_fault, 1, "jit_fault flag should be set");
+        let trap = cpu.take_pending_trap().expect("pending_trap should be set");
+        match trap {
+            risky_core::Trap::LoadFault { pc, addr } => {
+                assert_eq!(pc, 0x1000, "fault pc should be the ld");
+                assert_eq!(addr, 0xdead_beef_0000);
+            }
+            other => panic!("expected LoadFault, got {other:?}"),
+        }
+        assert_eq!(cpu.xregs[11], 0xaaaa, "addi after fault must not execute");
+        // a0 (rd of the load) is 0 — helper returned 0 on fault and
+        // we branched before the store_xreg, so cpu.xregs[10] stays
+        // at its prior value (0 initially).
+        assert_eq!(cpu.xregs[10], 0);
     }
 }
