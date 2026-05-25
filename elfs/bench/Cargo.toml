@@ -28,6 +28,18 @@ path = "src/fib.rs"
 name = "callable"
 path = "src/callable.rs"
 
+[[bin]]
+name = "sha256_1mib"
+path = "src/sha256_1mib.rs"
+
+[[bin]]
+name = "base64_decode"
+path = "src/base64_decode.rs"
+
+[[bin]]
+name = "string_scan"
+path = "src/string_scan.rs"
+
 [profile.release]
 opt-level = 3
 lto = true

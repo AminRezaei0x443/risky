@@ -99,6 +99,15 @@ fn bench_write_throughput(c: &mut Criterion) {
 fn bench_fib(c: &mut Criterion) {
     bench_fixture(c, "fib28", "interp", fixture_path("fib"));
 }
+fn bench_sha256(c: &mut Criterion) {
+    bench_fixture(c, "sha256_1mib", "workload", fixture_path("sha256_1mib"));
+}
+fn bench_base64(c: &mut Criterion) {
+    bench_fixture(c, "base64_decode_1k_x1k", "workload", fixture_path("base64_decode"));
+}
+fn bench_string_scan(c: &mut Criterion) {
+    bench_fixture(c, "string_scan_256k_x100", "workload", fixture_path("string_scan"));
+}
 
 /// End-to-end musl "hello-world": parse, load, instantiate, run to exit.
 /// Measures the full one-shot pipeline.
@@ -205,6 +214,9 @@ criterion_group!(
     bench_loop_branch,
     bench_memcpy,
     bench_fib,
+    bench_sha256,
+    bench_base64,
+    bench_string_scan,
     bench_write_throughput,
     bench_musl_hello,
     bench_hello_run_only,

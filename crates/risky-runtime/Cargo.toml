@@ -20,7 +20,19 @@ thiserror.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+# Comparison engines for the `compare` bench. These pull in
+# substantial code; gated to dev-deps so they only build for benches.
+ckb-vm = { version = "0.24", features = ["asm"] }
+libriscv = { version = "0.3", features = ["binary-translation"] }
+# To benchmark libriscv WITHOUT binary translation (interp-only), drop the
+# feature: `libriscv = "0.3"`. There's no runtime knob in the C wrapper,
+# so getting both data points requires two compile passes — `docs/bench/
+# cross-engine-comparison.md` has the libriscv-interp numbers captured.
 
 [[bench]]
 name = "elfs"
+harness = false
+
+[[bench]]
+name = "compare"
 harness = false
