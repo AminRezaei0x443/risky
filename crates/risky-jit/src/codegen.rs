@@ -136,6 +136,18 @@ fn arena_fast_size_off() -> u32 {
 fn arena_data_ptr_off() -> u32 {
     core::mem::offset_of!(risky_memory::ContigArena, jit_fast_host_ptr) as u32
 }
+#[inline]
+fn arena_load_base_off() -> u32 {
+    core::mem::offset_of!(risky_memory::ContigArena, jit_load_base) as u32
+}
+#[inline]
+fn arena_load_size_off() -> u32 {
+    core::mem::offset_of!(risky_memory::ContigArena, jit_load_size) as u32
+}
+#[inline]
+fn arena_load_host_ptr_off() -> u32 {
+    core::mem::offset_of!(risky_memory::ContigArena, jit_load_host_ptr) as u32
+}
 
 // ---- Host register choices.
 //
@@ -165,18 +177,21 @@ const T_TMP: Reg = Reg(12);
 /// x29/x30 (FP/LR).
 const PIN_HOSTS_FULL: [Reg; 6] = [Reg(23), Reg(24), Reg(25), Reg(26), Reg(27), Reg(28)];
 
-/// When the block has memory ops, x26/x27/x28 are reserved for the
-/// inline fast-path region cache, so pinning gets the other three.
-const PIN_HOSTS_NARROW: [Reg; 3] = [Reg(23), Reg(24), Reg(25)];
-
-/// Host regs caching `arena.jit_fast_base`, `arena.jit_fast_size`, and
-/// `arena.jit_fast_host_ptr` for the duration of a block that contains
-/// at least one load/store. Loaded once in the prologue so per-access
-/// inline checks only do `sub + cmp + b.cond + ldr/str` (4 ops on hit)
-/// instead of re-reading the three fields from `arena` every time.
+/// Host regs caching the STORE (RW) fast region — `arena.jit_fast_base/
+/// size/host_ptr`. Loaded once in the prologue when the block has any
+/// store op.
 const FAST_BASE_REG: Reg = Reg(26);
 const FAST_SIZE_REG: Reg = Reg(27);
 const FAST_HOST_PTR_REG: Reg = Reg(28);
+
+/// Host regs caching the LOAD (R-readable) fast region —
+/// `arena.jit_load_base/size/host_ptr`. Covers `.rodata` + `.data` +
+/// heap + stack as one span (whatever's contiguous R-readable), so
+/// loads from read-only data hit the inline path instead of falling
+/// through to the helper. Loaded when the block has any load op.
+const LOAD_BASE_REG: Reg = Reg(23);
+const LOAD_SIZE_REG: Reg = Reg(24);
+const LOAD_HOST_PTR_REG: Reg = Reg(25);
 
 /// Per-block mapping from guest register index → host pinned register.
 /// `map[i]` is `Some(host)` when guest reg `i` is pinned.
@@ -204,7 +219,8 @@ impl Pinning {
 fn pin_for_ops<'a>(
     ops: impl IntoIterator<Item = &'a Instr>,
     min_uses: u32,
-    has_mem_ops: bool,
+    has_loads: bool,
+    has_stores: bool,
 ) -> Pinning {
     let mut counts = [0u32; 32];
     for instr in ops {
@@ -220,10 +236,21 @@ fn pin_for_ops<'a>(
         .collect();
     indexed.sort_by(|a, b| b.1.cmp(&a.1));
     let mut pin = Pinning::default();
-    let hosts: &[Reg] = if has_mem_ops {
-        &PIN_HOSTS_NARROW
-    } else {
-        &PIN_HOSTS_FULL
+    // Region cache reservation policy:
+    // - has_stores (with or without loads): STORE region uses x26-x28;
+    //   loads in the block also probe via the STORE region (the
+    //   existing M7 behavior). Pinning gets x23-x25.
+    // - has_loads-only (no stores): LOAD region uses x23-x25 — covers
+    //   .rodata + other R-only spans. Pinning gets x26-x28.
+    // - no memory ops: all 6 callee-saves free for pinning.
+    //
+    // The has-both case keeps the existing single-region behavior
+    // because dedicating slots to a 2nd region cost more in lost
+    // pinning than it saved in helper calls (M8.1 spike measurement).
+    let hosts: &[Reg] = match (has_loads, has_stores) {
+        (false, false) => &PIN_HOSTS_FULL,
+        (true, false) => &[Reg(26), Reg(27), Reg(28)],
+        (_, true) => &[Reg(23), Reg(24), Reg(25)],
     };
     for ((guest_idx, _), host) in indexed.iter().zip(hosts.iter()) {
         pin.map[*guest_idx as usize] = Some(*host);
@@ -232,16 +259,38 @@ fn pin_for_ops<'a>(
     pin
 }
 
-/// True if any instr in the sequence is a load or store (and so the
-/// block needs the inline fast-path region cache hoisted into
-/// callee-saves).
-fn block_has_mem_ops<'a>(ops: impl IntoIterator<Item = &'a Instr>) -> bool {
+/// Per-block memory-op profile. Drives both the pinning host list
+/// (a region cache reservation excludes its 3 slots from pinning)
+/// and the prologue/epilogue (whether to materialize each cache).
+#[derive(Copy, Clone, Default, Debug)]
+struct MemKind {
+    has_loads: bool,
+    has_stores: bool,
+}
+
+impl MemKind {
+    fn any(self) -> bool {
+        self.has_loads || self.has_stores
+    }
+}
+
+/// Whether the block contains any LOAD op (Lb/Lh/Lw/Ld + unsigned).
+fn block_has_loads<'a>(ops: impl IntoIterator<Item = &'a Instr>) -> bool {
     ops.into_iter().any(|i| {
         matches!(
             i,
             Instr::Lb { .. } | Instr::Lh { .. } | Instr::Lw { .. } | Instr::Ld { .. }
             | Instr::Lbu { .. } | Instr::Lhu { .. } | Instr::Lwu { .. }
-            | Instr::Sb { .. } | Instr::Sh { .. } | Instr::Sw { .. } | Instr::Sd { .. }
+        )
+    })
+}
+
+/// Whether the block contains any STORE op (Sb/Sh/Sw/Sd).
+fn block_has_stores<'a>(ops: impl IntoIterator<Item = &'a Instr>) -> bool {
+    ops.into_iter().any(|i| {
+        matches!(
+            i,
+            Instr::Sb { .. } | Instr::Sh { .. } | Instr::Sw { .. } | Instr::Sd { .. }
         )
     })
 }
@@ -596,15 +645,23 @@ fn compile_normal(
         return None;
     }
 
-    let has_mem = block_has_mem_ops(ops.iter().map(|(i, _, _)| i));
-    let pin = pin_for_ops(ops.iter().map(|(i, _, _)| i), NORMAL_PIN_MIN_USES, has_mem);
+    let mem = MemKind {
+        has_loads: block_has_loads(ops.iter().map(|(i, _, _)| i)),
+        has_stores: block_has_stores(ops.iter().map(|(i, _, _)| i)),
+    };
+    let pin = pin_for_ops(
+        ops.iter().map(|(i, _, _)| i),
+        NORMAL_PIN_MIN_USES,
+        mem.has_loads,
+        mem.has_stores,
+    );
 
     let mut e = Emit::new();
     let mut fault_branches: Vec<usize> = Vec::new();
     // (ldr_site_offset_in_block, target_pc) — pool entry to be
     // emitted at end of block, ldr patched to point at it.
     let mut link_sites: Vec<(usize, u64)> = Vec::new();
-    emit_normal_prologue(&mut e, &pin, has_mem);
+    emit_normal_prologue(&mut e, &pin, mem);
 
     // Per-op cumulative retire count, and "how much of it has already
     // been pushed into `cpu.instret`" — we pre-bump before each
@@ -630,7 +687,7 @@ fn compile_normal(
         match try_emit(
             &mut e,
             &pin,
-            has_mem,
+            mem,
             &mut link_sites,
             &mut fault_branches,
             bump_amount,
@@ -661,7 +718,7 @@ fn compile_normal(
             if pending > 0 {
                 emit_bump_instret(&mut e, i64::from(pending));
             }
-            emit_normal_epilogue(&mut e, &pin, has_mem, STOP_NEXT_BLOCK);
+            emit_normal_epilogue(&mut e, &pin, mem, STOP_NEXT_BLOCK);
         }
         NormalEnd::Stop(at) => {
             emit_set_pc_imm(&mut e, at);
@@ -669,7 +726,7 @@ fn compile_normal(
             if pending > 0 {
                 emit_bump_instret(&mut e, i64::from(pending));
             }
-            emit_normal_epilogue(&mut e, &pin, has_mem, STOP_UNSUPPORTED);
+            emit_normal_epilogue(&mut e, &pin, mem, STOP_UNSUPPORTED);
         }
     }
 
@@ -679,7 +736,7 @@ fn compile_normal(
     // in cpu.pending_trap (set by the helper).
     if !fault_branches.is_empty() {
         let fault_label = e.pc();
-        emit_normal_epilogue(&mut e, &pin, has_mem, STOP_FAULT);
+        emit_normal_epilogue(&mut e, &pin, mem, STOP_FAULT);
         patch_fault_branches(&mut e, &fault_branches, fault_label);
     }
 
@@ -737,9 +794,11 @@ const PIN_PAIRS: [(Reg, Reg); 3] = [
 /// at least 2 pairs (covering x25/x26 and x27/x28) need saving — but
 /// since these always come *after* the pin-only pairs in our layout,
 /// using `max(pin_pairs, 3)` whenever `has_mem` is true suffices.
-fn save_pairs(pin: &Pinning, has_mem: bool) -> usize {
+fn save_pairs(pin: &Pinning, mem: MemKind) -> usize {
     let pin_pairs = pin.pinned.len().div_ceil(2);
-    if has_mem {
+    if mem.any() {
+        // Either region cache (LOAD or STORE) lives in x23-x28; always
+        // save all 3 pairs covering those slots.
         pin_pairs.max(3)
     } else {
         pin_pairs
@@ -779,8 +838,8 @@ fn ldp_sp_post(e: &mut Emit, rt1: Reg, rt2: Reg, off: i16) {
 ///   `16`: x29, x30 (LR)
 ///   `32..32+16*pairs`: callee-saves used by the block (pinning +
 ///   optional fast-region cache)
-fn emit_normal_prologue(e: &mut Emit, pin: &Pinning, has_mem: bool) {
-    let pairs = save_pairs(pin, has_mem);
+fn emit_normal_prologue(e: &mut Emit, pin: &Pinning, mem: MemKind) {
+    let pairs = save_pairs(pin, mem);
     let total: i16 = 32 + 16 * (pairs as i16);
     stp_sp_pre(e, Reg(21), Reg(22), -total);
     stp_sp_off(e, Reg(29), Reg(30), 16);
@@ -793,21 +852,31 @@ fn emit_normal_prologue(e: &mut Emit, pin: &Pinning, has_mem: bool) {
     for (guest_idx, host) in &pin.pinned {
         e.ldr64(*host, CPU_BASE, xreg_off(*guest_idx));
     }
-    // Cache the arena's fast-region info if the block has memory ops.
-    if has_mem {
+    // Cache the arena's STORE-region info (RW span) when the block
+    // has any store op. Loads in the same block also use this region
+    // (the conservative single-region path). Used by emit_store_call's
+    // and emit_load_call's inline probes.
+    if mem.has_stores {
         e.ldr64(FAST_BASE_REG, ARENA_PTR, arena_fast_base_off());
         e.ldr64(FAST_SIZE_REG, ARENA_PTR, arena_fast_size_off());
         e.ldr64(FAST_HOST_PTR_REG, ARENA_PTR, arena_data_ptr_off());
+    } else if mem.has_loads {
+        // Loads-only block: cache the wider LOAD region (.rodata
+        // included) in x23/x24/x25 so even read-only-data loads hit
+        // the inline path. Pinning gets x26-x28 in this case.
+        e.ldr64(LOAD_BASE_REG, ARENA_PTR, arena_load_base_off());
+        e.ldr64(LOAD_SIZE_REG, ARENA_PTR, arena_load_size_off());
+        e.ldr64(LOAD_HOST_PTR_REG, ARENA_PTR, arena_load_host_ptr_off());
     }
 }
 
 /// Flush each pinned host reg back to `cpu.xregs[i]`, restore saved
 /// callee-saves, and return with `code` in x0.
-fn emit_normal_epilogue(e: &mut Emit, pin: &Pinning, has_mem: bool, code: u64) {
+fn emit_normal_epilogue(e: &mut Emit, pin: &Pinning, mem: MemKind, code: u64) {
     for (guest_idx, host) in &pin.pinned {
         e.str64(*host, CPU_BASE, xreg_off(*guest_idx));
     }
-    let pairs = save_pairs(pin, has_mem);
+    let pairs = save_pairs(pin, mem);
     let total: i16 = 32 + 16 * (pairs as i16);
     ldp_sp_off(e, Reg(29), Reg(30), 16);
     for (k, (a, b)) in PIN_PAIRS.iter().enumerate().take(pairs) {
@@ -823,7 +892,7 @@ fn emit_normal_epilogue(e: &mut Emit, pin: &Pinning, has_mem: bool, code: u64) {
 /// the target block's prologue expects) and leaves the stack frame
 /// torn down. Caller follows with `ldr x9, [PC, #pool]; br x9` to
 /// tail-call the linked target.
-fn emit_linking_epilogue(e: &mut Emit, pin: &Pinning, has_mem: bool) {
+fn emit_linking_epilogue(e: &mut Emit, pin: &Pinning, mem: MemKind) {
     // 1. Flush pinned host regs to cpu.xregs (uses x21=CPU_BASE).
     for (guest_idx, host) in &pin.pinned {
         e.str64(*host, CPU_BASE, xreg_off(*guest_idx));
@@ -833,7 +902,7 @@ fn emit_linking_epilogue(e: &mut Emit, pin: &Pinning, has_mem: bool) {
     e.mov_reg(Reg(0), CPU_BASE);
     e.mov_reg(Reg(1), ARENA_PTR);
     // 3. Restore callee-saves (x29/x30, pin pairs, x21/x22).
-    let pairs = save_pairs(pin, has_mem);
+    let pairs = save_pairs(pin, mem);
     let total: i16 = 32 + 16 * (pairs as i16);
     ldp_sp_off(e, Reg(29), Reg(30), 16);
     for (k, (a, b)) in PIN_PAIRS.iter().enumerate().take(pairs) {
@@ -873,7 +942,7 @@ fn emit_linking_epilogue(e: &mut Emit, pin: &Pinning, has_mem: bool) {
 fn emit_linking_exit(
     e: &mut Emit,
     pin: &Pinning,
-    has_mem: bool,
+    mem: MemKind,
     link_sites: &mut Vec<(usize, u64)>,
     retired: u32,
     target_pc: u64,
@@ -889,7 +958,7 @@ fn emit_linking_exit(
     e.b_cond(Cond::MI, 0); // patched below
 
     // Linked path: tail-call via pool entry.
-    emit_linking_epilogue(e, pin, has_mem);
+    emit_linking_epilogue(e, pin, mem);
     let ldr_site = e.pc();
     e.ldr_lit(Reg(9), 0);
     e.br(Reg(9));
@@ -898,7 +967,7 @@ fn emit_linking_exit(
     // Unlink path: full epilogue ret to runtime so the outer loop can
     // re-check limits / tohost / cancellation.
     let unlink_label = e.pc();
-    emit_normal_epilogue(e, pin, has_mem, STOP_NEXT_BLOCK);
+    emit_normal_epilogue(e, pin, mem, STOP_NEXT_BLOCK);
 
     // Patch the b.mi to jump to unlink_label.
     let off = unlink_label as i32 - to_unlink as i32;
@@ -946,9 +1015,10 @@ fn compile_self_loop(
     let mut pin_ops: Vec<Instr> = body.iter().map(|(_, i, _)| *i).collect();
     pin_ops.push(synthetic_branch(branch));
     // Self-loop body never contains memory ops in M6 (classifier filters).
-    let pin = pin_for_ops(pin_ops.iter(), LOOP_PIN_MIN_USES, false);
+    let no_mem = MemKind::default();
+    let pin = pin_for_ops(pin_ops.iter(), LOOP_PIN_MIN_USES, false, false);
 
-    let pairs = save_pairs(&pin, false);
+    let pairs = save_pairs(&pin, no_mem);
     let total: i16 = 32 + 16 * (pairs as i16);
 
     let mut e = Emit::new();
@@ -996,7 +1066,7 @@ fn compile_self_loop(
         match try_emit(
             &mut e,
             &pin,
-            /* has_mem = */ false,
+            no_mem,
             &mut link_sites_unused,
             &mut fault_branches,
             /* retired = */ 0, // self-loop bodies don't include terminators
@@ -1104,7 +1174,7 @@ enum EmitOutcome {
 fn try_emit(
     e: &mut Emit,
     pin: &Pinning,
-    has_mem: bool,
+    mem: MemKind,
     link_sites: &mut Vec<(usize, u64)>,
     fault_branches: &mut Vec<usize>,
     retired: u32,
@@ -1222,12 +1292,12 @@ fn try_emit(
         }
 
         // ----- Direct branches (linkable both ways: taken_pc and nottaken_pc)
-        Instr::Beq { rs1, rs2, imm } => emit_branch(e, pin, has_mem, link_sites, retired, pc, length, rs1, rs2, imm, Cond::EQ),
-        Instr::Bne { rs1, rs2, imm } => emit_branch(e, pin, has_mem, link_sites, retired, pc, length, rs1, rs2, imm, Cond::NE),
-        Instr::Blt { rs1, rs2, imm } => emit_branch(e, pin, has_mem, link_sites, retired, pc, length, rs1, rs2, imm, Cond::LT),
-        Instr::Bge { rs1, rs2, imm } => emit_branch(e, pin, has_mem, link_sites, retired, pc, length, rs1, rs2, imm, Cond::GE),
-        Instr::Bltu { rs1, rs2, imm } => emit_branch(e, pin, has_mem, link_sites, retired, pc, length, rs1, rs2, imm, Cond::LO),
-        Instr::Bgeu { rs1, rs2, imm } => emit_branch(e, pin, has_mem, link_sites, retired, pc, length, rs1, rs2, imm, Cond::HS),
+        Instr::Beq { rs1, rs2, imm } => emit_branch(e, pin, mem, link_sites, retired, pc, length, rs1, rs2, imm, Cond::EQ),
+        Instr::Bne { rs1, rs2, imm } => emit_branch(e, pin, mem, link_sites, retired, pc, length, rs1, rs2, imm, Cond::NE),
+        Instr::Blt { rs1, rs2, imm } => emit_branch(e, pin, mem, link_sites, retired, pc, length, rs1, rs2, imm, Cond::LT),
+        Instr::Bge { rs1, rs2, imm } => emit_branch(e, pin, mem, link_sites, retired, pc, length, rs1, rs2, imm, Cond::GE),
+        Instr::Bltu { rs1, rs2, imm } => emit_branch(e, pin, mem, link_sites, retired, pc, length, rs1, rs2, imm, Cond::LO),
+        Instr::Bgeu { rs1, rs2, imm } => emit_branch(e, pin, mem, link_sites, retired, pc, length, rs1, rs2, imm, Cond::HS),
 
         // ----- JAL (direct call/jump with computed target — linkable)
         Instr::Jal { rd, imm } => {
@@ -1239,7 +1309,7 @@ fn try_emit(
             emit_linking_exit(
                 e,
                 pin,
-                has_mem,
+                mem,
                 link_sites,
                 retired,
                 pc.wrapping_add(imm as u64),
@@ -1255,7 +1325,7 @@ fn try_emit(
             emit_linking_exit(
                 e,
                 pin,
-                has_mem,
+                mem,
                 link_sites,
                 retired,
                 pc.wrapping_add(imm as u64),
@@ -1267,20 +1337,20 @@ fn try_emit(
         // target. Probe the per-cpu IBC inline; tail-call on hit,
         // ret-to-runtime on miss (which then refills the IBC bucket).
         Instr::Jalr { rd, rs1, imm } => {
-            emit_jalr_ic(e, pin, has_mem, retired, pc, length, rd, rs1, imm);
+            emit_jalr_ic(e, pin, mem, retired, pc, length, rd, rs1, imm);
             EmitOutcome::Terminator
         }
 
         // ----- Loads (helper-based). Helper returns the loaded value
         // (zero on fault — sandbox correctness for fault reporting will
         // be tightened with the inline fast path).
-        Instr::Lb { rd, rs1, imm } => emit_load_call(e, pin, fault_branches, pc, rd, rs1, imm, LoadKind::I8),
-        Instr::Lh { rd, rs1, imm } => emit_load_call(e, pin, fault_branches, pc, rd, rs1, imm, LoadKind::I16),
-        Instr::Lw { rd, rs1, imm } => emit_load_call(e, pin, fault_branches, pc, rd, rs1, imm, LoadKind::I32),
-        Instr::Ld { rd, rs1, imm } => emit_load_call(e, pin, fault_branches, pc, rd, rs1, imm, LoadKind::I64),
-        Instr::Lbu { rd, rs1, imm } => emit_load_call(e, pin, fault_branches, pc, rd, rs1, imm, LoadKind::U8),
-        Instr::Lhu { rd, rs1, imm } => emit_load_call(e, pin, fault_branches, pc, rd, rs1, imm, LoadKind::U16),
-        Instr::Lwu { rd, rs1, imm } => emit_load_call(e, pin, fault_branches, pc, rd, rs1, imm, LoadKind::U32),
+        Instr::Lb { rd, rs1, imm } => emit_load_call(e, pin, mem, fault_branches, pc, rd, rs1, imm, LoadKind::I8),
+        Instr::Lh { rd, rs1, imm } => emit_load_call(e, pin, mem, fault_branches, pc, rd, rs1, imm, LoadKind::I16),
+        Instr::Lw { rd, rs1, imm } => emit_load_call(e, pin, mem, fault_branches, pc, rd, rs1, imm, LoadKind::I32),
+        Instr::Ld { rd, rs1, imm } => emit_load_call(e, pin, mem, fault_branches, pc, rd, rs1, imm, LoadKind::I64),
+        Instr::Lbu { rd, rs1, imm } => emit_load_call(e, pin, mem, fault_branches, pc, rd, rs1, imm, LoadKind::U8),
+        Instr::Lhu { rd, rs1, imm } => emit_load_call(e, pin, mem, fault_branches, pc, rd, rs1, imm, LoadKind::U16),
+        Instr::Lwu { rd, rs1, imm } => emit_load_call(e, pin, mem, fault_branches, pc, rd, rs1, imm, LoadKind::U32),
         Instr::Sb { rs1, rs2, imm } => emit_store_call(e, pin, fault_branches, pc, rs1, rs2, imm, StoreSize::B),
         Instr::Sh { rs1, rs2, imm } => emit_store_call(e, pin, fault_branches, pc, rs1, rs2, imm, StoreSize::H),
         Instr::Sw { rs1, rs2, imm } => emit_store_call(e, pin, fault_branches, pc, rs1, rs2, imm, StoreSize::W),
@@ -1314,6 +1384,7 @@ const OFF_REG: Reg = T_RS2;
 fn emit_load_call(
     e: &mut Emit,
     pin: &Pinning,
+    mem: MemKind,
     fault_branches: &mut Vec<usize>,
     pc: u64,
     rd: u8,
@@ -1325,24 +1396,31 @@ fn emit_load_call(
     emit_load_xreg(e, pin, T_RS1, rs1);
     emit_add_const(e, ADDR_REG, T_RS1, imm as u64);
 
-    // Inline fast-path check: if addr ∈ [fast_base, fast_base+size),
-    // do an inline LDR with native sign/zero extension; otherwise BLR
-    // the helper. fast_base/size/host_ptr are cached in callee-saves
-    // by the block prologue (see `emit_normal_prologue`).
-    e.sub_reg(OFF_REG, ADDR_REG, FAST_BASE_REG);
-    e.cmp_reg(OFF_REG, FAST_SIZE_REG);
+    // Pick which region cache to probe:
+    // - has_loads && !has_stores → LOAD region (wider, covers .rodata)
+    // - else → STORE/RW region (the M7 single-region path)
+    // The pinning helper agrees on which slots are used for which.
+    let (base_reg, size_reg, host_ptr_reg) = if mem.has_loads && !mem.has_stores {
+        (LOAD_BASE_REG, LOAD_SIZE_REG, LOAD_HOST_PTR_REG)
+    } else {
+        (FAST_BASE_REG, FAST_SIZE_REG, FAST_HOST_PTR_REG)
+    };
+
+    // Inline fast-path check.
+    e.sub_reg(OFF_REG, ADDR_REG, base_reg);
+    e.cmp_reg(OFF_REG, size_reg);
     let to_slow = e.pc();
     e.b_cond(Cond::HS, 0); // patched once slow_path label is known
 
-    // Fast path: ldr T_RD, [FAST_HOST_PTR_REG, OFF_REG]
+    // Fast path: ldr T_RD, [host_ptr_reg, OFF_REG]
     match kind {
-        LoadKind::I8  => e.ldrsb_rr(T_RD, FAST_HOST_PTR_REG, OFF_REG),
-        LoadKind::U8  => e.ldrb_rr(T_RD, FAST_HOST_PTR_REG, OFF_REG),
-        LoadKind::I16 => e.ldrsh_rr(T_RD, FAST_HOST_PTR_REG, OFF_REG),
-        LoadKind::U16 => e.ldrh_rr(T_RD, FAST_HOST_PTR_REG, OFF_REG),
-        LoadKind::I32 => e.ldrsw_rr(T_RD, FAST_HOST_PTR_REG, OFF_REG),
-        LoadKind::U32 => e.ldr32_rr(T_RD, FAST_HOST_PTR_REG, OFF_REG),
-        LoadKind::I64 => e.ldr64_rr(T_RD, FAST_HOST_PTR_REG, OFF_REG),
+        LoadKind::I8  => e.ldrsb_rr(T_RD, host_ptr_reg, OFF_REG),
+        LoadKind::U8  => e.ldrb_rr(T_RD, host_ptr_reg, OFF_REG),
+        LoadKind::I16 => e.ldrsh_rr(T_RD, host_ptr_reg, OFF_REG),
+        LoadKind::U16 => e.ldrh_rr(T_RD, host_ptr_reg, OFF_REG),
+        LoadKind::I32 => e.ldrsw_rr(T_RD, host_ptr_reg, OFF_REG),
+        LoadKind::U32 => e.ldr32_rr(T_RD, host_ptr_reg, OFF_REG),
+        LoadKind::I64 => e.ldr64_rr(T_RD, host_ptr_reg, OFF_REG),
     }
     let to_after = e.pc();
     e.b(0); // unconditional jump past slow path; patched below
@@ -1463,7 +1541,7 @@ fn emit_store_call(
 fn emit_jalr_ic(
     e: &mut Emit,
     pin: &Pinning,
-    has_mem: bool,
+    mem: MemKind,
     retired: u32,
     pc: u64,
     length: u64,
@@ -1515,12 +1593,12 @@ fn emit_jalr_ic(
 
     // HIT: load cached entry, tail-call.
     e.ldr64(Reg(9), T_TMP, 8); // cached entry
-    emit_linking_epilogue(e, pin, has_mem);
+    emit_linking_epilogue(e, pin, mem);
     e.br(Reg(9));
 
     // SLOW path: full epilogue, ret STOP_NEXT_BLOCK.
     let slow_label = e.pc();
-    emit_normal_epilogue(e, pin, has_mem, STOP_NEXT_BLOCK);
+    emit_normal_epilogue(e, pin, mem, STOP_NEXT_BLOCK);
 
     // Patch the two slow-path branches.
     let off1 = slow_label as i32 - to_slow_budget as i32;
@@ -1786,7 +1864,7 @@ fn emit_return(e: &mut Emit, code: u64) {
 fn emit_branch(
     e: &mut Emit,
     pin: &Pinning,
-    has_mem: bool,
+    mem: MemKind,
     link_sites: &mut Vec<(usize, u64)>,
     retired: u32,
     pc: u64,
@@ -1807,7 +1885,7 @@ fn emit_branch(
     e.b_cond(cond, 0); // placeholder; patched below
 
     // Not-taken linking exit.
-    emit_linking_exit(e, pin, has_mem, link_sites, retired, nottaken);
+    emit_linking_exit(e, pin, mem, link_sites, retired, nottaken);
 
     // Patch the b.cond now that we know where the taken-exit starts.
     let taken_label = e.pc();
@@ -1817,7 +1895,7 @@ fn emit_branch(
     e.patch(to_taken, 0x54000000 | (imm19 << 5) | (cond as u32));
 
     // Taken linking exit.
-    emit_linking_exit(e, pin, has_mem, link_sites, retired, taken);
+    emit_linking_exit(e, pin, mem, link_sites, retired, taken);
 
     EmitOutcome::Terminator
 }

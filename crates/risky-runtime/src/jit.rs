@@ -46,6 +46,29 @@ pub(crate) struct JitEntry {
     /// Linkable pool entries in this block — used at patch time.
     /// Empty for self-loop blocks and Unsupported/Stop tails.
     link_sites: Vec<LinkSite>,
+    /// Guest instruction count from `CompiledBlock` — number of RISC-V
+    /// ops this block retires per invocation (per-iter for self-loop
+    /// blocks). Used by `BlockStats` telemetry.
+    pub(crate) instr_count: u32,
+}
+
+/// One row of [`JitBlockCache::stats`] — describes a compiled block
+/// for diagnostic dumps (used by the M8 profiling spike to inspect
+/// host-ops-per-guest-op ratios).
+#[derive(Clone, Debug)]
+pub struct BlockStat {
+    /// Guest start PC.
+    pub start_pc: u64,
+    /// Guest instructions retired per block invocation (per-iter
+    /// for self-loop blocks).
+    pub instr_count: u32,
+    /// Host machine code size in bytes (4 bytes per AArch64 inst
+    /// plus 8-byte link-pool entries at the end).
+    pub host_bytes: usize,
+    /// Number of patchable link sites in the block — direct
+    /// indicator of how many cross-block transfers can become
+    /// `br`-tail-calls once their targets compile.
+    pub link_sites: usize,
 }
 
 /// Mutable cache state — block table + pending-link registry. Wrapped
@@ -88,6 +111,26 @@ impl JitBlockCache {
                 pending: HashMap::new(),
             }),
         }
+    }
+
+    /// Snapshot the cache as a list of [`BlockStat`] rows. Diagnostic
+    /// surface for the M8 profiling spike — useful for understanding
+    /// per-block host-bytes / guest-ops ratios and link-site counts.
+    /// Negative entries (compile-failed PCs) are omitted.
+    pub(crate) fn stats(&self) -> Vec<BlockStat> {
+        let guard = self.state.read().expect("jit cache poisoned");
+        guard
+            .blocks
+            .iter()
+            .filter_map(|(pc, slot)| {
+                slot.as_ref().map(|entry| BlockStat {
+                    start_pc: *pc,
+                    instr_count: entry.instr_count,
+                    host_bytes: entry.mem.len(),
+                    link_sites: entry.link_sites.len(),
+                })
+            })
+            .collect()
     }
 
     /// Hot path lookup with read lock, falling through to compile +
@@ -175,5 +218,10 @@ fn compile_one(predecoded: &Predecoded, pc: u64) -> Option<JitEntry> {
     // two-arg `extern "C"` shape; the entry point is at offset 0.
     let entry: extern "C" fn(*mut Cpu64, *mut ContigArena) -> u64 =
         unsafe { mem.as_fn() };
-    Some(JitEntry { entry, mem, link_sites: block.link_sites })
+    Some(JitEntry {
+        entry,
+        mem,
+        link_sites: block.link_sites,
+        instr_count: block.instr_count,
+    })
 }

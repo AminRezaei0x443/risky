@@ -53,6 +53,16 @@ pub struct ContigArena {
     /// `[0, jit_fast_size)`). Recomputed alongside `jit_fast_base`/
     /// `jit_fast_size` whenever the region table changes.
     pub jit_fast_host_ptr: *mut u8,
+    /// JIT inline-LOAD fast path — describes the *largest contiguous*
+    /// R-readable mapped region (any region whose perm includes `R`,
+    /// including RX `.text`+`.rodata`, RW heap/stack, etc.).
+    /// Covers more of the address space than [`jit_fast_base`] (which
+    /// is RW-only) so loads from read-only data like a SHA-256 K[]
+    /// table can hit the inline path instead of dispatching the
+    /// helper. Stores still use [`jit_fast_base`].
+    pub jit_load_base: u64,
+    pub jit_load_size: u64,
+    pub jit_load_host_ptr: *mut u8,
 }
 
 // SAFETY: `jit_data_ptr` points into `bytes` (which is owned by `self`)
@@ -60,14 +70,58 @@ pub struct ContigArena {
 // sending the arena to another thread is equivalent to sending the Vec.
 unsafe impl Send for ContigArena {}
 
+/// `(start, size)` of the largest contiguous span matching some perm
+/// predicate within the region list. Used as both return values from
+/// [`scan_fast_regions`] — one for the RW span (STORE cache) and one
+/// for the R-readable span (LOAD cache).
+type FastRegion = Option<(u64, u64)>;
+
+/// Scan the sorted region list once and return both the largest
+/// contiguous RW run (for the STORE inline-probe cache) and the
+/// largest contiguous R-readable run (for the LOAD inline-probe).
+/// Adjacent regions matching the predicate count as one span.
+fn scan_fast_regions(regions: &[Region]) -> (FastRegion, FastRegion) {
+    fn scan(regions: &[Region], take: impl Fn(Perm) -> bool) -> Option<(u64, u64)> {
+        let mut best: Option<(u64, u64)> = None;
+        let mut cur: Option<(u64, u64)> = None;
+        for r in regions {
+            if take(r.perm) {
+                match cur {
+                    Some((start, end)) if end == r.start => cur = Some((start, r.end)),
+                    _ => {
+                        if let Some((s, e)) = cur
+                            && best.is_none_or(|(_, span)| e - s > span)
+                        {
+                            best = Some((s, e - s));
+                        }
+                        cur = Some((r.start, r.end));
+                    }
+                }
+            } else if let Some((s, e)) = cur.take()
+                && best.is_none_or(|(_, span)| e - s > span)
+            {
+                best = Some((s, e - s));
+            }
+        }
+        if let Some((s, e)) = cur
+            && best.is_none_or(|(_, span)| e - s > span)
+        {
+            best = Some((s, e - s));
+        }
+        best
+    }
+    let rw = scan(regions, |p| p.contains(Perm::R) && p.contains(Perm::W));
+    let r = scan(regions, |p| p.contains(Perm::R));
+    (rw, r)
+}
+
 impl ContigArena {
     /// Create an empty arena with `size` bytes spanning `[base, base+size)`.
     /// No regions are mapped initially.
     pub fn new(base: u64, size: usize) -> Self {
         let bytes = vec![0u8; size];
-        // No fast region yet — host_ptr is benign garbage, never read
-        // while jit_fast_size = 0 (the inline check fails first).
-        let jit_fast_host_ptr = core::ptr::null_mut();
+        // No fast/load region yet — host_ptr is benign garbage, never
+        // read while size = 0 (the inline check fails first).
         Self {
             base,
             bytes,
@@ -75,7 +129,10 @@ impl ContigArena {
             last_region: Cell::new(u32::MAX),
             jit_fast_base: 0,
             jit_fast_size: 0,
-            jit_fast_host_ptr,
+            jit_fast_host_ptr: core::ptr::null_mut(),
+            jit_load_base: 0,
+            jit_load_size: 0,
+            jit_load_host_ptr: core::ptr::null_mut(),
         }
     }
 
@@ -89,57 +146,35 @@ impl ContigArena {
     /// contiguous RW region. Called whenever the region table changes.
     /// If no RW region exists, sets size=0 (disabling the fast path).
     fn recompute_jit_fast_region(&mut self) {
-        // Walk regions in sorted order and find the largest contiguous
-        // RW run — adjacent RW regions count as one span. This matters
-        // because the loader emits separate regions for `.data`/`.bss`
-        // and the runtime appends the heap right after; the JIT wants
-        // the *combined* span so accesses across both hit the fast path.
-        // (`self.regions` is kept sorted by `map`.)
-        let mut best: Option<(u64, u64)> = None;
-        let mut cur: Option<(u64, u64)> = None; // (start, end) of current run
-        for r in &self.regions {
-            let is_rw = r.perm.contains(Perm::R) && r.perm.contains(Perm::W);
-            if is_rw {
-                match cur {
-                    Some((start, end)) if end == r.start => {
-                        cur = Some((start, r.end));
-                    }
-                    _ => {
-                        // close prior run, start a new one
-                        if let Some((s, e)) = cur {
-                            if best.is_none_or(|(_, span)| e - s > span) {
-                                best = Some((s, e - s));
-                            }
-                        }
-                        cur = Some((r.start, r.end));
-                    }
-                }
-            } else if let Some((s, e)) = cur.take() {
-                if best.is_none_or(|(_, span)| e - s > span) {
-                    best = Some((s, e - s));
-                }
-            }
-        }
-        // Final pending run.
-        if let Some((s, e)) = cur
-            && best.is_none_or(|(_, span)| e - s > span)
-        {
-            best = Some((s, e - s));
-        }
+        // Compute both the STORE region (largest contiguous RW span,
+        // legacy `jit_fast_*`) and the LOAD region (largest contiguous
+        // R-readable span — includes RW *and* R/RX regions, so e.g.
+        // `.rodata` adjacent to `.data` joins into one big load span).
+        // The JIT uses jit_load_* for inline LDR probes; jit_fast_*
+        // remains the STR-only probe so we don't bypass the W-perm.
+        let (best_rw, best_r) = scan_fast_regions(&self.regions);
 
-        if let Some((start, span)) = best {
+        if let Some((start, span)) = best_rw {
             self.jit_fast_base = start;
             self.jit_fast_size = span;
-            // SAFETY: `start` is in `[base, end)` because it came from
-            // `map`, which validated the region against the arena
-            // bounds. `bytes` is at least `(end - base)` long.
-            let off_into_bytes = (start - self.base) as usize;
-            self.jit_fast_host_ptr =
-                unsafe { self.bytes.as_mut_ptr().add(off_into_bytes) };
+            // SAFETY: `start` came from `map`, validated against arena
+            // bounds; `bytes` is at least `(end - base)` long.
+            let off = (start - self.base) as usize;
+            self.jit_fast_host_ptr = unsafe { self.bytes.as_mut_ptr().add(off) };
         } else {
             self.jit_fast_base = 0;
             self.jit_fast_size = 0;
             self.jit_fast_host_ptr = core::ptr::null_mut();
+        }
+        if let Some((start, span)) = best_r {
+            self.jit_load_base = start;
+            self.jit_load_size = span;
+            let off = (start - self.base) as usize;
+            self.jit_load_host_ptr = unsafe { self.bytes.as_mut_ptr().add(off) };
+        } else {
+            self.jit_load_base = 0;
+            self.jit_load_size = 0;
+            self.jit_load_host_ptr = core::ptr::null_mut();
         }
     }
 
@@ -232,6 +267,9 @@ impl ContigArena {
             jit_fast_base: 0,
             jit_fast_size: 0,
             jit_fast_host_ptr: core::ptr::null_mut(),
+            jit_load_base: 0,
+            jit_load_size: 0,
+            jit_load_host_ptr: core::ptr::null_mut(),
         };
         s.recompute_jit_fast_region();
         s

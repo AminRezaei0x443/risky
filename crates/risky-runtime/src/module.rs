@@ -109,4 +109,12 @@ impl Module {
     pub fn symbol(&self, name: &str) -> Option<u64> {
         self.symbols.get(name).copied()
     }
+
+    /// Snapshot of the per-Module JIT cache for diagnostic use —
+    /// returns one [`crate::BlockStat`] per compiled block. Empty
+    /// on non-aarch64 hosts.
+    #[cfg(target_arch = "aarch64")]
+    pub fn jit_stats(&self) -> Vec<crate::BlockStat> {
+        self.jit_cache.stats()
+    }
 }
