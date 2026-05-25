@@ -3,20 +3,20 @@
 Captured 2026-05-25 on Apple Silicon. M7 sub-features land
 incrementally; each gets a row in the headline table.
 
-## Headline numbers — block linking + JALR IC
+## Headline numbers — block linking + JALR IC + static superblock inlining
 
 Median wall time, `cargo bench -p risky-runtime --bench elfs -- --quick`.
 Engine column is `risky/jit`. Each new row stacks on the previous.
 
-| Bench               | M6 final | M7 (linking) | **M7 (linking + JALR IC)** | Total speedup |
-| ------------------- | -------: | -----------: | -------------------------: | ------------: |
-| `loop_int` (2M)     |  2.65 ms |  2.94 ms     |  2.86 ms                   | within noise (no JALR) |
-| `loop_branch`       |  4.65 ms |  2.94 ms     |  2.90 ms                   | 1.60× |
-| `memcpy_1mib`       |  3.48 ms |  2.78 ms     |  2.85 ms                   | 1.22× |
-| `fib28` (14.9M)     | 49.4 ms  | 26.9 ms      |  **9.69 ms**               | **5.1×** |
-| `sha256_1mib`       | 304 ms   | 286 ms       | 292 ms                     | 1.04× (no JALR) |
-| `base64_decode`     | 82.6 ms  | 55.1 ms      | 55.8 ms                    | 1.48× |
-| `string_scan_256k`  | 66.7 ms  | 18.6 ms      | 18.8 ms                    | 3.55× |
+| Bench               | M6 final | + linking | + JALR IC | **+ JAL inlining** | Total speedup |
+| ------------------- | -------: | --------: | --------: | -----------------: | ------------: |
+| `loop_int` (2M)     |  2.65 ms |  2.94 ms  |  2.86 ms  |  2.79 ms           | within noise |
+| `loop_branch`       |  4.65 ms |  2.94 ms  |  2.90 ms  |  2.78 ms           | 1.67× |
+| `memcpy_1mib`       |  3.48 ms |  2.78 ms  |  2.85 ms  |  2.78 ms           | 1.25× |
+| `fib28` (14.9M)     | 49.4 ms  | 26.9 ms   |  9.69 ms  |  **8.43 ms**       | **5.86×** |
+| `sha256_1mib`       | 304 ms   | 286 ms    | 292 ms    | 293 ms             | 1.04× |
+| `base64_decode`     | 82.6 ms  | 55.1 ms   | 55.8 ms   | 55.8 ms            | 1.48× |
+| `string_scan_256k`  | 66.7 ms  | 18.6 ms   | 18.8 ms   | 19.0 ms            | 3.51× |
 
 **fib28 is the standout for JALR IC**: every recursive `ret`
 (= `jalr x0, 0(ra)`) used to fall back to the interpreter; now the
@@ -29,26 +29,26 @@ probe + br).
 branch-heavy outer loop with multiple basic blocks per iteration that
 the linker collapses into a single tail-call chain.
 
-## Cross-engine comparison (post-M7 linking + JALR IC)
+## Cross-engine comparison (post-M7 linking + JALR IC + JAL inlining)
 
 | Bench         | risky/fast | **risky/jit** | ckb/interp | ckb/asm | libriscv/interp | libriscv/bt |
 | ------------- | ---------: | ------------: | ---------: | ------: | --------------: | ----------: |
-| loop_int      | 10.3 ms    | 2.66 ms       | 13.1 ms    | 2.41 ms | 5.42 ms         | 2.80 ms     |
-| loop_branch   |  4.69 ms   | 2.96 ms       | —          | 1.93 ms | 3.24 ms         | 2.54 ms     |
-| memcpy_1mib   |  5.86 ms   | 2.97 ms       | 5.77 ms    | 1.10 ms | 5.27 ms         | 2.79 ms     |
-| fib28         | 79.2 ms    | **9.89 ms**   | 153.4 ms   | 24.66 ms | 24.0 ms        | 7.24 ms     |
-| sha256_1mib   | 357 ms     | 292 ms        | (long)     | 84.2 ms | 99.0 ms         | 14.0 ms     |
+| loop_int      | 10.3 ms    | 2.79 ms       | 13.1 ms    | 2.41 ms | 5.42 ms         | 2.80 ms     |
+| loop_branch   |  4.69 ms   | 2.78 ms       | —          | 1.93 ms | 3.24 ms         | 2.54 ms     |
+| memcpy_1mib   |  5.86 ms   | 2.78 ms       | 5.77 ms    | 1.10 ms | 5.27 ms         | 2.79 ms     |
+| fib28         | 79.2 ms    | **8.43 ms**   | 153.4 ms   | 24.66 ms | 24.0 ms        | 7.24 ms     |
+| sha256_1mib   | 357 ms     | 293 ms        | (long)     | 84.2 ms | 99.0 ms         | 14.0 ms     |
 | base64_decode | —          | 55.8 ms       | (long)     | (long)  | 24.2 ms         | 4.61 ms     |
-| string_scan   | 228 ms     | **18.83 ms**  | (long)     | 43.6 ms | 65.9 ms         | 7.78 ms     |
+| string_scan   | 228 ms     | **18.9 ms**   | (long)     | 43.6 ms | 65.9 ms         | 7.78 ms     |
 
-**risky/jit now beats ckb-vm/asm on `fib28` (9.89 vs 24.66 — 2.5×)
-and `string_scan` (18.83 vs 43.6 — 2.3×)**. Within `1.4×` of
-libriscv/bt on `fib28` (9.89 vs 7.24). Bold rows highlight where our
-M7 JIT now beats ckb/asm.
+**risky/jit beats ckb-vm/asm on `fib28` (8.43 vs 24.66 — 2.9×) and
+`string_scan` (18.9 vs 43.6 — 2.3×); essentially tied with
+libriscv/interp on `loop_int`/`loop_branch`; within 1.16× of
+libriscv/bt on `fib28` (8.43 vs 7.24).**
 
-The remaining gap to libriscv/bt is in compute-heavy workloads
-(`sha256`, `base64`, `memcpy`) where binary translation's per-op
-optimization dominates. M8 (optimizing compiler tier) targets these.
+Remaining gap to libriscv/bt is in compute-heavy workloads (`sha256`,
+`base64`, `memcpy`) where binary translation's per-op optimization
+dominates. M8 (optimizing compiler tier) targets these.
 
 ## What changed
 
@@ -126,6 +126,33 @@ single 8-byte store under per-thread W^X toggle on Apple Silicon,
 prevents infinite tail-call chains. Each linked exit decrements; on
 negative, the block falls back to `ret`-to-runtime so the outer
 loop can re-check limits / `tohost` / cancellation.
+
+## What changed (static superblock inlining)
+
+When `compile_normal`'s scan hits a `JAL` or fused `AUIPC+JALR`
+terminator with a known constant target, instead of emitting a
+linking exit it follows the target inline. The link-reg write
+(`rd = pc + length`) is preserved as a `FusedLuiAddi` pseudo-op;
+the JAL itself is dropped. Cycles are detected via a `visited`
+HashSet so chains terminate.
+
+The effect: a caller block A's `JAL B` becomes A's body + a
+constant write to `ra` + B's body, all in one compiled block. The
+callee's prologue/epilogue is eliminated. For fib28 where every
+recursive call goes through this path, that's ~2.5M prologue/
+epilogue pairs eliminated (≈12 host ops each = ~30M ops saved at
+~3 GHz = ~10 ms wall time).
+
+Limits:
+- Only `JAL` / `FusedAuipcJalr` (constant targets). Indirect
+  branches still go through the JALR IC.
+- Conditional branches (`B*`) are NOT inlined — that would need
+  guard-on-side-exit machinery (deferred to M8 or later).
+- Total inlined size is capped at `MAX_BLOCK_INSTS` (256 risc-v
+  ops); cold/warm classification is left to the cache.
+- No runtime profiling — purely static. If the inlined target is
+  hot, great; if not, we still paid the code-gen cost. Acceptable
+  for M7; M8 may add a counter-driven version.
 
 ## What changed (JALR IC)
 

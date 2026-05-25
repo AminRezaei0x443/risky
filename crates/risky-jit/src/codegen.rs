@@ -466,6 +466,28 @@ enum NormalEnd {
     Stop(u64),
 }
 
+/// If `instr` is a direct-call/jump terminator with a constant target
+/// (JAL or fused AUIPC+JALR), return the target PC so the scanner can
+/// decide whether to inline it. Returns `None` otherwise.
+fn inlinable_target(instr: &Instr, pc: u64) -> Option<u64> {
+    match *instr {
+        Instr::Jal { imm, .. } | Instr::FusedAuipcJalr { imm, .. } => {
+            Some(pc.wrapping_add(imm as u64))
+        }
+        _ => None,
+    }
+}
+
+/// `rd` of a JAL or FusedAuipcJalr — the link register written by
+/// the call. Returns `0` for non-call terminators so callers can
+/// skip emitting a dead write.
+fn jal_rd(instr: &Instr) -> u8 {
+    match *instr {
+        Instr::Jal { rd, .. } | Instr::FusedAuipcJalr { rd, .. } => rd,
+        _ => 0,
+    }
+}
+
 /// Predicate matching [`try_emit`]'s outcome shape, used by the scanner.
 #[allow(clippy::enum_glob_use)]
 fn classify_emit(instr: &Instr) -> EmitOutcome {
@@ -487,6 +509,15 @@ fn classify_emit(instr: &Instr) -> EmitOutcome {
 /// Default (non-self-loop) codegen path. Walks the slot table to
 /// collect ops first so we can compute pinning, then emits with that
 /// pinning in effect.
+///
+/// **Static superblock extension (M7 traces):** when a `JAL` or
+/// `FusedAuipcJalr` terminator targets a constant PC we haven't yet
+/// visited in this scan and the budget allows, the scan inlines the
+/// target's body in place of the terminator. The JAL/JALR's link-reg
+/// write is preserved as a `FusedLuiAddi` pseudo-op; the JAL itself
+/// is not emitted (control just falls through into the inlined
+/// target). This eliminates the callee's prologue/epilogue for hot
+/// direct-call chains. Cycles are detected via the `visited` set.
 fn compile_normal(
     predecoded: &risky_core::Predecoded,
     start_pc: u64,
@@ -494,6 +525,8 @@ fn compile_normal(
     let mut ops: Vec<(Instr, u64, u64)> = Vec::new();
     let mut retired: u32 = 0;
     let mut pc = start_pc;
+    let mut visited: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    visited.insert(start_pc);
     let end = loop {
         if retired >= MAX_BLOCK_INSTS {
             break NormalEnd::MaxReached(pc);
@@ -510,6 +543,29 @@ fn compile_normal(
                 pc += length;
             }
             EmitOutcome::Terminator => {
+                // Try to statically inline JAL / FusedAuipcJalr targets.
+                if let Some(target) = inlinable_target(&slot.instr, pc)
+                    && !visited.contains(&target)
+                    && predecoded.slot(target).is_some()
+                    && retired + delta < MAX_BLOCK_INSTS
+                {
+                    // Preserve the link-reg write (rd = pc + length)
+                    // as a constant materialization; drop the JAL
+                    // itself. Continue scanning from `target`.
+                    let rd = jal_rd(&slot.instr);
+                    if rd != 0 {
+                        let link_pc = pc.wrapping_add(length) as i64;
+                        ops.push((
+                            Instr::FusedLuiAddi { rd, imm: link_pc },
+                            pc,
+                            length,
+                        ));
+                    }
+                    retired += delta;
+                    visited.insert(target);
+                    pc = target;
+                    continue;
+                }
                 ops.push((slot.instr, pc, length));
                 retired += delta;
                 pc += length;
@@ -1830,6 +1886,46 @@ mod tests {
         run_block(&block, &mut cpu);
         assert_eq!(cpu.x(1), 0x1004);
         assert_eq!(cpu.pc, 0x1040);
+    }
+
+    /// JAL inlining: when a JAL targets a known-compiled location in
+    /// the same predecoded region, the scanner should follow the
+    /// JAL and emit the target's body inline. The resulting block
+    /// should retire all of A's ops + all of B's ops, and the link
+    /// register should reflect the JAL's pc+4 write before B's body
+    /// gets to run.
+    #[test]
+    fn jit_inlines_jal_target() {
+        // Program at 0x1000:
+        //   0x1000: addi x5, x0, 11
+        //   0x1004: jal  x1, +0x10         ; target = 0x1014
+        //   0x1008: ebreak                  ; (unreachable if JAL fired)
+        //   ...
+        //   0x1014: addi x6, x0, 22
+        //   0x1018: ebreak                  ; terminates the inlined block
+        let prog = [
+            0x00b00293u32, // addi x5, x0, 11
+            0x010000efu32, // jal  x1, +0x10
+            0x00100073u32, // ebreak (skipped)
+            0x00000013u32, // nop
+            0x00000013u32, // nop
+            0x01600313u32, // addi x6, x0, 22
+            0x00100073u32, // ebreak
+        ];
+        let pre = predecode(&prog, 0x1000);
+        let block = compile_block(&pre, 0x1000).unwrap();
+        let mut cpu = Cpu64::new();
+        let code = run_block(&block, &mut cpu);
+        // Both x5 (from A) and x6 (from inlined B) should be set,
+        // proving the scanner traversed the JAL.
+        assert_eq!(cpu.x(5), 11, "x5 should hold the addi value from block A");
+        assert_eq!(cpu.x(6), 22, "x6 should hold the addi value from inlined B");
+        // x1 (link reg) should hold pc+4 of the JAL (= 0x1008).
+        assert_eq!(cpu.x(1), 0x1008, "link reg should be set by inlined JAL");
+        // ebreak terminates as unsupported.
+        assert_eq!(code, STOP_UNSUPPORTED);
+        // pc points at the ebreak in B (the final unsupported op).
+        assert_eq!(cpu.pc, 0x1018);
     }
 
     /// JALR sets the link reg, writes target to cpu.pc, and probes
