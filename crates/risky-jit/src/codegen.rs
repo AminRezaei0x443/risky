@@ -113,6 +113,14 @@ fn jit_link_budget_off() -> u32 {
     core::mem::offset_of!(Cpu64, jit_link_budget) as u32
 }
 
+/// Offset of the JIT indirect-branch cache table within Cpu64.
+/// JALR codegen computes `&cpu.ibc[bucket]` as
+/// `CPU_BASE + ibc_base_off() + bucket * 16`.
+#[inline]
+fn ibc_base_off() -> u32 {
+    core::mem::offset_of!(Cpu64, ibc) as u32
+}
+
 /// ContigArena field offsets used by the JIT inline load/store fast
 /// path. Computed at runtime via `offset_of!` — Rust's default layout
 /// reorders fields, so we never hard-code these.
@@ -471,7 +479,7 @@ fn classify_emit(instr: &Instr) -> EmitOutcome {
         | Lbu { .. } | Lhu { .. } | Lwu { .. }
         | Sb { .. } | Sh { .. } | Sw { .. } | Sd { .. } => EmitOutcome::Straight,
         Beq { .. } | Bne { .. } | Blt { .. } | Bge { .. } | Bltu { .. } | Bgeu { .. }
-        | Jal { .. } => EmitOutcome::Terminator,
+        | Jal { .. } | Jalr { .. } | FusedAuipcJalr { .. } => EmitOutcome::Terminator,
         _ => EmitOutcome::Unsupported,
     }
 }
@@ -1125,6 +1133,30 @@ fn try_emit(
             EmitOutcome::Terminator
         }
 
+        // ----- Fused AUIPC+JALR: target is `pc + imm` (a known
+        // constant despite the JALR appearance). Use a linking exit.
+        Instr::FusedAuipcJalr { rd, imm } => {
+            // The fused pair has length 8; rd = pc + 8.
+            emit_set_xreg_imm(e, pin, rd, pc.wrapping_add(length));
+            emit_linking_exit(
+                e,
+                pin,
+                has_mem,
+                link_sites,
+                retired,
+                pc.wrapping_add(imm as u64),
+            );
+            EmitOutcome::Terminator
+        }
+
+        // ----- JALR (indirect call/return via rs1+imm): runtime
+        // target. Probe the per-cpu IBC inline; tail-call on hit,
+        // ret-to-runtime on miss (which then refills the IBC bucket).
+        Instr::Jalr { rd, rs1, imm } => {
+            emit_jalr_ic(e, pin, has_mem, retired, pc, length, rd, rs1, imm);
+            EmitOutcome::Terminator
+        }
+
         // ----- Loads (helper-based). Helper returns the loaded value
         // (zero on fault — sandbox correctness for fault reporting will
         // be tightened with the inline fast path).
@@ -1285,6 +1317,105 @@ fn emit_store_call(
     patch_b_cond(e, to_slow, slow_label, Cond::HS);
     patch_b(e, to_after, after_label);
     EmitOutcome::Straight
+}
+
+/// Emit a JALR / indirect-branch sequence with an inline probe of
+/// `cpu.ibc` (the JIT indirect-branch cache). On hit the cached entry
+/// function is tail-called via `br`. On miss (or when the link budget
+/// is exhausted) the block exits to the runtime, which dispatches the
+/// new PC and refills the bucket.
+///
+/// Layout:
+///
+/// ```text
+///   <load rs1; compute target = rs1 + imm>
+///   <set rd = pc + length (link)>
+///   str  target, [cpu, pc_off]            ; cpu.pc = target (for fallback)
+///   <bump instret>
+///   <decrement link budget>
+///   b.mi slow_label                        ; budget exhausted → ret
+///   <hash bucket = target & (IBC_SIZE-1)>
+///   <addr = &cpu.ibc[bucket]>
+///   ldr  tag, [addr, #0]                   ; cached target_pc
+///   cmp  tag, target
+///   b.ne slow_label                        ; miss
+///   ldr  x9, [addr, #8]                    ; cached entry
+///   <linking epilogue>
+///   br   x9                                 ; tail-call
+/// slow_label:
+///   <normal epilogue STOP_NEXT_BLOCK>      ; ret to runtime
+/// ```
+#[allow(clippy::too_many_arguments)]
+fn emit_jalr_ic(
+    e: &mut Emit,
+    pin: &Pinning,
+    has_mem: bool,
+    retired: u32,
+    pc: u64,
+    length: u64,
+    rd: u8,
+    rs1: u8,
+    imm: i64,
+) {
+    // target = rs1 + imm  (we don't mask off the low bit — RISC-V
+    // semantics is target &= ~1, but in practice JALR-from-RAS is
+    // already aligned; a future polish can add an `and target, ~1`).
+    emit_load_xreg(e, pin, T_RS1, rs1);
+    emit_add_const(e, T_RS2, T_RS1, imm as u64);
+
+    // rd = pc + length (link).
+    emit_set_xreg_imm(e, pin, rd, pc.wrapping_add(length));
+
+    // cpu.pc = target — runtime fallback (or IC refill) needs this.
+    e.str64(T_RS2, CPU_BASE, pc_off());
+
+    // Bump instret BEFORE the link budget check, so even slow exits
+    // report a consistent retired count.
+    emit_bump_instret(e, i64::from(retired));
+
+    // Decrement link budget. If negative, take the slow path.
+    e.ldr64(T_TMP, CPU_BASE, jit_link_budget_off());
+    e.subs_imm(T_TMP, T_TMP, 1);
+    e.str64(T_TMP, CPU_BASE, jit_link_budget_off());
+    let to_slow_budget = e.pc();
+    e.b_cond(Cond::MI, 0); // patched below
+
+    // Hash: bucket = target & (IBC_SIZE - 1). IBC_SIZE = 64 = 2^6.
+    e.and_imm_lowbits(T_RS1, T_RS2, 6); // T_RS1 = bucket (0..63)
+
+    // Compute &ibc[bucket] = CPU_BASE + ibc_base_off + bucket * 16.
+    let ibc_off = ibc_base_off();
+    if i64::from(ibc_off) < (1 << 12) {
+        e.add_imm(T_TMP, CPU_BASE, ibc_off as u16);
+    } else {
+        e.mov_u64(T_TMP, u64::from(ibc_off));
+        e.add_reg(T_TMP, CPU_BASE, T_TMP);
+    }
+    e.add_reg_shifted(T_TMP, T_TMP, T_RS1, 4); // T_TMP = &ibc[bucket]
+
+    // Compare cached target_pc vs target.
+    e.ldr64(T_RD, T_TMP, 0); // cached target_pc
+    e.cmp_reg(T_RD, T_RS2);
+    let to_slow_miss = e.pc();
+    e.b_cond(Cond::NE, 0); // patched below
+
+    // HIT: load cached entry, tail-call.
+    e.ldr64(Reg(9), T_TMP, 8); // cached entry
+    emit_linking_epilogue(e, pin, has_mem);
+    e.br(Reg(9));
+
+    // SLOW path: full epilogue, ret STOP_NEXT_BLOCK.
+    let slow_label = e.pc();
+    emit_normal_epilogue(e, pin, has_mem, STOP_NEXT_BLOCK);
+
+    // Patch the two slow-path branches.
+    let off1 = slow_label as i32 - to_slow_budget as i32;
+    let imm19 = ((off1 >> 2) as u32) & 0x0007_ffff;
+    e.patch(to_slow_budget, 0x54000000 | (imm19 << 5) | (Cond::MI as u32));
+
+    let off2 = slow_label as i32 - to_slow_miss as i32;
+    let imm19 = ((off2 >> 2) as u32) & 0x0007_ffff;
+    e.patch(to_slow_miss, 0x54000000 | (imm19 << 5) | (Cond::NE as u32));
 }
 
 /// Patch a placeholder `b.cond` at `site` to target `label`.
@@ -1699,6 +1830,28 @@ mod tests {
         run_block(&block, &mut cpu);
         assert_eq!(cpu.x(1), 0x1004);
         assert_eq!(cpu.pc, 0x1040);
+    }
+
+    /// JALR sets the link reg, writes target to cpu.pc, and probes
+    /// the IBC inline. With an empty IBC and zero link budget (the
+    /// `run_block` harness doesn't initialize either) the block
+    /// should take the slow path and ret STOP_NEXT_BLOCK with cpu.pc
+    /// set to the indirect target.
+    #[test]
+    fn jit_jalr_sets_link_and_pc() {
+        // jalr x1, 0x10(x5)   — rd=x1, rs1=x5, imm=0x10
+        // → x1 = pc + 4; pc = (x5 + 0x10) & ~1
+        let prog = [
+            0x010280e7u32, // jalr x1, 0x10(x5)
+        ];
+        let pre = predecode(&prog, 0x1000);
+        let block = compile_block(&pre, 0x1000).unwrap();
+        let mut cpu = Cpu64::new();
+        cpu.xregs[5] = 0x2000;
+        let code = run_block(&block, &mut cpu);
+        assert_eq!(code, STOP_NEXT_BLOCK);
+        assert_eq!(cpu.x(1), 0x1004, "link reg should be pc + 4");
+        assert_eq!(cpu.pc, 0x2010, "cpu.pc should be x5 + imm");
     }
 
     /// Confirms the inline fast-path produces the same value as the

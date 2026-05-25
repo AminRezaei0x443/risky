@@ -5,7 +5,7 @@ use alloc::collections::BTreeMap;
 use crate::Trap;
 
 /// 64-bit RISC-V architectural state, userspace-only for v0.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Cpu64 {
     pub xregs: [u64; 32],
     /// F-register file — 32 × 64-bit. Single-precision values are
@@ -40,6 +40,38 @@ pub struct Cpu64 {
     /// cancellation token. The runtime resets this to
     /// [`crate::JIT_LINK_BUDGET`] on entry to each fresh dispatch.
     pub jit_link_budget: i64,
+    /// JIT indirect-branch cache. A small open-addressed direct-mapped
+    /// table the JALR codegen probes inline: given a runtime-computed
+    /// `target_pc`, hash to a bucket `target_pc & (IBC_SIZE - 1)`,
+    /// compare against `target_pc`, and on hit tail-call `entry`. On
+    /// miss the block exits to the runtime, which dispatches the new
+    /// PC and updates the bucket. Each entry is 16 bytes; the table
+    /// is small enough (1 KiB) to fit in L1 alongside the xreg file.
+    pub ibc: [crate::cpu::IbcEntry; crate::cpu::IBC_SIZE],
+}
+
+/// One row of [`Cpu64::ibc`]. The pair is set together by the runtime
+/// after a successful dispatch; the JIT code reads it inline.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct IbcEntry {
+    /// Guest PC of the cached target. The JIT compares against this.
+    pub target_pc: u64,
+    /// Raw function pointer (cast to `u64`) for the cached target's
+    /// JIT entry. Tail-called via `br` on hit. Zero / stale values
+    /// for unused buckets are harmless — the `target_pc` comparison
+    /// gates whether the entry is read.
+    pub entry: u64,
+}
+
+/// Number of buckets in the JIT indirect-branch cache. Power of two
+/// so the hash is a single AND. 64 entries × 16 bytes = 1 KiB.
+pub const IBC_SIZE: usize = 64;
+
+impl Default for Cpu64 {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Active LR reservation. Single-hart: invalidated by any subsequent store
@@ -63,6 +95,7 @@ impl Cpu64 {
             jit_fault: 0,
             pending_trap: None,
             jit_link_budget: 0,
+            ibc: [IbcEntry::default(); IBC_SIZE],
         }
     }
 

@@ -295,6 +295,45 @@ impl Emit {
         // sf:b5 0110111 b40 imm14 Rt
         self.raw(0x37000000 | (b5 << 31) | (b40 << 19) | (imm14 << 5) | rt.idx());
     }
+
+    /// `ADD Xd, Xn, Xm, LSL #shift` — add shifted register, 64-bit.
+    /// `shift` in 0..=63. Used by JALR codegen to compute
+    /// `&ibc[bucket]` = `ibc_base + bucket * 16`.
+    pub fn add_reg_shifted(&mut self, rd: Reg, rn: Reg, rm: Reg, shift: u8) {
+        debug_assert!(shift < 64);
+        // sf=1 op=0 S=0 01011 shift=00 (LSL) 0 Rm imm6 Rn Rd
+        self.raw(
+            0x8b000000
+                | ((shift as u32 & 0x3f) << 10)
+                | (rm.idx() << 16)
+                | (rn.idx() << 5)
+                | rd.idx(),
+        );
+    }
+
+    /// `AND Xd, Xn, #imm` — bitwise AND with a logical immediate
+    /// (the encoded `(immr, imms, N)` form). For our purposes we
+    /// only need `& (POW2 - 1)` masks, so we hard-wire the encoder
+    /// to "low N bits set" patterns: `mask = (1 << bits) - 1` where
+    /// `bits` is 1..=63.
+    pub fn and_imm_lowbits(&mut self, rd: Reg, rn: Reg, bits: u8) {
+        debug_assert!((1..64).contains(&bits));
+        // For 64-bit AND-imm "low N bits set": N=1, immr=0, imms=bits-1
+        // Encoding: sf=1 opc=00 100100 N immr imms Rn Rd
+        //         = 0x92400000 base | (N<<22) | (immr<<16) | (imms<<10) | Rn<<5 | Rd
+        // For "all bits 0..bits-1 set", N=1, imms=bits-1, immr=0.
+        let n: u32 = 1;
+        let imms: u32 = (bits - 1) as u32;
+        let immr: u32 = 0;
+        self.raw(
+            0x92000000
+                | (n << 22)
+                | (immr << 16)
+                | (imms << 10)
+                | (rn.idx() << 5)
+                | rd.idx(),
+        );
+    }
 }
 
 #[cfg(test)]

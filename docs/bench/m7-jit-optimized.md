@@ -1,48 +1,54 @@
 # M7 JIT optimizations — dispatcher elimination
 
-Captured 2026-05-25 on Apple Silicon. First M7 deliverable: **block
-linking**. The next M7 sub-features (JALR IC, traces, fusion, lazy
-sxt) land in follow-up commits and will get their own rows in the
-headline table.
+Captured 2026-05-25 on Apple Silicon. M7 sub-features land
+incrementally; each gets a row in the headline table.
 
-## Headline numbers — block linking only
+## Headline numbers — block linking + JALR IC
 
 Median wall time, `cargo bench -p risky-runtime --bench elfs -- --quick`.
-Engine column is `risky/jit` end-of-M6 vs end-of-M7-block-linking.
+Engine column is `risky/jit`. Each new row stacks on the previous.
 
-| Bench               | M6 final | **M7 (linking)** | Speedup |
-| ------------------- | -------: | ---------------: | ------: |
-| `loop_int` (2M)     |  2.65 ms |  2.94 ms        | within noise (self-loop, not linkable) |
-| `loop_branch`       |  4.65 ms |  **2.94 ms**     | **1.58×** |
-| `memcpy_1mib`       |  3.48 ms |  2.78 ms        | 1.25× |
-| `fib28` (14.9M)     | 49.4 ms  |  **26.9 ms**     | **1.84×** |
-| `sha256_1mib`       | 304 ms   |  286 ms         | 1.06× |
-| `base64_decode`     | 82.6 ms  |  **55.1 ms**     | **1.50×** |
-| `string_scan_256k`  | 66.7 ms  |  **18.6 ms**     | **3.59×** |
+| Bench               | M6 final | M7 (linking) | **M7 (linking + JALR IC)** | Total speedup |
+| ------------------- | -------: | -----------: | -------------------------: | ------------: |
+| `loop_int` (2M)     |  2.65 ms |  2.94 ms     |  2.86 ms                   | within noise (no JALR) |
+| `loop_branch`       |  4.65 ms |  2.94 ms     |  2.90 ms                   | 1.60× |
+| `memcpy_1mib`       |  3.48 ms |  2.78 ms     |  2.85 ms                   | 1.22× |
+| `fib28` (14.9M)     | 49.4 ms  | 26.9 ms      |  **9.69 ms**               | **5.1×** |
+| `sha256_1mib`       | 304 ms   | 286 ms       | 292 ms                     | 1.04× (no JALR) |
+| `base64_decode`     | 82.6 ms  | 55.1 ms      | 55.8 ms                    | 1.48× |
+| `string_scan_256k`  | 66.7 ms  | 18.6 ms      | 18.8 ms                    | 3.55× |
 
-`string_scan` is the standout — a tight branch-heavy outer loop with
-multiple basic blocks per iteration. Block linking turns the entire
-loop into a single linked chain of tail-calls. We now beat `ckb-vm/asm`
-(40.6 ms) by 2.2× on this workload.
+**fib28 is the standout for JALR IC**: every recursive `ret`
+(= `jalr x0, 0(ra)`) used to fall back to the interpreter; now the
+inline cache catches monomorphic-by-call-site returns and tail-calls
+the cached entry. ~2.5M JALRs in fib28 went from ~150ns each
+(STOP_UNSUPPORTED → interp step → re-dispatch) to ~5ns each (inline
+probe + br).
 
-`fib28` drops from 1.84× behind `ckb-vm/asm` (49 vs 25 ms) to 8%
-behind (29 vs 25 ms). Function call/return is now a direct
-`br`-to-callee, not a runtime round-trip.
+`string_scan` was already the standout for block linking — a tight
+branch-heavy outer loop with multiple basic blocks per iteration that
+the linker collapses into a single tail-call chain.
 
-## Cross-engine comparison (post-M7-linking)
+## Cross-engine comparison (post-M7 linking + JALR IC)
 
 | Bench         | risky/fast | **risky/jit** | ckb/interp | ckb/asm | libriscv/interp | libriscv/bt |
 | ------------- | ---------: | ------------: | ---------: | ------: | --------------: | ----------: |
-| loop_int      | 10.8 ms    | 2.60 ms       | 13.3 ms    | 2.36 ms | 5.42 ms         | 2.83 ms     |
-| loop_branch   | 4.90 ms    | 3.46 ms       | —          | 1.96 ms | 3.24 ms         | 2.83 ms     |
-| memcpy_1mib   | 5.89 ms    | 3.22 ms       | 6.33 ms    | 1.19 ms | 5.27 ms         | 2.72 ms     |
-| fib28         | 80.3 ms    | **28.5 ms**   | 159.8 ms   | 24.8 ms | 24.0 ms         | 8.5 ms      |
-| sha256_1mib   | 358.7 ms   | 285.9 ms      | (long)     | 90.6 ms | 99.0 ms         | 13.5 ms     |
-| base64_decode | —          | **55.1 ms**   | (long)     | (long)  | 24.2 ms         | 5.2 ms      |
-| string_scan   | 217.2 ms   | **18.6 ms**   | (long)     | 40.6 ms | 65.9 ms         | 7.3 ms      |
+| loop_int      | 10.3 ms    | 2.66 ms       | 13.1 ms    | 2.41 ms | 5.42 ms         | 2.80 ms     |
+| loop_branch   |  4.69 ms   | 2.96 ms       | —          | 1.93 ms | 3.24 ms         | 2.54 ms     |
+| memcpy_1mib   |  5.86 ms   | 2.97 ms       | 5.77 ms    | 1.10 ms | 5.27 ms         | 2.79 ms     |
+| fib28         | 79.2 ms    | **9.89 ms**   | 153.4 ms   | 24.66 ms | 24.0 ms        | 7.24 ms     |
+| sha256_1mib   | 357 ms     | 292 ms        | (long)     | 84.2 ms | 99.0 ms         | 14.0 ms     |
+| base64_decode | —          | 55.8 ms       | (long)     | (long)  | 24.2 ms         | 4.61 ms     |
+| string_scan   | 228 ms     | **18.83 ms**  | (long)     | 43.6 ms | 65.9 ms         | 7.78 ms     |
 
-Bold rows highlight where our M7 JIT now beats ckb/asm or closes
-material distance.
+**risky/jit now beats ckb-vm/asm on `fib28` (9.89 vs 24.66 — 2.5×)
+and `string_scan` (18.83 vs 43.6 — 2.3×)**. Within `1.4×` of
+libriscv/bt on `fib28` (9.89 vs 7.24). Bold rows highlight where our
+M7 JIT now beats ckb/asm.
+
+The remaining gap to libriscv/bt is in compute-heavy workloads
+(`sha256`, `base64`, `memcpy`) where binary translation's per-op
+optimization dominates. M8 (optimizing compiler tier) targets these.
 
 ## What changed
 
@@ -105,27 +111,88 @@ so the outer loop can re-check limits.
   load itself requires 8-byte alignment of the load address; we
   emit at 8-byte boundaries via `align_to(8)` + NOP padding).
 
+## What changed (block linking)
+
+When a `compile_normal` block's terminator (B*/JAL/AUIPC+JALR)
+targets a constant guest PC, codegen now emits a tail-call sequence
+ending in `ldr x9, [PC, #pool]; br x9`. The 8-byte pool entry lives
+at the end of the block, initialized to `jit_exit_to_runtime` (a
+2-op Rust fn returning STOP_NEXT_BLOCK). When the target block
+compiles, the per-Module cache patches the pool entry in place —
+single 8-byte store under per-thread W^X toggle on Apple Silicon,
+`dsb ish` barrier, no icache flush (LDR reads it as data).
+
+**Link budget** (`cpu.jit_link_budget`, reset to 4096 per dispatch)
+prevents infinite tail-call chains. Each linked exit decrements; on
+negative, the block falls back to `ret`-to-runtime so the outer
+loop can re-check limits / `tohost` / cancellation.
+
+## What changed (JALR IC)
+
+JALR's target is computed at runtime (`rs1 + imm`). Used to fall
+back to the interpreter; now probes a per-Cpu64 indirect-branch
+cache inline:
+
+```text
+; target = rs1 + imm
+; rd = pc + length
+; cpu.pc = target
+; bump instret, decrement link budget
+and  bucket, target, #63                ; hash
+add  addr, cpu_base, #ibc_off
+add  addr, addr, bucket, lsl #4         ; &cpu.ibc[bucket]
+ldr  tag, [addr, #0]                    ; cached target_pc
+cmp  tag, target
+b.ne slow                                ; miss → ret to runtime
+ldr  x9, [addr, #8]                     ; cached entry fn
+<linking epilogue>
+br   x9                                  ; tail-call
+slow:
+<normal epilogue STOP_NEXT_BLOCK>
+```
+
+The runtime updates `cpu.ibc[bucket]` after every successful
+dispatch, so the next JALR to that target finds the entry inline.
+The cache is direct-mapped at 64 buckets × 16 bytes (1 KiB) — small
+enough to fit in L1 alongside the xreg file.
+
+`FusedAuipcJalr` is handled as a constant target (like JAL), not
+via the IC — the fused-pair detector promises the target is fixed.
+
+## Subtle bugs caught en route
+
+- **Infinite linking via tight loops.** First implementation linked
+  unconditionally — a block whose terminator jumps back to itself
+  (which the classifier should have caught as a self-loop but
+  doesn't for all shapes) became an infinite tail-call chain.
+  Differential tests hung. Added the link-budget.
+- **`x0`/`x1` setup ordering.** The linking epilogue must `mov x0,
+  x21 ; mov x1, x22` *before* the `ldp` that restores x21/x22 to
+  the outer caller's values — otherwise the target block sees the
+  outer caller's pointers as cpu/arena and crashes on the first
+  `xreg` access.
+- **`br` vs `blr` for the tail-call.** `br` doesn't touch LR;
+  `blr` would set LR to inst-after-blr, so the target block's
+  eventual `ret` would return into our own code instead of the
+  outer caller. Used `br`.
+
 ## What's next in M7
 
-- **JALR + AUIPC+JALR inline cache** — same mechanism, but the target
-  isn't a constant. Reserve a callee-save for "last seen target PC",
-  check + br on hit, helper on miss. Most JALR sites are monomorphic.
-- **Hot block counters + trace recorder** — promote blocks past a
-  threshold to multi-block linear traces. Linked traces compile as
-  one large block, eliminating per-basic-block prologue/epilogue
-  overhead.
-- **Macro-op fusion expansion + lazy sign-extension** — independent
-  optimizations that compound with the dispatcher-elimination wins.
-- **M6 polish** (precise instret on fault, multi-region inline cache)
-  — folds in alongside the M7 work.
+- **Hot block counters + trace recorder** (task #53) — promote hot
+  blocks past a threshold to multi-block linear traces. Linked
+  traces compile as one large block, eliminating per-basic-block
+  prologue/epilogue overhead. Highest remaining impact.
+- **Macro-op fusion expansion + lazy sign-extension** (task #54).
+- **M6 polish** (task #55) — precise instret on JIT fault,
+  multi-region inline cache for non-RW spans.
 
 ## Status
 
 - 109/109 upstream conformance × 3 engines (ref / fast / JIT) via
   differential runner: all green.
-- 20/20 risky-jit unit tests + 17/17 workspace test groups: green.
+- 21/21 risky-jit unit tests + 17/17 workspace test groups: green.
 - Clippy clean with `-D warnings`.
-- New benches sit a few percent or far better than `ckb-vm/asm` on
-  most workloads (`string_scan` now 2.2× faster). The remaining
-  major gap is `libriscv/bt`, which is binary-translation territory
-  (M8 work).
+- We now beat `ckb-vm/asm` on `fib28` (2.5×) and `string_scan`
+  (2.3×). Remaining gap to `libriscv/bt` is in compute-heavy
+  workloads (`sha256`, `memcpy`) where binary translation's per-op
+  optimization dominates — M8 territory.

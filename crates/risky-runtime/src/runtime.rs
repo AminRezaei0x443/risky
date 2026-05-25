@@ -625,6 +625,14 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
                 slot.insert(local).as_ref()?.fn_ptr
             }
         };
+        // Refill the IBC bucket for this `pc` so a subsequent JALR
+        // miss to this same target finds the entry inline. The hash
+        // is identical to what the JIT emits: `pc & (IBC_SIZE - 1)`.
+        let bucket = (pc as usize) & (risky_core::cpu::IBC_SIZE - 1);
+        self.cpu.ibc[bucket] = risky_core::cpu::IbcEntry {
+            target_pc: pc,
+            entry: fn_ptr as usize as u64,
+        };
         // Reset the block-linking budget so the linked-block chain
         // can run up to JIT_LINK_BUDGET tail-calls before falling
         // back to the runtime for limit/tohost/cancellation checks.
