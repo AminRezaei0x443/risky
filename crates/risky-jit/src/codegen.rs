@@ -193,70 +193,167 @@ const LOAD_BASE_REG: Reg = Reg(23);
 const LOAD_SIZE_REG: Reg = Reg(24);
 const LOAD_HOST_PTR_REG: Reg = Reg(25);
 
-/// Per-block mapping from guest register index → host pinned register.
-/// `map[i]` is `Some(host)` when guest reg `i` is pinned.
+/// Per-block live-range register allocator (M8.2). Replaces the
+/// previous static-pinning scheme: each host slot can serve multiple
+/// guest regs over the block's lifetime as long as their live ranges
+/// don't overlap. The plan precomputes per-op mappings + transition
+/// actions; the emit loop consumes them.
+///
+/// **Per-op semantics:** `map_at[op_idx][guest]` is the host reg
+/// holding `guest` at `op_idx`, or `None` if `guest` lives in memory.
+/// **Transitions:** before emitting op N, the loop emits each
+/// `pre_actions[N]` action — a spill (str host) when a slot's prior
+/// LR ends, and/or a reload (ldr host) when a new LR begins on the
+/// same slot.
+/// **Block exit:** `final_flushes` lists `(host, guest)` pairs still
+/// mapped at the end of the block. The epilogue stores each back to
+/// `cpu.xregs[guest]`.
 #[derive(Default, Debug, Clone)]
 struct Pinning {
-    map: [Option<Reg>; 32],
-    /// Ordered list of `(guest_idx, host_reg)` pairs for prologue load
-    /// + epilogue flush.
-    pinned: Vec<(u8, Reg)>,
+    /// Per-op mapping (length = number of ops in the block). Bounded
+    /// by `MAX_BLOCK_INSTS`. Hot lookup via `host_for(op_idx, guest)`.
+    map_at: Vec<[Option<Reg>; 32]>,
+    /// Pre-op transition actions. `pre_actions[N]` runs before op N.
+    pre_actions: Vec<Vec<PreAction>>,
+    /// (host, guest) pairs still live at block exit.
+    final_flushes: Vec<(Reg, u8)>,
+    /// Set of host slots used by *any* allocation in this block —
+    /// drives the stack-frame size in the prologue/epilogue.
+    hosts_used: Vec<Reg>,
+}
+
+/// One pre-op action — emitted by the codegen loop *before* the op
+/// to which it's attached.
+#[derive(Copy, Clone, Debug)]
+enum PreAction {
+    /// `str host, [cpu, xreg_off(guest)]` — flush a slot's prior LR.
+    Spill(Reg, u8),
+    /// `ldr host, [cpu, xreg_off(guest)]` — load this LR's guest into
+    /// the slot.
+    Reload(Reg, u8),
 }
 
 impl Pinning {
-    fn host_for(&self, guest_idx: u8) -> Option<Reg> {
-        if guest_idx as usize >= 32 { return None; }
-        self.map[guest_idx as usize]
+    fn host_for(&self, op_idx: usize, guest_idx: u8) -> Option<Reg> {
+        if guest_idx == 0 || guest_idx as usize >= 32 {
+            return None;
+        }
+        self.map_at.get(op_idx)?[guest_idx as usize]
     }
 }
 
-/// Pick up to `PIN_HOSTS.len()` hot guest registers from a sequence of
-/// instructions and assign them to host pinned registers. The scanner
-/// counts every read + write of every guest reg across the body, then
-/// picks the most-frequent (skipping `x0` and any reg with fewer than
-/// `min_uses` references — pinning costs ~3 memory ops per reg in
-/// prologue/epilogue, so a reg with 1-2 uses is a net loss).
-fn pin_for_ops<'a>(
-    ops: impl IntoIterator<Item = &'a Instr>,
+/// Live-range allocator. For each guest reg referenced in the block,
+/// compute its (first_use, last_use) range. Sort by start. Linear-
+/// scan: assign each range to a host slot whose previous range has
+/// ended; if all slots are still live, skip pinning this range.
+///
+/// Two ranges sharing a slot are guaranteed non-overlapping by
+/// construction (the chosen slot's prior end < new range's start).
+/// Compared to the M7 static pinning (top-N by use count), this
+/// admits many more pinned guests when their live ranges are short
+/// and disjoint (e.g. SHA-256 round intermediates).
+fn pin_for_ops(
+    instrs: &[Instr],
     min_uses: u32,
     has_loads: bool,
     has_stores: bool,
+    pack_lrs: bool,
 ) -> Pinning {
-    let mut counts = [0u32; 32];
-    for instr in ops {
+    let num_ops = instrs.len();
+    let host_pool: Vec<Reg> = match (has_loads, has_stores) {
+        (false, false) => PIN_HOSTS_FULL.to_vec(),
+        (true, false) => vec![Reg(26), Reg(27), Reg(28)],
+        (_, true) => vec![Reg(23), Reg(24), Reg(25)],
+    };
+
+    // Step 1: per-guest first_use, last_use, total_uses.
+    let mut first_use = [usize::MAX; 32];
+    let mut last_use = [0usize; 32];
+    let mut total_uses = [0u32; 32];
+    for (op_idx, instr) in instrs.iter().enumerate() {
         for r in instr_xregs(instr) {
-            counts[r as usize] += 1;
+            if r == 0 || (r as usize) >= 32 {
+                continue;
+            }
+            if first_use[r as usize] == usize::MAX {
+                first_use[r as usize] = op_idx;
+            }
+            last_use[r as usize] = op_idx;
+            total_uses[r as usize] += 1;
         }
     }
-    let mut indexed: Vec<(u8, u32)> = counts
-        .iter()
-        .enumerate()
-        .filter(|(i, c)| *i != 0 && **c >= min_uses)
-        .map(|(i, c)| (i as u8, *c))
+
+    // Step 2: collect candidate live ranges. Sort by use-count (DESC)
+    // — we want heavy users to claim slots first; then within equal
+    // use counts, by start (earlier first).
+    let mut ranges: Vec<(u8, usize, usize, u32)> = (1u8..32)
+        .filter(|&r| total_uses[r as usize] >= min_uses)
+        .map(|r| (r, first_use[r as usize], last_use[r as usize], total_uses[r as usize]))
         .collect();
-    indexed.sort_by(|a, b| b.1.cmp(&a.1));
-    let mut pin = Pinning::default();
-    // Region cache reservation policy:
-    // - has_stores (with or without loads): STORE region uses x26-x28;
-    //   loads in the block also probe via the STORE region (the
-    //   existing M7 behavior). Pinning gets x23-x25.
-    // - has_loads-only (no stores): LOAD region uses x23-x25 — covers
-    //   .rodata + other R-only spans. Pinning gets x26-x28.
-    // - no memory ops: all 6 callee-saves free for pinning.
-    //
-    // The has-both case keeps the existing single-region behavior
-    // because dedicating slots to a 2nd region cost more in lost
-    // pinning than it saved in helper calls (M8.1 spike measurement).
-    let hosts: &[Reg] = match (has_loads, has_stores) {
-        (false, false) => &PIN_HOSTS_FULL,
-        (true, false) => &[Reg(26), Reg(27), Reg(28)],
-        (_, true) => &[Reg(23), Reg(24), Reg(25)],
-    };
-    for ((guest_idx, _), host) in indexed.iter().zip(hosts.iter()) {
-        pin.map[*guest_idx as usize] = Some(*host);
-        pin.pinned.push((*guest_idx, *host));
+    ranges.sort_by(|a, b| b.3.cmp(&a.3).then(a.1.cmp(&b.1)));
+
+    // Step 3: linear-scan packing. Per slot, track a list of
+    // (start, end) intervals already assigned. A new range can join
+    // a slot if it doesn't overlap *any* existing interval there.
+    let mut slot_intervals: Vec<Vec<(usize, usize)>> =
+        vec![Vec::new(); host_pool.len()];
+    // (guest, host, start, end, slot_idx_for_evict_tracking)
+    let mut allocs: Vec<(u8, Reg, usize, usize, usize)> = Vec::new();
+    for &(guest, start, end, _uses) in &ranges {
+        let chosen = (0..host_pool.len()).find(|&i| {
+            if pack_lrs {
+                slot_intervals[i]
+                    .iter()
+                    .all(|&(s, e)| end < s || start > e)
+            } else {
+                slot_intervals[i].is_empty()
+            }
+        });
+        let Some(slot) = chosen else { continue };
+        slot_intervals[slot].push((start, end));
+        allocs.push((guest, host_pool[slot], start, end, slot));
     }
-    pin
+
+    // Step 4: build per-op map + pre-op transitions.
+    let mut map_at: Vec<[Option<Reg>; 32]> = vec![[None; 32]; num_ops];
+    let mut pre_actions: Vec<Vec<PreAction>> = vec![Vec::new(); num_ops];
+    // Track the previous occupant of each slot so we can emit a
+    // spill when control reaches the new range's start.
+    let mut slot_prev_guest: Vec<Option<u8>> = vec![None; host_pool.len()];
+    // Allocs were assigned in score order; for spill bookkeeping we
+    // walk them in start order so "previous occupant" reflects the
+    // immediately-prior assignment to that slot.
+    let mut allocs_by_start = allocs.clone();
+    allocs_by_start.sort_by_key(|a| a.2);
+    for &(guest, host, start, end, slot) in &allocs_by_start {
+        for op_idx in start..=end {
+            map_at[op_idx][guest as usize] = Some(host);
+        }
+        if let Some(prev_guest) = slot_prev_guest[slot] {
+            pre_actions[start].push(PreAction::Spill(host, prev_guest));
+        }
+        pre_actions[start].push(PreAction::Reload(host, guest));
+        slot_prev_guest[slot] = Some(guest);
+    }
+
+    // Step 5: final flushes — whatever each slot still holds at
+    // block exit (latest-ending range per slot).
+    let mut final_flushes: Vec<(Reg, u8)> = Vec::new();
+    for (slot, &guest) in slot_prev_guest.iter().enumerate() {
+        if let Some(g) = guest {
+            final_flushes.push((host_pool[slot], g));
+        }
+    }
+
+    // Step 6: collect the set of distinct host slots ever used —
+    // drives the stack save/restore count in the prologue/epilogue.
+    let mut hosts_used: Vec<Reg> = (0..host_pool.len())
+        .filter(|&i| !slot_intervals[i].is_empty())
+        .map(|i| host_pool[i])
+        .collect();
+    hosts_used.sort_by_key(|r| r.idx());
+
+    Pinning { map_at, pre_actions, final_flushes, hosts_used }
 }
 
 /// Per-block memory-op profile. Drives both the pinning host list
@@ -312,7 +409,8 @@ fn instr_xregs(instr: &Instr) -> Vec<u8> {
     use risky_core::decode::Instr::*;
     match *instr {
         Lui { rd, .. } | Auipc { rd, .. }
-        | FusedLuiAddi { rd, .. } | FusedAuipcAddi { rd, .. } => vec![rd],
+        | FusedLuiAddi { rd, .. } | FusedAuipcAddi { rd, .. }
+        | FusedAuipcJalr { rd, .. } => vec![rd],
         Addi { rd, rs1, .. } | Slti { rd, rs1, .. } | Sltiu { rd, rs1, .. }
         | Xori { rd, rs1, .. } | Ori { rd, rs1, .. } | Andi { rd, rs1, .. } => vec![rd, rs1],
         Add { rd, rs1, rs2 } | Sub { rd, rs1, rs2 }
@@ -321,6 +419,7 @@ fn instr_xregs(instr: &Instr) -> Vec<u8> {
         | Blt { rs1, rs2, .. } | Bge { rs1, rs2, .. }
         | Bltu { rs1, rs2, .. } | Bgeu { rs1, rs2, .. } => vec![rs1, rs2],
         Jal  { rd, .. } => vec![rd],
+        Jalr { rd, rs1, .. } => vec![rd, rs1],
         Lb { rd, rs1, .. } | Lh { rd, rs1, .. } | Lw { rd, rs1, .. } | Ld { rd, rs1, .. }
         | Lbu { rd, rs1, .. } | Lhu { rd, rs1, .. } | Lwu { rd, rs1, .. } => vec![rd, rs1],
         Sb { rs1, rs2, .. } | Sh { rs1, rs2, .. }
@@ -649,11 +748,20 @@ fn compile_normal(
         has_loads: block_has_loads(ops.iter().map(|(i, _, _)| i)),
         has_stores: block_has_stores(ops.iter().map(|(i, _, _)| i)),
     };
+    let instrs: Vec<Instr> = ops.iter().map(|(i, _, _)| *i).collect();
+    // pack_lrs disabled: empirically, the Spill+Reload pair at each
+    // packed LR boundary costs more than the savings on typical short
+    // blocks. The allocator still uses live-range info to skip the
+    // initial Reload for late-first-use guests (lazy load), but each
+    // slot stays exclusive to one guest for the block. Re-enable
+    // packing when a future pass merges adjacent LRs in an SSA IR
+    // (where the transition becomes a free rename).
     let pin = pin_for_ops(
-        ops.iter().map(|(i, _, _)| i),
+        &instrs,
         NORMAL_PIN_MIN_USES,
         mem.has_loads,
         mem.has_stores,
+        /* pack_lrs = */ false,
     );
 
     let mut e = Emit::new();
@@ -669,8 +777,20 @@ fn compile_normal(
     // retired count (ops fully retired *before* the faulting op).
     let mut cur_retired: u32 = 0;
     let mut last_bumped: u32 = 0;
-    for (instr, op_pc, length) in &ops {
+    for (op_idx, (instr, op_pc, length)) in ops.iter().enumerate() {
         let delta: u32 = if *length == 8 { 2 } else { 1 };
+        // Emit any per-op pre-actions from the LR allocator (spills +
+        // reloads) before the op itself.
+        for action in &pin.pre_actions[op_idx] {
+            match action {
+                PreAction::Spill(host, guest) => {
+                    e.str64(*host, CPU_BASE, xreg_off(*guest));
+                }
+                PreAction::Reload(host, guest) => {
+                    e.ldr64(*host, CPU_BASE, xreg_off(*guest));
+                }
+            }
+        }
         // Pre-bump: flush any pending retire count into cpu.instret
         // before a load/store helper call. On fault the helper sets
         // cpu.jit_fault/pending_trap; cpu.instret already reflects
@@ -691,6 +811,7 @@ fn compile_normal(
             &mut link_sites,
             &mut fault_branches,
             bump_amount,
+            op_idx,
             *instr,
             *op_pc,
             *length,
@@ -795,7 +916,7 @@ const PIN_PAIRS: [(Reg, Reg); 3] = [
 /// since these always come *after* the pin-only pairs in our layout,
 /// using `max(pin_pairs, 3)` whenever `has_mem` is true suffices.
 fn save_pairs(pin: &Pinning, mem: MemKind) -> usize {
-    let pin_pairs = pin.pinned.len().div_ceil(2);
+    let pin_pairs = pin.hosts_used.len().div_ceil(2);
     if mem.any() {
         // Either region cache (LOAD or STORE) lives in x23-x28; always
         // save all 3 pairs covering those slots.
@@ -848,10 +969,13 @@ fn emit_normal_prologue(e: &mut Emit, pin: &Pinning, mem: MemKind) {
     }
     e.mov_reg(Reg(21), Reg(0)); // CPU
     e.mov_reg(Reg(22), Reg(1)); // ARENA
-    // Load each pinned guest reg from cpu.xregs[i] into its host reg.
-    for (guest_idx, host) in &pin.pinned {
-        e.ldr64(*host, CPU_BASE, xreg_off(*guest_idx));
-    }
+    // Note: pinned guest regs are *no longer* loaded here. The
+    // M8.2 LR allocator emits per-LR `PreAction::Reload` entries
+    // that fire just before the op where the LR begins. For
+    // typical workloads this is functionally identical (every
+    // pinned reg's LR starts at op 0) but allows ranges that don't
+    // span the full block to share a host slot.
+    let _ = pin;
     // Cache the arena's STORE-region info (RW span) when the block
     // has any store op. Loads in the same block also use this region
     // (the conservative single-region path). Used by emit_store_call's
@@ -873,8 +997,8 @@ fn emit_normal_prologue(e: &mut Emit, pin: &Pinning, mem: MemKind) {
 /// Flush each pinned host reg back to `cpu.xregs[i]`, restore saved
 /// callee-saves, and return with `code` in x0.
 fn emit_normal_epilogue(e: &mut Emit, pin: &Pinning, mem: MemKind, code: u64) {
-    for (guest_idx, host) in &pin.pinned {
-        e.str64(*host, CPU_BASE, xreg_off(*guest_idx));
+    for &(host, guest_idx) in &pin.final_flushes {
+        e.str64(host, CPU_BASE, xreg_off(guest_idx));
     }
     let pairs = save_pairs(pin, mem);
     let total: i16 = 32 + 16 * (pairs as i16);
@@ -894,8 +1018,8 @@ fn emit_normal_epilogue(e: &mut Emit, pin: &Pinning, mem: MemKind, code: u64) {
 /// tail-call the linked target.
 fn emit_linking_epilogue(e: &mut Emit, pin: &Pinning, mem: MemKind) {
     // 1. Flush pinned host regs to cpu.xregs (uses x21=CPU_BASE).
-    for (guest_idx, host) in &pin.pinned {
-        e.str64(*host, CPU_BASE, xreg_off(*guest_idx));
+    for &(host, guest_idx) in &pin.final_flushes {
+        e.str64(host, CPU_BASE, xreg_off(guest_idx));
     }
     // 2. Stage cpu/arena pointers in the C-ABI arg regs BEFORE the
     //    ldp that restores x21/x22 to the outer caller's values.
@@ -1016,7 +1140,12 @@ fn compile_self_loop(
     pin_ops.push(synthetic_branch(branch));
     // Self-loop body never contains memory ops in M6 (classifier filters).
     let no_mem = MemKind::default();
-    let pin = pin_for_ops(pin_ops.iter(), LOOP_PIN_MIN_USES, false, false);
+    // Self-loop emits its body code once but executes it many times.
+    // Packing two LRs onto one slot would require Spill/Reload code in
+    // the body, but that code can't reset the slot to LR1 between
+    // iterations — so we disable packing here and give each pinned LR
+    // its own slot (M7-equivalent static pinning model).
+    let pin = pin_for_ops(&pin_ops, LOOP_PIN_MIN_USES, false, false, /* pack_lrs = */ false);
 
     let pairs = save_pairs(&pin, no_mem);
     let total: i16 = 32 + 16 * (pairs as i16);
@@ -1039,9 +1168,19 @@ fn compile_self_loop(
     e.ldr64(Reg(19), CPU_BASE, instret_off());
     // x20 = SELF_LOOP_BUDGET
     e.mov_u64(Reg(20), u64::from(SELF_LOOP_BUDGET));
-    // Load each pinned guest reg from cpu.xregs[i] into its host reg.
-    for (guest_idx, host) in &pin.pinned {
-        e.ldr64(*host, CPU_BASE, xreg_off(*guest_idx));
+    // Pre-load every pinned guest reg ONCE before the loop top. With
+    // `pack_lrs = false` each pinned LR owns its slot exclusively, so
+    // an LR starting at op `i > 0` (e.g. the synthetic branch's rs1/
+    // rs2 if those guests aren't referenced in the body) can still be
+    // loaded up front — the slot is not touched by anyone else before
+    // op `i`, and reloading mid-body on the second iteration would
+    // clobber the slot's most-recent value with the stale memory copy.
+    for actions in &pin.pre_actions {
+        for action in actions {
+            if let PreAction::Reload(host, guest) = action {
+                e.ldr64(*host, CPU_BASE, xreg_off(*guest));
+            }
+        }
     }
 
     let loop_top = e.pc();
@@ -1062,7 +1201,7 @@ fn compile_self_loop(
     // empty and we assert as much below.
     let mut fault_branches: Vec<usize> = Vec::new();
     let mut link_sites_unused: Vec<(usize, u64)> = Vec::new();
-    for (pc, instr, length) in &body {
+    for (op_idx, (pc, instr, length)) in body.iter().enumerate() {
         match try_emit(
             &mut e,
             &pin,
@@ -1070,6 +1209,7 @@ fn compile_self_loop(
             &mut link_sites_unused,
             &mut fault_branches,
             /* retired = */ 0, // self-loop bodies don't include terminators
+            op_idx,
             *instr,
             *pc,
             *length,
@@ -1094,8 +1234,11 @@ fn compile_self_loop(
     emit_add_const_self(&mut e, Reg(19), Reg(19), u64::from(retire_per_iter));
 
     // Loop terminator: load rs1, rs2; cmp; conditional backward branch.
-    emit_load_xreg(&mut e, &pin, T_RS1, branch.rs1);
-    emit_load_xreg(&mut e, &pin, T_RS2, branch.rs2);
+    // The synthetic branch was appended at index `body.len()` in
+    // `pin_ops`, so its pin-map entry lives at that index.
+    let term_op_idx = body.len();
+    emit_load_xreg(&mut e, &pin, term_op_idx, T_RS1, branch.rs1);
+    emit_load_xreg(&mut e, &pin, term_op_idx, T_RS2, branch.rs2);
     e.cmp_reg(T_RS1, T_RS2);
     let back_branch_pc = e.pc();
     let back_offset = loop_top as i32 - back_branch_pc as i32;
@@ -1115,8 +1258,8 @@ fn compile_self_loop(
     // Common exit: flush pinned host regs + x19 (local instret),
     // restore callee-saves, return STOP_NEXT_BLOCK.
     let exit_label = e.pc();
-    for (guest_idx, host) in &pin.pinned {
-        e.str64(*host, CPU_BASE, xreg_off(*guest_idx));
+    for &(host, guest_idx) in &pin.final_flushes {
+        e.str64(host, CPU_BASE, xreg_off(guest_idx));
     }
     e.str64(Reg(19), CPU_BASE, instret_off());
     ldp_sp_off(&mut e, Reg(21), Reg(22), 16);
@@ -1178,6 +1321,7 @@ fn try_emit(
     link_sites: &mut Vec<(usize, u64)>,
     fault_branches: &mut Vec<usize>,
     retired: u32,
+    op_idx: usize,
     instr: Instr,
     pc: u64,
     length: u64,
@@ -1185,19 +1329,19 @@ fn try_emit(
     match instr {
         // ----- Constant materialization
         Instr::Lui { rd, imm } => {
-            emit_set_xreg_imm(e, pin, rd, imm as u64);
+            emit_set_xreg_imm(e, pin, op_idx,rd, imm as u64);
             EmitOutcome::Straight
         }
         Instr::Auipc { rd, imm } => {
-            emit_set_xreg_imm(e, pin, rd, pc.wrapping_add(imm as u64));
+            emit_set_xreg_imm(e, pin, op_idx,rd, pc.wrapping_add(imm as u64));
             EmitOutcome::Straight
         }
         Instr::FusedLuiAddi { rd, imm } => {
-            emit_set_xreg_imm(e, pin, rd, imm as u64);
+            emit_set_xreg_imm(e, pin, op_idx,rd, imm as u64);
             EmitOutcome::Straight
         }
         Instr::FusedAuipcAddi { rd, imm } => {
-            emit_set_xreg_imm(e, pin, rd, pc.wrapping_add(imm as u64));
+            emit_set_xreg_imm(e, pin, op_idx,rd, pc.wrapping_add(imm as u64));
             EmitOutcome::Straight
         }
 
@@ -1206,36 +1350,36 @@ fn try_emit(
         // mov-to-pinned bracket).
         Instr::Addi { rd, rs1, imm } => {
             if rd == 0 { return EmitOutcome::Straight; }
-            let src = src_host(e, pin, rs1, T_RS1);
-            let (dst, needs_store) = dst_host(pin, rd, T_RD);
+            let src = src_host(e, pin, op_idx,rs1, T_RS1);
+            let (dst, needs_store) = dst_host(pin, op_idx,rd, T_RD);
             emit_add_const(e, dst, src, imm as u64);
             finish_dst(e, rd, dst, needs_store);
             EmitOutcome::Straight
         }
         Instr::Slti { rd, rs1, imm } => {
             if rd == 0 { return EmitOutcome::Straight; }
-            let src = src_host(e, pin, rs1, T_RS1);
+            let src = src_host(e, pin, op_idx,rs1, T_RS1);
             emit_load_imm(e, T_RS2, imm as u64);
             e.cmp_reg(src, T_RS2);
-            let (dst, needs_store) = dst_host(pin, rd, T_RD);
+            let (dst, needs_store) = dst_host(pin, op_idx,rd, T_RD);
             emit_cset(e, dst, Cond::LT);
             finish_dst(e, rd, dst, needs_store);
             EmitOutcome::Straight
         }
         Instr::Sltiu { rd, rs1, imm } => {
             if rd == 0 { return EmitOutcome::Straight; }
-            let src = src_host(e, pin, rs1, T_RS1);
+            let src = src_host(e, pin, op_idx,rs1, T_RS1);
             emit_load_imm(e, T_RS2, imm as u64);
             e.cmp_reg(src, T_RS2);
-            let (dst, needs_store) = dst_host(pin, rd, T_RD);
+            let (dst, needs_store) = dst_host(pin, op_idx,rd, T_RD);
             emit_cset(e, dst, Cond::LO);
             finish_dst(e, rd, dst, needs_store);
             EmitOutcome::Straight
         }
         Instr::Xori { rd, rs1, imm } => {
             if rd == 0 { return EmitOutcome::Straight; }
-            let src = src_host(e, pin, rs1, T_RS1);
-            let (dst, needs_store) = dst_host(pin, rd, T_RD);
+            let src = src_host(e, pin, op_idx,rs1, T_RS1);
+            let (dst, needs_store) = dst_host(pin, op_idx,rd, T_RD);
             emit_load_imm(e, T_RS2, imm as u64);
             emit_xor_reg(e, dst, src, T_RS2);
             finish_dst(e, rd, dst, needs_store);
@@ -1243,8 +1387,8 @@ fn try_emit(
         }
         Instr::Ori { rd, rs1, imm } => {
             if rd == 0 { return EmitOutcome::Straight; }
-            let src = src_host(e, pin, rs1, T_RS1);
-            let (dst, needs_store) = dst_host(pin, rd, T_RD);
+            let src = src_host(e, pin, op_idx,rs1, T_RS1);
+            let (dst, needs_store) = dst_host(pin, op_idx,rd, T_RD);
             emit_load_imm(e, T_RS2, imm as u64);
             emit_or_reg(e, dst, src, T_RS2);
             finish_dst(e, rd, dst, needs_store);
@@ -1252,8 +1396,8 @@ fn try_emit(
         }
         Instr::Andi { rd, rs1, imm } => {
             if rd == 0 { return EmitOutcome::Straight; }
-            let src = src_host(e, pin, rs1, T_RS1);
-            let (dst, needs_store) = dst_host(pin, rd, T_RD);
+            let src = src_host(e, pin, op_idx,rs1, T_RS1);
+            let (dst, needs_store) = dst_host(pin, op_idx,rd, T_RD);
             // Recognize common mask patterns and emit a single
             // zero-extend instruction instead of and-via-scratch.
             match imm as u64 {
@@ -1271,38 +1415,38 @@ fn try_emit(
 
         // ----- R-type ALU
         Instr::Add { rd, rs1, rs2 } => {
-            emit_rrr(e, pin, rd, rs1, rs2, RrrOp::Add);
+            emit_rrr(e, pin, op_idx,rd, rs1, rs2, RrrOp::Add);
             EmitOutcome::Straight
         }
         Instr::Sub { rd, rs1, rs2 } => {
-            emit_rrr(e, pin, rd, rs1, rs2, RrrOp::Sub);
+            emit_rrr(e, pin, op_idx,rd, rs1, rs2, RrrOp::Sub);
             EmitOutcome::Straight
         }
         Instr::And { rd, rs1, rs2 } => {
-            emit_rrr(e, pin, rd, rs1, rs2, RrrOp::And);
+            emit_rrr(e, pin, op_idx,rd, rs1, rs2, RrrOp::And);
             EmitOutcome::Straight
         }
         Instr::Or { rd, rs1, rs2 } => {
-            emit_rrr(e, pin, rd, rs1, rs2, RrrOp::Or);
+            emit_rrr(e, pin, op_idx,rd, rs1, rs2, RrrOp::Or);
             EmitOutcome::Straight
         }
         Instr::Xor { rd, rs1, rs2 } => {
-            emit_rrr(e, pin, rd, rs1, rs2, RrrOp::Xor);
+            emit_rrr(e, pin, op_idx,rd, rs1, rs2, RrrOp::Xor);
             EmitOutcome::Straight
         }
 
         // ----- Direct branches (linkable both ways: taken_pc and nottaken_pc)
-        Instr::Beq { rs1, rs2, imm } => emit_branch(e, pin, mem, link_sites, retired, pc, length, rs1, rs2, imm, Cond::EQ),
-        Instr::Bne { rs1, rs2, imm } => emit_branch(e, pin, mem, link_sites, retired, pc, length, rs1, rs2, imm, Cond::NE),
-        Instr::Blt { rs1, rs2, imm } => emit_branch(e, pin, mem, link_sites, retired, pc, length, rs1, rs2, imm, Cond::LT),
-        Instr::Bge { rs1, rs2, imm } => emit_branch(e, pin, mem, link_sites, retired, pc, length, rs1, rs2, imm, Cond::GE),
-        Instr::Bltu { rs1, rs2, imm } => emit_branch(e, pin, mem, link_sites, retired, pc, length, rs1, rs2, imm, Cond::LO),
-        Instr::Bgeu { rs1, rs2, imm } => emit_branch(e, pin, mem, link_sites, retired, pc, length, rs1, rs2, imm, Cond::HS),
+        Instr::Beq { rs1, rs2, imm } => emit_branch(e, pin, mem, op_idx, link_sites, retired, pc, length, rs1, rs2, imm, Cond::EQ),
+        Instr::Bne { rs1, rs2, imm } => emit_branch(e, pin, mem, op_idx, link_sites, retired, pc, length, rs1, rs2, imm, Cond::NE),
+        Instr::Blt { rs1, rs2, imm } => emit_branch(e, pin, mem, op_idx, link_sites, retired, pc, length, rs1, rs2, imm, Cond::LT),
+        Instr::Bge { rs1, rs2, imm } => emit_branch(e, pin, mem, op_idx, link_sites, retired, pc, length, rs1, rs2, imm, Cond::GE),
+        Instr::Bltu { rs1, rs2, imm } => emit_branch(e, pin, mem, op_idx, link_sites, retired, pc, length, rs1, rs2, imm, Cond::LO),
+        Instr::Bgeu { rs1, rs2, imm } => emit_branch(e, pin, mem, op_idx, link_sites, retired, pc, length, rs1, rs2, imm, Cond::HS),
 
         // ----- JAL (direct call/jump with computed target — linkable)
         Instr::Jal { rd, imm } => {
             // Set rd = pc + length (link register).
-            emit_set_xreg_imm(e, pin, rd, pc.wrapping_add(length));
+            emit_set_xreg_imm(e, pin, op_idx,rd, pc.wrapping_add(length));
             // Emit a complete linking exit to the JAL target. This
             // bumps instret, runs the linking epilogue, and tail-calls
             // (via the pool entry) into the target block.
@@ -1321,7 +1465,7 @@ fn try_emit(
         // constant despite the JALR appearance). Use a linking exit.
         Instr::FusedAuipcJalr { rd, imm } => {
             // The fused pair has length 8; rd = pc + 8.
-            emit_set_xreg_imm(e, pin, rd, pc.wrapping_add(length));
+            emit_set_xreg_imm(e, pin, op_idx,rd, pc.wrapping_add(length));
             emit_linking_exit(
                 e,
                 pin,
@@ -1337,24 +1481,24 @@ fn try_emit(
         // target. Probe the per-cpu IBC inline; tail-call on hit,
         // ret-to-runtime on miss (which then refills the IBC bucket).
         Instr::Jalr { rd, rs1, imm } => {
-            emit_jalr_ic(e, pin, mem, retired, pc, length, rd, rs1, imm);
+            emit_jalr_ic(e, pin, mem, op_idx, retired, pc, length, rd, rs1, imm);
             EmitOutcome::Terminator
         }
 
         // ----- Loads (helper-based). Helper returns the loaded value
         // (zero on fault — sandbox correctness for fault reporting will
         // be tightened with the inline fast path).
-        Instr::Lb { rd, rs1, imm } => emit_load_call(e, pin, mem, fault_branches, pc, rd, rs1, imm, LoadKind::I8),
-        Instr::Lh { rd, rs1, imm } => emit_load_call(e, pin, mem, fault_branches, pc, rd, rs1, imm, LoadKind::I16),
-        Instr::Lw { rd, rs1, imm } => emit_load_call(e, pin, mem, fault_branches, pc, rd, rs1, imm, LoadKind::I32),
-        Instr::Ld { rd, rs1, imm } => emit_load_call(e, pin, mem, fault_branches, pc, rd, rs1, imm, LoadKind::I64),
-        Instr::Lbu { rd, rs1, imm } => emit_load_call(e, pin, mem, fault_branches, pc, rd, rs1, imm, LoadKind::U8),
-        Instr::Lhu { rd, rs1, imm } => emit_load_call(e, pin, mem, fault_branches, pc, rd, rs1, imm, LoadKind::U16),
-        Instr::Lwu { rd, rs1, imm } => emit_load_call(e, pin, mem, fault_branches, pc, rd, rs1, imm, LoadKind::U32),
-        Instr::Sb { rs1, rs2, imm } => emit_store_call(e, pin, fault_branches, pc, rs1, rs2, imm, StoreSize::B),
-        Instr::Sh { rs1, rs2, imm } => emit_store_call(e, pin, fault_branches, pc, rs1, rs2, imm, StoreSize::H),
-        Instr::Sw { rs1, rs2, imm } => emit_store_call(e, pin, fault_branches, pc, rs1, rs2, imm, StoreSize::W),
-        Instr::Sd { rs1, rs2, imm } => emit_store_call(e, pin, fault_branches, pc, rs1, rs2, imm, StoreSize::D),
+        Instr::Lb { rd, rs1, imm } => emit_load_call(e, pin, mem, op_idx, fault_branches, pc, rd, rs1, imm, LoadKind::I8),
+        Instr::Lh { rd, rs1, imm } => emit_load_call(e, pin, mem, op_idx, fault_branches, pc, rd, rs1, imm, LoadKind::I16),
+        Instr::Lw { rd, rs1, imm } => emit_load_call(e, pin, mem, op_idx, fault_branches, pc, rd, rs1, imm, LoadKind::I32),
+        Instr::Ld { rd, rs1, imm } => emit_load_call(e, pin, mem, op_idx, fault_branches, pc, rd, rs1, imm, LoadKind::I64),
+        Instr::Lbu { rd, rs1, imm } => emit_load_call(e, pin, mem, op_idx, fault_branches, pc, rd, rs1, imm, LoadKind::U8),
+        Instr::Lhu { rd, rs1, imm } => emit_load_call(e, pin, mem, op_idx, fault_branches, pc, rd, rs1, imm, LoadKind::U16),
+        Instr::Lwu { rd, rs1, imm } => emit_load_call(e, pin, mem, op_idx, fault_branches, pc, rd, rs1, imm, LoadKind::U32),
+        Instr::Sb { rs1, rs2, imm } => emit_store_call(e, pin, op_idx, fault_branches, pc, rs1, rs2, imm, StoreSize::B),
+        Instr::Sh { rs1, rs2, imm } => emit_store_call(e, pin, op_idx, fault_branches, pc, rs1, rs2, imm, StoreSize::H),
+        Instr::Sw { rs1, rs2, imm } => emit_store_call(e, pin, op_idx, fault_branches, pc, rs1, rs2, imm, StoreSize::W),
+        Instr::Sd { rs1, rs2, imm } => emit_store_call(e, pin, op_idx, fault_branches, pc, rs1, rs2, imm, StoreSize::D),
 
         // ----- Anything else → fall back to interpreter.
         _ => EmitOutcome::Unsupported,
@@ -1385,6 +1529,7 @@ fn emit_load_call(
     e: &mut Emit,
     pin: &Pinning,
     mem: MemKind,
+    op_idx: usize,
     fault_branches: &mut Vec<usize>,
     pc: u64,
     rd: u8,
@@ -1393,7 +1538,7 @@ fn emit_load_call(
     kind: LoadKind,
 ) -> EmitOutcome {
     // Compute addr = rs1 + imm in ADDR_REG (= x2 = helper arg 2).
-    emit_load_xreg(e, pin, T_RS1, rs1);
+    emit_load_xreg(e, pin, op_idx,T_RS1, rs1);
     emit_add_const(e, ADDR_REG, T_RS1, imm as u64);
 
     // Pick which region cache to probe:
@@ -1453,7 +1598,7 @@ fn emit_load_call(
     let after_label = e.pc();
     patch_b_cond(e, to_slow, slow_label, Cond::HS);
     patch_b(e, to_after, after_label);
-    emit_store_xreg(e, pin, rd, T_RD);
+    emit_store_xreg(e, pin, op_idx,rd, T_RD);
     EmitOutcome::Straight
 }
 
@@ -1461,6 +1606,7 @@ fn emit_load_call(
 fn emit_store_call(
     e: &mut Emit,
     pin: &Pinning,
+    op_idx: usize,
     fault_branches: &mut Vec<usize>,
     pc: u64,
     rs1: u8,
@@ -1470,9 +1616,9 @@ fn emit_store_call(
 ) -> EmitOutcome {
     // x3 = val (also helper arg 3). Load it first so it's live across
     // both fast and slow paths.
-    emit_load_xreg(e, pin, Reg(3), rs2);
+    emit_load_xreg(e, pin, op_idx,Reg(3), rs2);
     // Compute addr = rs1 + imm in ADDR_REG (= x2 = helper arg 2).
-    emit_load_xreg(e, pin, T_RS1, rs1);
+    emit_load_xreg(e, pin, op_idx,T_RS1, rs1);
     emit_add_const(e, ADDR_REG, T_RS1, imm as u64);
 
     // Inline fast-path check against cached fast region.
@@ -1542,6 +1688,7 @@ fn emit_jalr_ic(
     e: &mut Emit,
     pin: &Pinning,
     mem: MemKind,
+    op_idx: usize,
     retired: u32,
     pc: u64,
     length: u64,
@@ -1552,11 +1699,11 @@ fn emit_jalr_ic(
     // target = rs1 + imm  (we don't mask off the low bit — RISC-V
     // semantics is target &= ~1, but in practice JALR-from-RAS is
     // already aligned; a future polish can add an `and target, ~1`).
-    emit_load_xreg(e, pin, T_RS1, rs1);
+    emit_load_xreg(e, pin, op_idx,T_RS1, rs1);
     emit_add_const(e, T_RS2, T_RS1, imm as u64);
 
     // rd = pc + length (link).
-    emit_set_xreg_imm(e, pin, rd, pc.wrapping_add(length));
+    emit_set_xreg_imm(e, pin, op_idx,rd, pc.wrapping_add(length));
 
     // cpu.pc = target — runtime fallback (or IC refill) needs this.
     e.str64(T_RS2, CPU_BASE, pc_off());
@@ -1676,14 +1823,14 @@ fn emit_uxtw(e: &mut Emit, rd: Reg, rn: Reg) {
 #[derive(Copy, Clone)]
 enum RrrOp { Add, Sub, And, Or, Xor }
 
-fn emit_rrr(e: &mut Emit, pin: &Pinning, rd: u8, rs1: u8, rs2: u8, op: RrrOp) {
+fn emit_rrr(e: &mut Emit, pin: &Pinning, op_idx: usize, rd: u8, rs1: u8, rs2: u8, op: RrrOp) {
     if rd == 0 {
         // Writes to x0 are dropped — skip emission entirely.
         return;
     }
-    let src1 = src_host(e, pin, rs1, T_RS1);
-    let src2 = src_host(e, pin, rs2, T_RS2);
-    let (dst, needs_store) = dst_host(pin, rd, T_RD);
+    let src1 = src_host(e, pin, op_idx, rs1, T_RS1);
+    let src2 = src_host(e, pin, op_idx, rs2, T_RS2);
+    let (dst, needs_store) = dst_host(pin, op_idx, rd, T_RD);
     match op {
         RrrOp::Add => e.add_reg(dst, src1, src2),
         RrrOp::Sub => e.sub_reg(dst, src1, src2),
@@ -1717,14 +1864,14 @@ fn emit_cset(e: &mut Emit, rd: Reg, cond: Cond) {
 }
 
 /// Resolve a guest reg as an ALU *source*: returns the host reg the
-/// op should read. If pinned, returns the pinned host directly (no
-/// extra `mov` into scratch). If `x0`, returns `XZR`. Otherwise loads
+/// op should read. If pinned at this op_idx, returns the host slot
+/// directly (no extra mov). If `x0`, returns `XZR`. Otherwise loads
 /// into `scratch` and returns `scratch`.
-fn src_host(e: &mut Emit, pin: &Pinning, guest_idx: u8, scratch: Reg) -> Reg {
+fn src_host(e: &mut Emit, pin: &Pinning, op_idx: usize, guest_idx: u8, scratch: Reg) -> Reg {
     if guest_idx == 0 {
         return XZR;
     }
-    if let Some(pinned) = pin.host_for(guest_idx) {
+    if let Some(pinned) = pin.host_for(op_idx, guest_idx) {
         return pinned;
     }
     e.ldr64(scratch, CPU_BASE, xreg_off(guest_idx));
@@ -1732,15 +1879,13 @@ fn src_host(e: &mut Emit, pin: &Pinning, guest_idx: u8, scratch: Reg) -> Reg {
 }
 
 /// Resolve a guest reg as an ALU *destination*: returns
-/// `(dst_host, needs_store)`. If pinned, the op writes directly to
-/// the pinned host (no store-back). Otherwise the op writes to
-/// `scratch` and the caller emits an `str` to `cpu.xregs[rd]`.
-///
-/// Callers must check for `rd == 0` separately (writes to x0 are
-/// dropped — best handled by skipping the op entirely).
-fn dst_host(pin: &Pinning, guest_idx: u8, scratch: Reg) -> (Reg, bool) {
+/// `(dst_host, needs_store)`. If pinned at this op_idx, the op writes
+/// directly to the pinned host (no store-back). Otherwise the op
+/// writes to `scratch` and the caller emits an `str` to
+/// `cpu.xregs[rd]`.
+fn dst_host(pin: &Pinning, op_idx: usize, guest_idx: u8, scratch: Reg) -> (Reg, bool) {
     debug_assert!(guest_idx != 0, "x0 writes should be handled by caller");
-    if let Some(pinned) = pin.host_for(guest_idx) {
+    if let Some(pinned) = pin.host_for(op_idx, guest_idx) {
         (pinned, false)
     } else {
         (scratch, true)
@@ -1755,13 +1900,13 @@ fn finish_dst(e: &mut Emit, guest_idx: u8, dst: Reg, needs_store: bool) {
     }
 }
 
-fn emit_load_xreg(e: &mut Emit, pin: &Pinning, host: Reg, guest_idx: u8) {
+fn emit_load_xreg(e: &mut Emit, pin: &Pinning, op_idx: usize, host: Reg, guest_idx: u8) {
     if guest_idx == 0 {
         // Hardwired zero — emit MOV host, XZR.
         e.mov_reg(host, XZR);
         return;
     }
-    if let Some(pinned) = pin.host_for(guest_idx) {
+    if let Some(pinned) = pin.host_for(op_idx, guest_idx) {
         // Pinned in a host callee-save — one mov instead of a memory load.
         e.mov_reg(host, pinned);
         return;
@@ -1769,12 +1914,12 @@ fn emit_load_xreg(e: &mut Emit, pin: &Pinning, host: Reg, guest_idx: u8) {
     e.ldr64(host, CPU_BASE, xreg_off(guest_idx));
 }
 
-fn emit_store_xreg(e: &mut Emit, pin: &Pinning, guest_idx: u8, host: Reg) {
+fn emit_store_xreg(e: &mut Emit, pin: &Pinning, op_idx: usize, guest_idx: u8, host: Reg) {
     if guest_idx == 0 {
         // Writes to x0 are dropped.
         return;
     }
-    if let Some(pinned) = pin.host_for(guest_idx) {
+    if let Some(pinned) = pin.host_for(op_idx, guest_idx) {
         // Pinned: update the host reg, flush to memory only at block exit.
         e.mov_reg(pinned, host);
         return;
@@ -1786,11 +1931,11 @@ fn emit_load_imm(e: &mut Emit, host: Reg, imm: u64) {
     e.mov_u64(host, imm);
 }
 
-fn emit_set_xreg_imm(e: &mut Emit, pin: &Pinning, guest_idx: u8, imm: u64) {
+fn emit_set_xreg_imm(e: &mut Emit, pin: &Pinning, op_idx: usize, guest_idx: u8, imm: u64) {
     if guest_idx == 0 {
         return;
     }
-    if let Some(pinned) = pin.host_for(guest_idx) {
+    if let Some(pinned) = pin.host_for(op_idx, guest_idx) {
         // Pinned: materialize directly into the host reg.
         e.mov_u64(pinned, imm);
         return;
@@ -1865,6 +2010,7 @@ fn emit_branch(
     e: &mut Emit,
     pin: &Pinning,
     mem: MemKind,
+    op_idx: usize,
     link_sites: &mut Vec<(usize, u64)>,
     retired: u32,
     pc: u64,
@@ -1877,8 +2023,8 @@ fn emit_branch(
     let taken = pc.wrapping_add(imm as u64);
     let nottaken = pc.wrapping_add(length);
 
-    emit_load_xreg(e, pin, T_RS1, rs1);
-    emit_load_xreg(e, pin, T_RS2, rs2);
+    emit_load_xreg(e, pin, op_idx,T_RS1, rs1);
+    emit_load_xreg(e, pin, op_idx,T_RS2, rs2);
     e.cmp_reg(T_RS1, T_RS2);
     // Forward branch to the taken-exit; not-taken-exit falls through.
     let to_taken = e.pc();
