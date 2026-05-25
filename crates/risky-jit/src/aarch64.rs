@@ -152,6 +152,32 @@ impl Emit {
         self.raw(0xb5000000 | (imm19 << 5) | rt.idx());
     }
 
+    /// `LDR Xt, [PC, #off]` — PC-relative load (LDR-literal, 64-bit).
+    /// Used by block linking: the LDR reads a per-link 8-byte pool
+    /// entry holding the target's entry pointer (initially the
+    /// "exit-to-runtime" trampoline; patched in-place once the target
+    /// block compiles). `off` is in bytes, must be a multiple of 4,
+    /// and fit in ±1 MiB (19-bit signed × 4).
+    pub fn ldr_lit(&mut self, rt: Reg, offset_bytes: i32) {
+        debug_assert!(offset_bytes & 0x3 == 0);
+        let imm19 = ((offset_bytes >> 2) as u32) & 0x0007_ffff;
+        self.raw(0x58000000 | (imm19 << 5) | rt.idx());
+    }
+
+    /// Append a raw 64-bit data word (little-endian) to the buffer.
+    /// Used for in-block constant pools (block-linking pool entries).
+    pub fn raw_u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    /// Pad with NOPs (0xd503201f) until `self.pc()` is a multiple of `align`.
+    pub fn align_to(&mut self, align: usize) {
+        debug_assert!(align.is_power_of_two());
+        while self.pc() & (align - 1) != 0 {
+            self.raw(0xd503201f); // NOP
+        }
+    }
+
     // ---- Register-offset loads/stores (used by the JIT inline fast
     // path for guest memory accesses inside the cached RW region).
     //
@@ -250,6 +276,24 @@ impl Emit {
     pub fn cmp_imm(&mut self, rn: Reg, imm12: u16) {
         debug_assert!(imm12 < (1 << 12));
         self.raw(0xf1000000 | ((imm12 as u32) << 10) | (rn.idx() << 5) | XZR.idx());
+    }
+
+    /// `SUBS Rd, Rn, #imm12` — subtract immediate and set NZCV flags.
+    pub fn subs_imm(&mut self, rd: Reg, rn: Reg, imm12: u16) {
+        debug_assert!(imm12 < (1 << 12));
+        self.raw(0xf1000000 | ((imm12 as u32) << 10) | (rn.idx() << 5) | rd.idx());
+    }
+
+    /// `TBNZ Xt, #bit, offset` — test bit and branch on non-zero
+    /// (14-bit signed imm × 4 = ±32 KiB). `bit` 0..=63.
+    pub fn tbnz(&mut self, rt: Reg, bit: u8, offset_bytes: i32) {
+        debug_assert!(offset_bytes & 0x3 == 0);
+        debug_assert!(bit < 64);
+        let b5: u32 = (bit as u32 >> 5) & 1;
+        let b40: u32 = (bit as u32) & 0x1f;
+        let imm14 = ((offset_bytes >> 2) as u32) & 0x3fff;
+        // sf:b5 0110111 b40 imm14 Rt
+        self.raw(0x37000000 | (b5 << 31) | (b40 << 19) | (imm14 << 5) | rt.idx());
     }
 }
 

@@ -48,6 +48,38 @@ use risky_core::decode::Instr;
 /// fold inline). `cpu.pc` is already set to the next-block start.
 pub const STOP_NEXT_BLOCK: u64 = 0;
 
+/// Recorded location of a block-linking pool entry. The JIT emits
+/// `ldr x9, [PC, #pool_off] ; br x9` at each linkable exit; the pool
+/// entry is an 8-byte slot living at the end of the block. Initially
+/// each entry points to [`jit_exit_to_runtime`]; once the target
+/// block compiles, the cache patches the pool entry in place to point
+/// directly at the target's entry function (no instruction-cache
+/// flush needed — the pool entry is data, fetched via a regular load).
+#[derive(Debug, Clone, Copy)]
+pub struct LinkSite {
+    /// Byte offset of the pool entry within the block's `bytes`.
+    /// After the block is mmap'd, `mmap_base + pool_offset` is the
+    /// patchable address.
+    pub pool_offset: usize,
+    /// Guest PC of the link target. The cache uses this to match
+    /// pending links when a new block with that start_pc compiles.
+    pub target_pc: u64,
+}
+
+/// Trampoline used as the initial value of every block-linking pool
+/// entry. Reached via `br` from a source block's linkage site after
+/// the source has already written `cpu.pc = target_pc`; returns
+/// [`STOP_NEXT_BLOCK`] to the runtime, which then dispatches the
+/// (now-known) target PC through the normal lookup path. Patching a
+/// pool entry replaces this with the target's entry function pointer.
+#[unsafe(no_mangle)]
+pub extern "C" fn jit_exit_to_runtime(
+    _cpu: *mut Cpu64,
+    _arena: *mut risky_memory::ContigArena,
+) -> u64 {
+    STOP_NEXT_BLOCK
+}
+
 /// JIT hit an unsupported instruction. `cpu.pc` points at it; the
 /// runtime should call the interpreter for one step.
 pub const STOP_UNSUPPORTED: u64 = 1;
@@ -73,6 +105,13 @@ fn instret_off() -> u32 { core::mem::offset_of!(Cpu64, instret) as u32 }
 /// (consumed from Rust via `take_pending_trap`).
 #[inline]
 fn jit_fault_off() -> u32 { core::mem::offset_of!(Cpu64, jit_fault) as u32 }
+
+/// Offset of the JIT block-linking budget the prologue decrements
+/// and each linking exit checks before taking the tail-call path.
+#[inline]
+fn jit_link_budget_off() -> u32 {
+    core::mem::offset_of!(Cpu64, jit_link_budget) as u32
+}
 
 /// ContigArena field offsets used by the JIT inline load/store fast
 /// path. Computed at runtime via `offset_of!` — Rust's default layout
@@ -243,6 +282,13 @@ pub struct CompiledBlock {
     pub end_pc: u64,
     pub bytes: Vec<u8>,
     pub instr_count: u32,
+    /// Block-linking sites embedded in `bytes`. Each is an 8-byte
+    /// patchable pool entry initially holding [`jit_exit_to_runtime`];
+    /// the cache patches them when a target block of the matching
+    /// `target_pc` compiles. Empty for blocks with no linkable exits
+    /// (e.g. self-loop blocks, or normal blocks that ended via
+    /// Unsupported/Stop rather than a direct branch).
+    pub link_sites: Vec<LinkSite>,
 }
 
 /// Max RISC-V instructions per JIT block.
@@ -476,10 +522,28 @@ fn compile_normal(
 
     let mut e = Emit::new();
     let mut fault_branches: Vec<usize> = Vec::new();
+    // (ldr_site_offset_in_block, target_pc) — pool entry to be
+    // emitted at end of block, ldr patched to point at it.
+    let mut link_sites: Vec<(usize, u64)> = Vec::new();
     emit_normal_prologue(&mut e, &pin, has_mem);
 
+    // Per-op cumulative retire count; terminators use this to bump
+    // instret to the correct value as part of their linking exit.
+    let mut cur_retired: u32 = 0;
     for (instr, op_pc, length) in &ops {
-        match try_emit(&mut e, &pin, &mut fault_branches, *instr, *op_pc, *length) {
+        let delta: u32 = if *length == 8 { 2 } else { 1 };
+        cur_retired += delta;
+        match try_emit(
+            &mut e,
+            &pin,
+            has_mem,
+            &mut link_sites,
+            &mut fault_branches,
+            cur_retired,
+            *instr,
+            *op_pc,
+            *length,
+        ) {
             EmitOutcome::Straight | EmitOutcome::Terminator => {}
             EmitOutcome::Unsupported => {
                 unreachable!("classifier accepted op that doesn't lower");
@@ -489,9 +553,9 @@ fn compile_normal(
 
     match end {
         NormalEnd::Terminator => {
-            // Terminator wrote cpu.pc itself.
-            emit_bump_instret(&mut e, retired as i64);
-            emit_normal_epilogue(&mut e, &pin, has_mem, STOP_NEXT_BLOCK);
+            // Terminator already emitted its own linking exit(s) —
+            // nothing more to do here. The block ends with one or
+            // two `ldr; br` sequences plus their pool entries.
         }
         NormalEnd::MaxReached(at) => {
             emit_set_pc_imm(&mut e, at);
@@ -516,7 +580,31 @@ fn compile_normal(
         patch_fault_branches(&mut e, &fault_branches, fault_label);
     }
 
-    Some(CompiledBlock { start_pc, end_pc: pc, bytes: e.buf, instr_count: retired })
+    // Emit link-pool entries at the end of the block (8-byte aligned).
+    // Each entry is 8 bytes initialized to `jit_exit_to_runtime`; the
+    // ldr placeholder at each site gets patched to point here.
+    e.align_to(8);
+    let final_link_sites: Vec<LinkSite> = link_sites
+        .iter()
+        .map(|(ldr_site, target_pc)| {
+            let pool_offset = e.pc();
+            e.raw_u64(jit_exit_to_runtime as usize as u64);
+            // Patch the LDR's imm19 to point at this pool entry.
+            let off = pool_offset as i32 - *ldr_site as i32;
+            debug_assert!(off & 0x3 == 0, "pool offset misaligned");
+            let imm19 = ((off >> 2) as u32) & 0x0007_ffff;
+            e.patch(*ldr_site, 0x58000000 | (imm19 << 5) | 9 /* x9 */);
+            LinkSite { pool_offset, target_pc: *target_pc }
+        })
+        .collect();
+
+    Some(CompiledBlock {
+        start_pc,
+        end_pc: pc,
+        bytes: e.buf,
+        instr_count: retired,
+        link_sites: final_link_sites,
+    })
 }
 
 /// Patch each placeholder `cbnz` at the recorded sites to target
@@ -627,6 +715,95 @@ fn emit_normal_epilogue(e: &mut Emit, pin: &Pinning, has_mem: bool, code: u64) {
     e.ret();
 }
 
+/// Like [`emit_normal_epilogue`] but instead of returning to Rust,
+/// sets `x0`/`x1` to the cpu/arena pointers (the C ABI arg regs that
+/// the target block's prologue expects) and leaves the stack frame
+/// torn down. Caller follows with `ldr x9, [PC, #pool]; br x9` to
+/// tail-call the linked target.
+fn emit_linking_epilogue(e: &mut Emit, pin: &Pinning, has_mem: bool) {
+    // 1. Flush pinned host regs to cpu.xregs (uses x21=CPU_BASE).
+    for (guest_idx, host) in &pin.pinned {
+        e.str64(*host, CPU_BASE, xreg_off(*guest_idx));
+    }
+    // 2. Stage cpu/arena pointers in the C-ABI arg regs BEFORE the
+    //    ldp that restores x21/x22 to the outer caller's values.
+    e.mov_reg(Reg(0), CPU_BASE);
+    e.mov_reg(Reg(1), ARENA_PTR);
+    // 3. Restore callee-saves (x29/x30, pin pairs, x21/x22).
+    let pairs = save_pairs(pin, has_mem);
+    let total: i16 = 32 + 16 * (pairs as i16);
+    ldp_sp_off(e, Reg(29), Reg(30), 16);
+    for (k, (a, b)) in PIN_PAIRS.iter().enumerate().take(pairs) {
+        ldp_sp_off(e, *a, *b, 32 + 16 * (k as i16));
+    }
+    ldp_sp_post(e, Reg(21), Reg(22), total);
+}
+
+/// Emit a linkable exit to a constant `target_pc`. The runtime sees
+/// the linked target compile and patches the pool entry; until then
+/// the pool entry holds [`jit_exit_to_runtime`] which falls back to
+/// the slow path. `retired` is the cumulative count up to and
+/// including the terminator instruction.
+///
+/// To keep the runtime's per-iteration limit / `tohost` / cancellation
+/// checks responsive, every linking exit decrements `cpu.jit_link_budget`
+/// and falls back to a `ret`-to-runtime path when the budget reaches
+/// zero. The runtime resets the budget on each dispatch.
+///
+/// Layout (one per exit):
+///
+/// ```text
+///   mov  T_TMP, target_pc                ; cpu.pc = target_pc
+///   str  T_TMP, [cpu, pc_off]
+///   <bump instret by `retired`>
+///   ldr  T_TMP, [cpu, #budget_off]
+///   subs T_TMP, T_TMP, #1
+///   str  T_TMP, [cpu, #budget_off]
+///   b.mi unlink_label                    ; budget < 0 → ret to runtime
+/// link_label:
+///   <linking epilogue>                   ; flush + stage args + restore
+///   ldr  x9, [PC, #to_pool]              ; patched once pool emitted
+///   br   x9
+/// unlink_label:
+///   <normal epilogue STOP_NEXT_BLOCK>    ; ret to runtime
+/// ```
+fn emit_linking_exit(
+    e: &mut Emit,
+    pin: &Pinning,
+    has_mem: bool,
+    link_sites: &mut Vec<(usize, u64)>,
+    retired: u32,
+    target_pc: u64,
+) {
+    emit_set_pc_imm(e, target_pc);
+    emit_bump_instret(e, i64::from(retired));
+
+    // Decrement cpu.jit_link_budget; if negative, take unlink path.
+    e.ldr64(T_TMP, CPU_BASE, jit_link_budget_off());
+    e.subs_imm(T_TMP, T_TMP, 1);
+    e.str64(T_TMP, CPU_BASE, jit_link_budget_off());
+    let to_unlink = e.pc();
+    e.b_cond(Cond::MI, 0); // patched below
+
+    // Linked path: tail-call via pool entry.
+    emit_linking_epilogue(e, pin, has_mem);
+    let ldr_site = e.pc();
+    e.ldr_lit(Reg(9), 0);
+    e.br(Reg(9));
+    link_sites.push((ldr_site, target_pc));
+
+    // Unlink path: full epilogue ret to runtime so the outer loop can
+    // re-check limits / tohost / cancellation.
+    let unlink_label = e.pc();
+    emit_normal_epilogue(e, pin, has_mem, STOP_NEXT_BLOCK);
+
+    // Patch the b.mi to jump to unlink_label.
+    let off = unlink_label as i32 - to_unlink as i32;
+    debug_assert!(off & 0x3 == 0);
+    let imm19 = ((off >> 2) as u32) & 0x0007_ffff;
+    e.patch(to_unlink, 0x54000000 | (imm19 << 5) | (Cond::MI as u32));
+}
+
 /// Specialized codegen for blocks whose terminating conditional branch
 /// loops back to `start_pc`. Layout:
 ///
@@ -711,8 +888,19 @@ fn compile_self_loop(
     // ALU ops, so no loads/stores → no fault branches; the Vec stays
     // empty and we assert as much below.
     let mut fault_branches: Vec<usize> = Vec::new();
+    let mut link_sites_unused: Vec<(usize, u64)> = Vec::new();
     for (pc, instr, length) in &body {
-        match try_emit(&mut e, &pin, &mut fault_branches, *instr, *pc, *length) {
+        match try_emit(
+            &mut e,
+            &pin,
+            /* has_mem = */ false,
+            &mut link_sites_unused,
+            &mut fault_branches,
+            /* retired = */ 0, // self-loop bodies don't include terminators
+            *instr,
+            *pc,
+            *length,
+        ) {
             EmitOutcome::Straight => {}
             EmitOutcome::Terminator | EmitOutcome::Unsupported => {
                 // Classifier vetted these — shouldn't happen.
@@ -723,6 +911,10 @@ fn compile_self_loop(
     debug_assert!(
         fault_branches.is_empty(),
         "self-loop body shouldn't contain memory ops in M6"
+    );
+    debug_assert!(
+        link_sites_unused.is_empty(),
+        "self-loop body shouldn't contain linkable terminators"
     );
 
     // Local instret accumulator: add retire_per_iter.
@@ -777,6 +969,10 @@ fn compile_self_loop(
         end_pc: exit_pc,
         bytes: e.buf,
         instr_count: retire_per_iter, // per-iteration; not the total
+        // Self-loop blocks have no linkable exits — the loop body
+        // recycles internally, and the bail/exit paths return to the
+        // runtime via `ret` (not via a patchable br).
+        link_sites: Vec::new(),
     }
 }
 
@@ -801,10 +997,14 @@ enum EmitOutcome {
     Unsupported, // give up — caller emits the stop sequence
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_emit(
     e: &mut Emit,
     pin: &Pinning,
+    has_mem: bool,
+    link_sites: &mut Vec<(usize, u64)>,
     fault_branches: &mut Vec<usize>,
+    retired: u32,
     instr: Instr,
     pc: u64,
     length: u64,
@@ -899,20 +1099,29 @@ fn try_emit(
             EmitOutcome::Straight
         }
 
-        // ----- Direct branches
-        Instr::Beq { rs1, rs2, imm } => emit_branch(e, pin, pc, length, rs1, rs2, imm, Cond::EQ),
-        Instr::Bne { rs1, rs2, imm } => emit_branch(e, pin, pc, length, rs1, rs2, imm, Cond::NE),
-        Instr::Blt { rs1, rs2, imm } => emit_branch(e, pin, pc, length, rs1, rs2, imm, Cond::LT),
-        Instr::Bge { rs1, rs2, imm } => emit_branch(e, pin, pc, length, rs1, rs2, imm, Cond::GE),
-        Instr::Bltu { rs1, rs2, imm } => emit_branch(e, pin, pc, length, rs1, rs2, imm, Cond::LO),
-        Instr::Bgeu { rs1, rs2, imm } => emit_branch(e, pin, pc, length, rs1, rs2, imm, Cond::HS),
+        // ----- Direct branches (linkable both ways: taken_pc and nottaken_pc)
+        Instr::Beq { rs1, rs2, imm } => emit_branch(e, pin, has_mem, link_sites, retired, pc, length, rs1, rs2, imm, Cond::EQ),
+        Instr::Bne { rs1, rs2, imm } => emit_branch(e, pin, has_mem, link_sites, retired, pc, length, rs1, rs2, imm, Cond::NE),
+        Instr::Blt { rs1, rs2, imm } => emit_branch(e, pin, has_mem, link_sites, retired, pc, length, rs1, rs2, imm, Cond::LT),
+        Instr::Bge { rs1, rs2, imm } => emit_branch(e, pin, has_mem, link_sites, retired, pc, length, rs1, rs2, imm, Cond::GE),
+        Instr::Bltu { rs1, rs2, imm } => emit_branch(e, pin, has_mem, link_sites, retired, pc, length, rs1, rs2, imm, Cond::LO),
+        Instr::Bgeu { rs1, rs2, imm } => emit_branch(e, pin, has_mem, link_sites, retired, pc, length, rs1, rs2, imm, Cond::HS),
 
-        // ----- JAL (direct call/jump with computed target)
+        // ----- JAL (direct call/jump with computed target — linkable)
         Instr::Jal { rd, imm } => {
-            // Set rd = pc + length (link).
+            // Set rd = pc + length (link register).
             emit_set_xreg_imm(e, pin, rd, pc.wrapping_add(length));
-            // Set cpu.pc = pc + imm.
-            emit_set_pc_imm(e, pc.wrapping_add(imm as u64));
+            // Emit a complete linking exit to the JAL target. This
+            // bumps instret, runs the linking epilogue, and tail-calls
+            // (via the pool entry) into the target block.
+            emit_linking_exit(
+                e,
+                pin,
+                has_mem,
+                link_sites,
+                retired,
+                pc.wrapping_add(imm as u64),
+            );
             EmitOutcome::Terminator
         }
 
@@ -1244,13 +1453,29 @@ fn emit_return(e: &mut Emit, code: u64) {
     e.ret();
 }
 
-/// Conditional branch. Loads both operands, compares, and writes the
-/// appropriate target into cpu.pc — `pc + imm` for the taken branch,
-/// `pc + length` for the not-taken. Always ends the block.
+/// Conditional branch with block-linking exits in both directions.
+/// Layout:
+///
+/// ```text
+///   <load rs1, rs2; cmp>
+///   b.cond taken_exit
+/// nottaken_exit:
+///   <linking exit to pc+length>     ; falls through if pool unresolved
+/// taken_exit:
+///   <linking exit to pc+imm>
+/// ```
+///
+/// Each `<linking exit>` is a complete tail-call sequence (set
+/// cpu.pc, bump instret, restore callee-saves, `ldr x9, [pool]; br
+/// x9`). The pool entries are emitted at the end of the block by
+/// `compile_normal`.
 #[allow(clippy::too_many_arguments)]
 fn emit_branch(
     e: &mut Emit,
     pin: &Pinning,
+    has_mem: bool,
+    link_sites: &mut Vec<(usize, u64)>,
+    retired: u32,
     pc: u64,
     length: u64,
     rs1: u8,
@@ -1264,26 +1489,29 @@ fn emit_branch(
     emit_load_xreg(e, pin, T_RS1, rs1);
     emit_load_xreg(e, pin, T_RS2, rs2);
     e.cmp_reg(T_RS1, T_RS2);
-    // CSEL T_TMP, taken, nottaken, cond — but T_TMP needs the actual
-    // values loaded. Easier: use CSET, then materialize via cmp/sel.
-    //
-    // We emit:
-    //   mov  T_RD, taken
-    //   mov  T_TMP, nottaken
-    //   csel T_RD, T_RD, T_TMP, cond
-    //   str  T_RD, [cpu, pc_off]
-    e.mov_u64(T_RD, taken);
-    e.mov_u64(T_TMP, nottaken);
-    emit_csel(e, T_RD, T_RD, T_TMP, cond);
-    e.str64(T_RD, CPU_BASE, pc_off());
+    // Forward branch to the taken-exit; not-taken-exit falls through.
+    let to_taken = e.pc();
+    e.b_cond(cond, 0); // placeholder; patched below
+
+    // Not-taken linking exit.
+    emit_linking_exit(e, pin, has_mem, link_sites, retired, nottaken);
+
+    // Patch the b.cond now that we know where the taken-exit starts.
+    let taken_label = e.pc();
+    let off = taken_label as i32 - to_taken as i32;
+    debug_assert!(off & 0x3 == 0);
+    let imm19 = ((off >> 2) as u32) & 0x0007_ffff;
+    e.patch(to_taken, 0x54000000 | (imm19 << 5) | (cond as u32));
+
+    // Taken linking exit.
+    emit_linking_exit(e, pin, has_mem, link_sites, retired, taken);
+
     EmitOutcome::Terminator
 }
 
-/// CSEL Rd, Rn, Rm, cond  — if cond then Rd = Rn else Rd = Rm.
-fn emit_csel(e: &mut Emit, rd: Reg, rn: Reg, rm: Reg, cond: Cond) {
-    // sf=1 op=0 S=0 011010100 Rm 0 cond 00 Rn Rd
-    e.raw(0x9a800000 | (rm.idx() << 16) | ((cond as u32) << 12) | (rn.idx() << 5) | rd.idx());
-}
+// `emit_csel` was used by the pre-linking conditional-branch path
+// (CSEL the resulting cpu.pc between taken/nottaken). Block linking
+// replaced that with two separate exits, so CSEL is no longer needed.
 
 #[cfg(test)]
 mod tests {

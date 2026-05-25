@@ -625,6 +625,10 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
                 slot.insert(local).as_ref()?.fn_ptr
             }
         };
+        // Reset the block-linking budget so the linked-block chain
+        // can run up to JIT_LINK_BUDGET tail-calls before falling
+        // back to the runtime for limit/tohost/cancellation checks.
+        self.cpu.jit_link_budget = risky_core::JIT_LINK_BUDGET;
         // SAFETY: `fn_ptr` is held alive by the keepalive `Arc` in
         // `self.jit_local`. The HashMap is not modified during the
         // call (JIT-emitted code only touches cpu/arena). Both

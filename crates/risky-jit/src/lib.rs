@@ -17,4 +17,7 @@ pub mod helpers;
 pub use execmem::{ExecError, ExecMem};
 
 #[cfg(target_arch = "aarch64")]
-pub use codegen::{CompiledBlock, STOP_FAULT, STOP_NEXT_BLOCK, STOP_UNSUPPORTED, compile_block};
+pub use codegen::{
+    CompiledBlock, LinkSite, STOP_FAULT, STOP_NEXT_BLOCK, STOP_UNSUPPORTED, compile_block,
+    jit_exit_to_runtime,
+};

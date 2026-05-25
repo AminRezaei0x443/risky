@@ -157,6 +157,40 @@ impl ExecMem {
         self.ptr
     }
 
+    /// Patch an 8-byte word inside a finalized executable mapping —
+    /// used by block linking to update pool entries that the JIT
+    /// reads via `LDR Xt, [PC, #off]`. The toggle to writable mode
+    /// is per-thread on Apple Silicon (`pthread_jit_write_protect_np`);
+    /// on Linux the mapping is RWX so no toggle is needed.
+    ///
+    /// # Safety
+    /// Caller must ensure:
+    /// - `off + 8 <= self.size`
+    /// - `off` is 8-byte aligned
+    /// - No other thread is executing the LDR that reads this word
+    ///   without separate synchronization. In single-threaded use, the
+    ///   `dsb ish` barrier issued here makes the write visible before
+    ///   any subsequent code that runs on this thread.
+    #[allow(clippy::cast_ptr_alignment)] // off asserted 8-byte aligned
+    pub unsafe fn patch_u64(&self, off: usize, value: u64) {
+        debug_assert!(off + 8 <= self.size);
+        debug_assert!(off & 7 == 0, "pool entry must be 8-byte aligned");
+        // SAFETY: caller-provided `off` is 8-byte aligned (asserted)
+        // and within bounds; the underlying mapping is page-aligned so
+        // ptr + off satisfies u64 alignment.
+        let dst = unsafe { self.ptr.add(off) }.cast::<u64>();
+        with_writable(|| unsafe {
+            ptr::write_volatile(dst, value);
+        });
+        // Data-sync barrier so the new value is observable before any
+        // subsequent LDR completes. Pool entries are data, fetched by
+        // a normal load — no instruction-cache flush needed.
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            core::arch::asm!("dsb ish", options(nostack, preserves_flags));
+        }
+    }
+
     /// Cast the start of the buffer to a function pointer with the given
     /// signature.
     ///

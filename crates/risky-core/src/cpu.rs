@@ -33,6 +33,13 @@ pub struct Cpu64 {
     /// pair is set together by the helper and consumed atomically by
     /// the runtime.
     pub pending_trap: Option<Trap>,
+    /// JIT block-linking budget. Decremented once per linked-block
+    /// invocation (in the prologue). When it goes negative the block's
+    /// linking exits skip the tail-call and return to the runtime
+    /// instead, so the run loop can re-check limits / tohost / the
+    /// cancellation token. The runtime resets this to
+    /// [`crate::JIT_LINK_BUDGET`] on entry to each fresh dispatch.
+    pub jit_link_budget: i64,
 }
 
 /// Active LR reservation. Single-hart: invalidated by any subsequent store
@@ -55,6 +62,7 @@ impl Cpu64 {
             fcsr: 0,
             jit_fault: 0,
             pending_trap: None,
+            jit_link_budget: 0,
         }
     }
 

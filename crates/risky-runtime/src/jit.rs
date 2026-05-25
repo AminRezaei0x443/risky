@@ -1,4 +1,4 @@
-//! Per-Module shared JIT block cache.
+//! Per-Module shared JIT block cache + block-linking patch registry.
 //!
 //! The cache lives on the [`crate::Module`] (held via `Arc`) and is
 //! consulted by `Runtime::dispatch_jit`. Sharing it at the Module level
@@ -8,13 +8,27 @@
 //! - The cache survives any `Runtime` drop as long as the Module is alive.
 //!
 //! Negative caching: the `Option` slot records "compile attempted, no
-//! useful output" so we don't retry on every iteration (e.g. memcpy's
-//! inner loop terminator was the original offender).
+//! useful output" so we don't retry on every iteration.
+//!
+//! ## Block linking (M7)
+//!
+//! When the JIT compiles a block whose terminator targets a constant
+//! PC, codegen emits a tail-call sequence (`ldr x9, [PC, #pool]; br
+//! x9`) with an 8-byte pool entry living at the end of the block. The
+//! pool entry initially points to [`risky_jit::jit_exit_to_runtime`]
+//! — a 2-op trampoline that returns `STOP_NEXT_BLOCK` to the runtime.
+//!
+//! Once the target block compiles, the cache patches the pool entry
+//! in place to point at the target's entry function. The patch is an
+//! 8-byte store with a per-thread W^X toggle on Apple Silicon
+//! (`pthread_jit_write_protect_np`), followed by `dsb ish` so the
+//! write is globally visible before the next LDR reads it.
 //!
 //! Gating: this module is only compiled on aarch64 (the inclusion site
-//! in `lib.rs` is cfg-gated), so we don't need an inner `#![cfg]`.
+//! in `lib.rs` is cfg-gated).
 
 use risky_core::{Cpu64, Predecoded};
+use risky_jit::LinkSite;
 use risky_memory::ContigArena;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -26,15 +40,38 @@ pub(crate) struct JitEntry {
     /// Pointer to the start of native code. Stable for the lifetime of
     /// `mem` (we never relocate after writing).
     pub(crate) entry: extern "C" fn(*mut Cpu64, *mut ContigArena) -> u64,
-    /// Owns the executable mapping; dropping it unmaps.
-    #[allow(dead_code)]
-    mem: risky_jit::ExecMem,
+    /// Owns the executable mapping; dropping it unmaps. Also the
+    /// patching surface for block-linking pool entries.
+    pub(crate) mem: risky_jit::ExecMem,
+    /// Linkable pool entries in this block — used at patch time.
+    /// Empty for self-loop blocks and Unsupported/Stop tails.
+    link_sites: Vec<LinkSite>,
+}
+
+/// Mutable cache state — block table + pending-link registry. Wrapped
+/// in a single RwLock so dispatch lookups can be reader-parallel; the
+/// patching happens only under the writer side.
+struct JitState {
+    blocks: HashMap<u64, Option<Arc<JitEntry>>>,
+    /// Pending block-link patches, keyed by target_pc. When a block
+    /// with that start_pc gets inserted, each entry's pool gets
+    /// patched to point at the new block's entry.
+    pending: HashMap<u64, Vec<PendingLink>>,
+}
+
+struct PendingLink {
+    /// Source block whose pool entry we'll patch. Keepalive: ensures
+    /// the executable mapping is still around when we patch.
+    source: Arc<JitEntry>,
+    /// Byte offset of the pool entry within the source's executable
+    /// memory.
+    pool_offset: usize,
 }
 
 /// Shared block cache keyed by guest start-PC. `None` records a
 /// negative result (compile attempted, produced nothing useful).
 pub(crate) struct JitBlockCache {
-    map: RwLock<HashMap<u64, Option<Arc<JitEntry>>>>,
+    state: RwLock<JitState>,
 }
 
 impl Default for JitBlockCache {
@@ -45,7 +82,12 @@ impl Default for JitBlockCache {
 
 impl JitBlockCache {
     pub(crate) fn new() -> Self {
-        Self { map: RwLock::new(HashMap::new()) }
+        Self {
+            state: RwLock::new(JitState {
+                blocks: HashMap::new(),
+                pending: HashMap::new(),
+            }),
+        }
     }
 
     /// Hot path lookup with read lock, falling through to compile +
@@ -53,17 +95,74 @@ impl JitBlockCache {
     /// then re-inserts under a write lock; if two threads race to
     /// compile the same PC, both succeed but only one entry wins (the
     /// other is dropped).
+    ///
+    /// Insertion under the write lock also resolves block-link
+    /// patches in both directions:
+    /// 1. Every link in the new block targets some PC — if that PC's
+    ///    block is already in the cache, patch the pool entry to it
+    ///    immediately; else record a pending link.
+    /// 2. The new block itself may be the target of pending links from
+    ///    earlier blocks — patch each of those pools to point at this
+    ///    block's entry, then drop the pending list.
     pub(crate) fn get_or_compile(
         &self,
         predecoded: &Predecoded,
         pc: u64,
     ) -> Option<Arc<JitEntry>> {
-        if let Some(slot) = self.map.read().expect("jit cache poisoned").get(&pc) {
+        // Fast path: read lock + lookup.
+        if let Some(slot) = self.state.read().expect("jit cache poisoned").blocks.get(&pc) {
             return slot.clone();
         }
+        // Slow path: compile outside the lock, then insert + patch
+        // links under the writer side.
         let entry = compile_one(predecoded, pc).map(Arc::new);
-        let mut guard = self.map.write().expect("jit cache poisoned");
-        guard.entry(pc).or_insert(entry).clone()
+        let mut state = self.state.write().expect("jit cache poisoned");
+        // Race-safe insert: another thread may have inserted already.
+        if let Some(existing) = state.blocks.get(&pc) {
+            return existing.clone();
+        }
+        // Resolve outgoing links from this block first (initialize any
+        // pool entry whose target is already in the cache).
+        if let Some(ref e) = entry {
+            for ls in &e.link_sites {
+                if let Some(Some(target)) = state.blocks.get(&ls.target_pc) {
+                    patch_pool(e, ls.pool_offset, target.entry);
+                } else {
+                    state.pending.entry(ls.target_pc).or_default().push(PendingLink {
+                        source: Arc::clone(e),
+                        pool_offset: ls.pool_offset,
+                    });
+                }
+            }
+        }
+        // Resolve incoming links to this block (the new block's
+        // start_pc may be the target_pc of pending links from earlier
+        // blocks). Patch each source's pool entry to point at us.
+        if let Some(ref e) = entry
+            && let Some(pending) = state.pending.remove(&pc)
+        {
+            for link in pending {
+                patch_pool(&link.source, link.pool_offset, e.entry);
+            }
+        }
+        state.blocks.insert(pc, entry.clone());
+        entry
+    }
+}
+
+/// Patch a single block's pool entry to point at `target_entry`.
+/// Wrapped here so call sites stay readable.
+fn patch_pool(
+    source: &Arc<JitEntry>,
+    pool_offset: usize,
+    target_entry: extern "C" fn(*mut Cpu64, *mut ContigArena) -> u64,
+) {
+    let target_addr = target_entry as usize as u64;
+    // SAFETY: `pool_offset` came from the block's own `link_sites`
+    // and was emitted 8-byte aligned by codegen; the mapping is
+    // alive as long as `source` Arc keeps it.
+    unsafe {
+        source.mem.patch_u64(pool_offset, target_addr);
     }
 }
 
@@ -72,9 +171,9 @@ fn compile_one(predecoded: &Predecoded, pc: u64) -> Option<JitEntry> {
     let mut mem = risky_jit::ExecMem::alloc(block.bytes.len()).ok()?;
     mem.write(&block.bytes);
     mem.finalize();
-    // SAFETY: codegen emits valid AArch64 ending in `ret` with the
-    // documented two-arg `extern "C"` shape.
+    // SAFETY: codegen emits valid AArch64 with the documented
+    // two-arg `extern "C"` shape; the entry point is at offset 0.
     let entry: extern "C" fn(*mut Cpu64, *mut ContigArena) -> u64 =
         unsafe { mem.as_fn() };
-    Some(JitEntry { entry, mem })
+    Some(JitEntry { entry, mem, link_sites: block.link_sites })
 }
