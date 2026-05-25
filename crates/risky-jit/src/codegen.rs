@@ -488,6 +488,21 @@ fn jal_rd(instr: &Instr) -> u8 {
     }
 }
 
+/// True for ops that might raise a memory fault via the load/store
+/// helpers. The compile loop emits a pre-helper `instret` bump for
+/// these so the fault path reports a precise retired count (ops
+/// retired *before* the faulting instruction).
+#[allow(clippy::enum_glob_use)]
+fn is_potentially_faulting(instr: &Instr) -> bool {
+    use Instr::*;
+    matches!(
+        instr,
+        Lb { .. } | Lh { .. } | Lw { .. } | Ld { .. }
+        | Lbu { .. } | Lhu { .. } | Lwu { .. }
+        | Sb { .. } | Sh { .. } | Sw { .. } | Sd { .. }
+    )
+}
+
 /// Predicate matching [`try_emit`]'s outcome shape, used by the scanner.
 #[allow(clippy::enum_glob_use)]
 fn classify_emit(instr: &Instr) -> EmitOutcome {
@@ -591,24 +606,44 @@ fn compile_normal(
     let mut link_sites: Vec<(usize, u64)> = Vec::new();
     emit_normal_prologue(&mut e, &pin, has_mem);
 
-    // Per-op cumulative retire count; terminators use this to bump
-    // instret to the correct value as part of their linking exit.
+    // Per-op cumulative retire count, and "how much of it has already
+    // been pushed into `cpu.instret`" — we pre-bump before each
+    // potentially-faulting op so the fault path reports a precise
+    // retired count (ops fully retired *before* the faulting op).
     let mut cur_retired: u32 = 0;
+    let mut last_bumped: u32 = 0;
     for (instr, op_pc, length) in &ops {
         let delta: u32 = if *length == 8 { 2 } else { 1 };
+        // Pre-bump: flush any pending retire count into cpu.instret
+        // before a load/store helper call. On fault the helper sets
+        // cpu.jit_fault/pending_trap; cpu.instret already reflects
+        // exactly the ops that fully retired before this one.
+        if is_potentially_faulting(instr) && cur_retired > last_bumped {
+            emit_bump_instret(&mut e, i64::from(cur_retired - last_bumped));
+            last_bumped = cur_retired;
+        }
         cur_retired += delta;
+        // Terminators receive only the *delta* since the last bump —
+        // the linking exit / IC miss path bumps that amount. The
+        // outer loop tracks how much remains to be bumped at exit.
+        let bump_amount = cur_retired - last_bumped;
         match try_emit(
             &mut e,
             &pin,
             has_mem,
             &mut link_sites,
             &mut fault_branches,
-            cur_retired,
+            bump_amount,
             *instr,
             *op_pc,
             *length,
         ) {
-            EmitOutcome::Straight | EmitOutcome::Terminator => {}
+            EmitOutcome::Straight => {}
+            EmitOutcome::Terminator => {
+                // Terminator emitted its own exit and bumped by
+                // bump_amount. Record that the bump is up-to-date.
+                last_bumped = cur_retired;
+            }
             EmitOutcome::Unsupported => {
                 unreachable!("classifier accepted op that doesn't lower");
             }
@@ -617,29 +652,33 @@ fn compile_normal(
 
     match end {
         NormalEnd::Terminator => {
-            // Terminator already emitted its own linking exit(s) —
-            // nothing more to do here. The block ends with one or
-            // two `ldr; br` sequences plus their pool entries.
+            // Terminator already emitted its own linking exit(s) +
+            // instret bump — nothing more to do here.
         }
         NormalEnd::MaxReached(at) => {
             emit_set_pc_imm(&mut e, at);
-            emit_bump_instret(&mut e, retired as i64);
+            let pending = retired - last_bumped;
+            if pending > 0 {
+                emit_bump_instret(&mut e, i64::from(pending));
+            }
             emit_normal_epilogue(&mut e, &pin, has_mem, STOP_NEXT_BLOCK);
         }
         NormalEnd::Stop(at) => {
             emit_set_pc_imm(&mut e, at);
-            emit_bump_instret(&mut e, retired as i64);
+            let pending = retired - last_bumped;
+            if pending > 0 {
+                emit_bump_instret(&mut e, i64::from(pending));
+            }
             emit_normal_epilogue(&mut e, &pin, has_mem, STOP_UNSUPPORTED);
         }
     }
 
-    // Fault exit: bump instret with however many ops fully retired
-    // before the fault, then run the same flush/restore as the normal
-    // epilogue but return STOP_FAULT. The faulting instruction's pc is
-    // already in cpu.pending_trap (set by the helper).
+    // Fault exit: instret was pre-bumped to the count of ops fully
+    // retired *before* the faulting op, so we just run the epilogue
+    // and return STOP_FAULT. The faulting instruction's pc is already
+    // in cpu.pending_trap (set by the helper).
     if !fault_branches.is_empty() {
         let fault_label = e.pc();
-        emit_bump_instret(&mut e, retired as i64);
         emit_normal_epilogue(&mut e, &pin, has_mem, STOP_FAULT);
         patch_fault_branches(&mut e, &fault_branches, fault_label);
     }
@@ -1092,52 +1131,71 @@ fn try_emit(
             EmitOutcome::Straight
         }
 
-        // ----- I-type arithmetic
+        // ----- I-type arithmetic (uses direct-pinned operands when
+        // both src and dst are pinned — saves the mov-from-pinned +
+        // mov-to-pinned bracket).
         Instr::Addi { rd, rs1, imm } => {
-            // Use the host operation: load rs1, add immediate (as u64).
-            // For immediates that don't fit AArch64's 12-bit unsigned
-            // ADD/SUB, we materialize into T_TMP and add reg-reg.
-            emit_load_xreg(e, pin, T_RS1, rs1);
-            emit_add_const(e, T_RD, T_RS1, imm as u64);
-            emit_store_xreg(e, pin, rd, T_RD);
+            if rd == 0 { return EmitOutcome::Straight; }
+            let src = src_host(e, pin, rs1, T_RS1);
+            let (dst, needs_store) = dst_host(pin, rd, T_RD);
+            emit_add_const(e, dst, src, imm as u64);
+            finish_dst(e, rd, dst, needs_store);
             EmitOutcome::Straight
         }
         Instr::Slti { rd, rs1, imm } => {
-            emit_load_xreg(e, pin, T_RS1, rs1);
+            if rd == 0 { return EmitOutcome::Straight; }
+            let src = src_host(e, pin, rs1, T_RS1);
             emit_load_imm(e, T_RS2, imm as u64);
-            // signed comparison: result = if rs1 < imm { 1 } else { 0 }
-            e.cmp_reg(T_RS1, T_RS2);
-            emit_cset(e, T_RD, Cond::LT);
-            emit_store_xreg(e, pin, rd, T_RD);
+            e.cmp_reg(src, T_RS2);
+            let (dst, needs_store) = dst_host(pin, rd, T_RD);
+            emit_cset(e, dst, Cond::LT);
+            finish_dst(e, rd, dst, needs_store);
             EmitOutcome::Straight
         }
         Instr::Sltiu { rd, rs1, imm } => {
-            emit_load_xreg(e, pin, T_RS1, rs1);
+            if rd == 0 { return EmitOutcome::Straight; }
+            let src = src_host(e, pin, rs1, T_RS1);
             emit_load_imm(e, T_RS2, imm as u64);
-            e.cmp_reg(T_RS1, T_RS2);
-            emit_cset(e, T_RD, Cond::LO);
-            emit_store_xreg(e, pin, rd, T_RD);
+            e.cmp_reg(src, T_RS2);
+            let (dst, needs_store) = dst_host(pin, rd, T_RD);
+            emit_cset(e, dst, Cond::LO);
+            finish_dst(e, rd, dst, needs_store);
             EmitOutcome::Straight
         }
         Instr::Xori { rd, rs1, imm } => {
-            emit_load_xreg(e, pin, T_RS1, rs1);
+            if rd == 0 { return EmitOutcome::Straight; }
+            let src = src_host(e, pin, rs1, T_RS1);
+            let (dst, needs_store) = dst_host(pin, rd, T_RD);
             emit_load_imm(e, T_RS2, imm as u64);
-            emit_xor_reg(e, T_RD, T_RS1, T_RS2);
-            emit_store_xreg(e, pin, rd, T_RD);
+            emit_xor_reg(e, dst, src, T_RS2);
+            finish_dst(e, rd, dst, needs_store);
             EmitOutcome::Straight
         }
         Instr::Ori { rd, rs1, imm } => {
-            emit_load_xreg(e, pin, T_RS1, rs1);
+            if rd == 0 { return EmitOutcome::Straight; }
+            let src = src_host(e, pin, rs1, T_RS1);
+            let (dst, needs_store) = dst_host(pin, rd, T_RD);
             emit_load_imm(e, T_RS2, imm as u64);
-            emit_or_reg(e, T_RD, T_RS1, T_RS2);
-            emit_store_xreg(e, pin, rd, T_RD);
+            emit_or_reg(e, dst, src, T_RS2);
+            finish_dst(e, rd, dst, needs_store);
             EmitOutcome::Straight
         }
         Instr::Andi { rd, rs1, imm } => {
-            emit_load_xreg(e, pin, T_RS1, rs1);
-            emit_load_imm(e, T_RS2, imm as u64);
-            emit_and_reg(e, T_RD, T_RS1, T_RS2);
-            emit_store_xreg(e, pin, rd, T_RD);
+            if rd == 0 { return EmitOutcome::Straight; }
+            let src = src_host(e, pin, rs1, T_RS1);
+            let (dst, needs_store) = dst_host(pin, rd, T_RD);
+            // Recognize common mask patterns and emit a single
+            // zero-extend instruction instead of and-via-scratch.
+            match imm as u64 {
+                0xff => emit_uxtb(e, dst, src),
+                0xffff => emit_uxth(e, dst, src),
+                0xffff_ffff => emit_uxtw(e, dst, src),
+                _ => {
+                    emit_load_imm(e, T_RS2, imm as u64);
+                    emit_and_reg(e, dst, src, T_RS2);
+                }
+            }
+            finish_dst(e, rd, dst, needs_store);
             EmitOutcome::Straight
         }
 
@@ -1521,22 +1579,41 @@ fn emit_sxtw(e: &mut Emit, rd: Reg, rn: Reg) {
     e.raw(0x93407c00 | (rn.idx() << 5) | rd.idx());
 }
 
+/// `UXTB Xd, Wn` — zero-extend low 8 bits. `UBFM Xd, Xn, #0, #7`.
+fn emit_uxtb(e: &mut Emit, rd: Reg, rn: Reg) {
+    e.raw(0xd3401c00 | (rn.idx() << 5) | rd.idx());
+}
+/// `UXTH Xd, Wn` — zero-extend low 16 bits. `UBFM Xd, Xn, #0, #15`.
+fn emit_uxth(e: &mut Emit, rd: Reg, rn: Reg) {
+    e.raw(0xd3403c00 | (rn.idx() << 5) | rd.idx());
+}
+/// `UXTW Xd, Wn` (mov w-form) — zero-extend low 32 bits via
+/// `UBFM Xd, Xn, #0, #31`.
+fn emit_uxtw(e: &mut Emit, rd: Reg, rn: Reg) {
+    e.raw(0xd3407c00 | (rn.idx() << 5) | rd.idx());
+}
+
 // ---- Host emit primitives
 
 #[derive(Copy, Clone)]
 enum RrrOp { Add, Sub, And, Or, Xor }
 
 fn emit_rrr(e: &mut Emit, pin: &Pinning, rd: u8, rs1: u8, rs2: u8, op: RrrOp) {
-    emit_load_xreg(e, pin, T_RS1, rs1);
-    emit_load_xreg(e, pin, T_RS2, rs2);
-    match op {
-        RrrOp::Add => e.add_reg(T_RD, T_RS1, T_RS2),
-        RrrOp::Sub => e.sub_reg(T_RD, T_RS1, T_RS2),
-        RrrOp::And => emit_and_reg(e, T_RD, T_RS1, T_RS2),
-        RrrOp::Or  => emit_or_reg(e, T_RD, T_RS1, T_RS2),
-        RrrOp::Xor => emit_xor_reg(e, T_RD, T_RS1, T_RS2),
+    if rd == 0 {
+        // Writes to x0 are dropped — skip emission entirely.
+        return;
     }
-    emit_store_xreg(e, pin, rd, T_RD);
+    let src1 = src_host(e, pin, rs1, T_RS1);
+    let src2 = src_host(e, pin, rs2, T_RS2);
+    let (dst, needs_store) = dst_host(pin, rd, T_RD);
+    match op {
+        RrrOp::Add => e.add_reg(dst, src1, src2),
+        RrrOp::Sub => e.sub_reg(dst, src1, src2),
+        RrrOp::And => emit_and_reg(e, dst, src1, src2),
+        RrrOp::Or  => emit_or_reg(e, dst, src1, src2),
+        RrrOp::Xor => emit_xor_reg(e, dst, src1, src2),
+    }
+    finish_dst(e, rd, dst, needs_store);
 }
 
 /// AND Rd, Rn, Rm (shifted register, no shift).
@@ -1559,6 +1636,45 @@ fn emit_cset(e: &mut Emit, rd: Reg, cond: Cond) {
     // CSINC Rd, XZR, XZR: 1 0 0 1101010 100 Rm 0 1 cond Rn Rd
     // sf=1 op=0 S=0 011010100 Rm=XZR cond inv 01 Rn=XZR Rd
     e.raw(0x9a800400 | (XZR.idx() << 16) | (inv << 12) | (XZR.idx() << 5) | rd.idx());
+}
+
+/// Resolve a guest reg as an ALU *source*: returns the host reg the
+/// op should read. If pinned, returns the pinned host directly (no
+/// extra `mov` into scratch). If `x0`, returns `XZR`. Otherwise loads
+/// into `scratch` and returns `scratch`.
+fn src_host(e: &mut Emit, pin: &Pinning, guest_idx: u8, scratch: Reg) -> Reg {
+    if guest_idx == 0 {
+        return XZR;
+    }
+    if let Some(pinned) = pin.host_for(guest_idx) {
+        return pinned;
+    }
+    e.ldr64(scratch, CPU_BASE, xreg_off(guest_idx));
+    scratch
+}
+
+/// Resolve a guest reg as an ALU *destination*: returns
+/// `(dst_host, needs_store)`. If pinned, the op writes directly to
+/// the pinned host (no store-back). Otherwise the op writes to
+/// `scratch` and the caller emits an `str` to `cpu.xregs[rd]`.
+///
+/// Callers must check for `rd == 0` separately (writes to x0 are
+/// dropped — best handled by skipping the op entirely).
+fn dst_host(pin: &Pinning, guest_idx: u8, scratch: Reg) -> (Reg, bool) {
+    debug_assert!(guest_idx != 0, "x0 writes should be handled by caller");
+    if let Some(pinned) = pin.host_for(guest_idx) {
+        (pinned, false)
+    } else {
+        (scratch, true)
+    }
+}
+
+/// Finalize a destination write — emits the store-back if the
+/// destination is unpinned (and we wrote into `scratch`).
+fn finish_dst(e: &mut Emit, guest_idx: u8, dst: Reg, needs_store: bool) {
+    if needs_store {
+        e.str64(dst, CPU_BASE, xreg_off(guest_idx));
+    }
 }
 
 fn emit_load_xreg(e: &mut Emit, pin: &Pinning, host: Reg, guest_idx: u8) {
@@ -1608,7 +1724,17 @@ fn emit_set_xreg_imm(e: &mut Emit, pin: &Pinning, guest_idx: u8, imm: u64) {
 /// Add a u64 immediate to `src`, putting the result in `dst`. Uses the
 /// host's ADD-imm12 when the value fits as ±12-bit, else materializes
 /// the constant in T_TMP and uses ADD-reg.
+///
+/// **XZR quirk:** in AArch64, the ADD/SUB *immediate* encoding treats
+/// register 31 as SP, not XZR — so `add dst, XZR, #imm` would
+/// actually compute `sp + imm`. When `src` is XZR (i.e. the guest
+/// register is x0), we materialize the immediate directly into `dst`
+/// instead.
 fn emit_add_const(e: &mut Emit, dst: Reg, src: Reg, imm: u64) {
+    if src.idx() == XZR.idx() {
+        e.mov_u64(dst, imm);
+        return;
+    }
     let signed = imm as i64;
     if (0..(1 << 12)).contains(&signed) {
         e.add_imm(dst, src, signed as u16);
@@ -2033,5 +2159,41 @@ mod tests {
         // we branched before the store_xreg, so cpu.xregs[10] stays
         // at its prior value (0 initially).
         assert_eq!(cpu.xregs[10], 0);
+        // Precise instret: 0 ops retired before the faulting `ld`.
+        // (Previously this would over-count by the full block size.)
+        assert_eq!(cpu.instret, 0, "instret should reflect ops retired BEFORE the fault");
+    }
+
+    /// Precise-instret check after the faulting load: a few ALU ops
+    /// before the load should be reflected in `cpu.instret`, but the
+    /// load itself and anything after must not be counted.
+    #[test]
+    fn jit_load_fault_instret_counts_only_pre_fault_ops() {
+        use risky_memory::ContigArena;
+        // addi x5, x0, 1 ; addi x5, x5, 1 ; ld x10, 0(x29) ; ebreak
+        let prog = [
+            0x00100293u32, // addi x5, x0, 1
+            0x00128293u32, // addi x5, x5, 1
+            0x000eb503u32, // ld   x10, 0(x29)  (faults)
+            0x00100073u32, // ebreak
+        ];
+        let pre = predecode(&prog, 0x1000);
+        let block = compile_block(&pre, 0x1000).unwrap();
+
+        let mut arena = ContigArena::new(0, 0x10000);
+        let mut cpu = Cpu64::new();
+        cpu.xregs[29] = 0xdead_beef_0000;
+
+        let mut mem = ExecMem::alloc(block.bytes.len()).unwrap();
+        mem.write(&block.bytes);
+        mem.finalize();
+        let f: extern "C" fn(*mut Cpu64, *mut ContigArena) -> u64 = unsafe { mem.as_fn() };
+        let code = f(&raw mut cpu, &raw mut arena);
+        std::mem::forget(mem);
+
+        assert_eq!(code, STOP_FAULT);
+        assert!(cpu.take_pending_trap().is_some());
+        // The two addi's retired before the fault.
+        assert_eq!(cpu.instret, 2, "two ALU ops retired before the faulting ld");
     }
 }

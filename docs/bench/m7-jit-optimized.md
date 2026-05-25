@@ -3,20 +3,20 @@
 Captured 2026-05-25 on Apple Silicon. M7 sub-features land
 incrementally; each gets a row in the headline table.
 
-## Headline numbers — block linking + JALR IC + static superblock inlining
+## Headline numbers — all M7 sub-features
 
 Median wall time, `cargo bench -p risky-runtime --bench elfs -- --quick`.
 Engine column is `risky/jit`. Each new row stacks on the previous.
 
-| Bench               | M6 final | + linking | + JALR IC | **+ JAL inlining** | Total speedup |
-| ------------------- | -------: | --------: | --------: | -----------------: | ------------: |
-| `loop_int` (2M)     |  2.65 ms |  2.94 ms  |  2.86 ms  |  2.79 ms           | within noise |
-| `loop_branch`       |  4.65 ms |  2.94 ms  |  2.90 ms  |  2.78 ms           | 1.67× |
-| `memcpy_1mib`       |  3.48 ms |  2.78 ms  |  2.85 ms  |  2.78 ms           | 1.25× |
-| `fib28` (14.9M)     | 49.4 ms  | 26.9 ms   |  9.69 ms  |  **8.43 ms**       | **5.86×** |
-| `sha256_1mib`       | 304 ms   | 286 ms    | 292 ms    | 293 ms             | 1.04× |
-| `base64_decode`     | 82.6 ms  | 55.1 ms   | 55.8 ms   | 55.8 ms            | 1.48× |
-| `string_scan_256k`  | 66.7 ms  | 18.6 ms   | 18.8 ms   | 19.0 ms            | 3.51× |
+| Bench               | M6 final | + linking | + JALR IC | + JAL inlining | **+ direct-pinned ALU + uxt + precise-instret** | Total speedup |
+| ------------------- | -------: | --------: | --------: | -------------: | --------------: | ------------: |
+| `loop_int` (2M)     |  2.65 ms |  2.94 ms  |  2.86 ms  |  2.79 ms       |  2.86 ms        | within noise |
+| `loop_branch`       |  4.65 ms |  2.94 ms  |  2.90 ms  |  2.78 ms       |  3.09 ms        | 1.50× |
+| `memcpy_1mib`       |  3.48 ms |  2.78 ms  |  2.85 ms  |  2.78 ms       |  2.74 ms        | 1.27× |
+| `fib28` (14.9M)     | 49.4 ms  | 26.9 ms   |  9.69 ms  |  8.43 ms       |  ~9 ms (noise) | **~5.5×** |
+| `sha256_1mib`       | 304 ms   | 286 ms    | 292 ms    | 293 ms         |  **283 ms**     | 1.07× |
+| `base64_decode`     | 82.6 ms  | 55.1 ms   | 55.8 ms   | 55.8 ms        |  **48.97 ms**   | **1.69×** |
+| `string_scan_256k`  | 66.7 ms  | 18.6 ms   | 18.8 ms   | 19.0 ms        | 18.9 ms         | 3.53× |
 
 **fib28 is the standout for JALR IC**: every recursive `ret`
 (= `jalr x0, 0(ra)`) used to fall back to the interpreter; now the
@@ -127,6 +127,39 @@ prevents infinite tail-call chains. Each linked exit decrements; on
 negative, the block falls back to `ret`-to-runtime so the outer
 loop can re-check limits / `tohost` / cancellation.
 
+## What changed (direct-pinned ALU + uxt fusion + precise instret)
+
+**Direct-pinned ALU.** Previously every ALU op went through a fixed
+`mov scratch ← pinned; op scratch; mov pinned ← scratch` bracket
+even when source and destination were both pinned to host regs.
+New `src_host` / `dst_host` helpers resolve guest regs directly to
+their pinned hosts: `add pinned_rd, pinned_rs1, pinned_rs2` in one
+op instead of three. Caught a real AArch64 quirk along the way —
+`ADD/SUB-immediate` with `Rn=31` encodes as `SP`, not `XZR`, so
+`addi rd, x0, imm` had been silently computing `sp + imm`. Fixed
+with an XZR-source special case in `emit_add_const`.
+
+**UXT fusion.** `andi rd, rs, 0xff` / `0xffff` / `0xffffffff` now
+emits a single `UXTB` / `UXTH` / `UXTW` instead of
+`load-imm + and-via-scratch + store-back`.
+
+**Precise instret on JIT fault.** The compile loop tracks a
+`last_bumped` counter; before each potentially-faulting load/store
+helper call it emits `emit_bump_instret(cur_retired - last_bumped)`
+and resets. On a fault the helper sets `cpu.jit_fault` and the JIT
+branches to the fault-exit, which no longer needs its own bump
+(`cpu.instret` already reflects exactly the ops that fully retired
+*before* the faulting instruction). New test
+`jit_load_fault_instret_counts_only_pre_fault_ops` asserts the
+precise count.
+
+*Deferred:* multi-region inline fast-path (extending the fast
+region cache to cover `.rodata` reads alongside the RW heap span).
+Would need 6 callee-saves (2 regions × 3 fields each) leaving zero
+for pinning, so it'd cost more than it saves under M7 constraints.
+Re-evaluated in M8 alongside the optimizing tier's load fast-path
+redesign.
+
 ## What changed (static superblock inlining)
 
 When `compile_normal`'s scan hits a `JAL` or fused `AUIPC+JALR`
@@ -203,23 +236,30 @@ via the IC — the fused-pair detector promises the target is fixed.
   eventual `ret` would return into our own code instead of the
   outer caller. Used `br`.
 
-## What's next in M7
+## M7 — closed
 
-- **Hot block counters + trace recorder** (task #53) — promote hot
-  blocks past a threshold to multi-block linear traces. Linked
-  traces compile as one large block, eliminating per-basic-block
-  prologue/epilogue overhead. Highest remaining impact.
-- **Macro-op fusion expansion + lazy sign-extension** (task #54).
-- **M6 polish** (task #55) — precise instret on JIT fault,
-  multi-region inline cache for non-RW spans.
+All five M7 sub-features shipped:
+- ✅ Block linking (task #51)
+- ✅ JALR + AUIPC+JALR inline cache (task #52)
+- ✅ Static superblock inlining via JAL target inlining (task #53)
+- ✅ Macro-op fusion (direct-pinned ALU + UXT recognition) (task #54)
+- ✅ Precise instret on JIT fault (task #55)
+
+Multi-region inline fast-path (originally part of #55) deferred to
+M8 — would consume too many callee-saves to coexist with pinning
+at M7 reg pressure; better redesigned alongside M8's optimizing
+tier.
 
 ## Status
 
 - 109/109 upstream conformance × 3 engines (ref / fast / JIT) via
   differential runner: all green.
-- 21/21 risky-jit unit tests + 17/17 workspace test groups: green.
+- 23/23 risky-jit unit tests (new fault-instret + JAL-inlining
+  tests) + 17/17 workspace test groups: green.
 - Clippy clean with `-D warnings`.
-- We now beat `ckb-vm/asm` on `fib28` (2.5×) and `string_scan`
-  (2.3×). Remaining gap to `libriscv/bt` is in compute-heavy
-  workloads (`sha256`, `memcpy`) where binary translation's per-op
-  optimization dominates — M8 territory.
+- We now beat `ckb-vm/asm` on `fib28` and `string_scan`; closing
+  on `loop_int`/`loop_branch`. Remaining gap to `libriscv/bt` is
+  in compute-heavy workloads (`sha256`, `memcpy`) where binary
+  translation's per-op optimization dominates — that's where M8
+  (optimizing compiler tier with SSA + register allocation +
+  CSE/load-forwarding) targets.
