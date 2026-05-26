@@ -257,15 +257,22 @@ impl Pinning {
 fn pin_for_ops(
     instrs: &[Instr],
     min_uses: u32,
-    has_loads: bool,
-    has_stores: bool,
+    mem: MemKind,
     pack_lrs: bool,
 ) -> Pinning {
     let num_ops = instrs.len();
-    let host_pool: Vec<Reg> = match (has_loads, has_stores) {
-        (false, false) => PIN_HOSTS_FULL.to_vec(),
-        (true, false) => vec![Reg(26), Reg(27), Reg(28)],
-        (_, true) => vec![Reg(23), Reg(24), Reg(25)],
+    // For backends with an inline fast-path region cache, three of
+    // the six callee-saves are reserved for cache regs and excluded
+    // from pinning. For SparsePages (no inline fast path in M10.6),
+    // pinning gets the full slot list regardless of memory traffic.
+    let host_pool: Vec<Reg> = if !mem.use_inline_fastpath() {
+        PIN_HOSTS_FULL.to_vec()
+    } else {
+        match (mem.has_loads, mem.has_stores) {
+            (false, false) => PIN_HOSTS_FULL.to_vec(),
+            (true, false) => vec![Reg(26), Reg(27), Reg(28)],
+            (_, true) => vec![Reg(23), Reg(24), Reg(25)],
+        }
     };
 
     // Step 1: per-guest first_use, last_use, total_uses.
@@ -361,15 +368,39 @@ fn pin_for_ops(
 /// Per-block memory-op profile. Drives both the pinning host list
 /// (a region cache reservation excludes its 3 slots from pinning)
 /// and the prologue/epilogue (whether to materialize each cache).
-#[derive(Copy, Clone, Default, Debug)]
+///
+/// `backend` selects the helper-address table for memory/FP/atomic
+/// ops and toggles the inline fast-path emission:
+/// `ContigArena` uses the region-cache check; `SparsePages` skips
+/// the inline path entirely (every memory op is a helper call until
+/// M10.6b lands the inline page-walk).
+#[derive(Copy, Clone, Debug)]
 struct MemKind {
     has_loads: bool,
     has_stores: bool,
+    backend: BackendKind,
+}
+
+impl Default for MemKind {
+    fn default() -> Self {
+        Self {
+            has_loads: false,
+            has_stores: false,
+            backend: BackendKind::ContigArena,
+        }
+    }
 }
 
 impl MemKind {
     fn any(self) -> bool {
         self.has_loads || self.has_stores
+    }
+
+    /// True iff the codegen should emit an inline fast-path probe
+    /// before falling through to the helper. M10.6 ships SparsePages
+    /// helper-only; only `ContigArena` opts in.
+    fn use_inline_fastpath(self) -> bool {
+        matches!(self.backend, BackendKind::ContigArena)
     }
 }
 
@@ -469,6 +500,23 @@ fn instr_xregs(instr: &Instr) -> Vec<u8> {
 
 // ---- Codegen entry
 
+/// Memory backend the JIT is compiling for. Determines which helper
+/// addresses are embedded in load/store/atomic/FP-dispatch sequences.
+///
+/// Compiled blocks are valid only for the backend they were compiled
+/// against — the JIT cache must be keyed by backend (the runtime
+/// arranges this).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BackendKind {
+    /// Single contiguous arena ([`risky_memory::ContigArena`]). Inline
+    /// load/store fast path probes a cached region.
+    ContigArena,
+    /// 4 KiB-page-table backend ([`risky_memory::SparsePages`]).
+    /// M10.6 ships the helper-only path — every memory op is a
+    /// helper call. M10.6b adds an inline page-walk fast path.
+    SparsePages,
+}
+
 /// Result of compiling. `bytes` is the raw native code; `start_pc` and
 /// `end_pc` describe the guest PC range covered.
 #[derive(Debug)]
@@ -495,21 +543,36 @@ pub const MAX_BLOCK_INSTS: u32 = 256;
 /// JIT entry, which dwarfs the per-iter check cost.
 pub const SELF_LOOP_BUDGET: u32 = 4096;
 
-/// Compile a basic block starting at `start_pc` by walking the
-/// predecoded slot table. Stops at the first unsupported op (memory,
-/// syscall, indirect branch, etc.), at a direct branch or jump
-/// (block-terminator), or after `MAX_BLOCK_INSTS` retired.
+/// Compile a basic block targeting [`BackendKind::ContigArena`].
+/// Equivalent to `compile_block_for(predecoded, start_pc,
+/// BackendKind::ContigArena)`. Kept as the default entry point so
+/// the existing call sites need no changes.
 pub fn compile_block(
     predecoded: &risky_core::Predecoded,
     start_pc: u64,
+) -> Option<CompiledBlock> {
+    compile_block_for(predecoded, start_pc, BackendKind::ContigArena)
+}
+
+/// Compile a basic block starting at `start_pc` by walking the
+/// predecoded slot table. Stops at the first unsupported op (syscall,
+/// indirect branch, etc.), at a direct branch or jump
+/// (block-terminator), or after `MAX_BLOCK_INSTS` retired.
+///
+/// The `backend` selects which helper-address table is embedded for
+/// memory/FP/atomic ops; compiled bytes are bound to that backend.
+pub fn compile_block_for(
+    predecoded: &risky_core::Predecoded,
+    start_pc: u64,
+    backend: BackendKind,
 ) -> Option<CompiledBlock> {
     // First scan: figure out the shape so we can pick the best codegen.
     let shape = classify(predecoded, start_pc)?;
     match shape {
         BlockShape::SelfLoop { body, branch, exit_pc, retire_per_iter } => {
-            Some(compile_self_loop(start_pc, body, branch, exit_pc, retire_per_iter))
+            Some(compile_self_loop(start_pc, body, branch, exit_pc, retire_per_iter, backend))
         }
-        BlockShape::Normal => compile_normal(predecoded, start_pc),
+        BlockShape::Normal => compile_normal(predecoded, start_pc, backend),
     }
 }
 
@@ -769,6 +832,7 @@ fn classify_emit(instr: &Instr) -> EmitOutcome {
 fn compile_normal(
     predecoded: &risky_core::Predecoded,
     start_pc: u64,
+    backend: BackendKind,
 ) -> Option<CompiledBlock> {
     let mut ops: Vec<(Instr, u64, u64)> = Vec::new();
     let mut retired: u32 = 0;
@@ -832,6 +896,7 @@ fn compile_normal(
     let mem = MemKind {
         has_loads: block_has_loads(ops.iter().map(|(i, _, _)| i)),
         has_stores: block_has_stores(ops.iter().map(|(i, _, _)| i)),
+        backend,
     };
 
     // M8.3.2 routing: any block ending in a recognized terminator
@@ -841,7 +906,7 @@ fn compile_normal(
     // Returns None on alloc failure or an op outside the IR subset,
     // in which case we fall through to the direct path below.
     if matches!(end, NormalEnd::Terminator) {
-        if let Some(compiled) = try_compile_via_ir(start_pc, pc, &ops, retired) {
+        if let Some(compiled) = try_compile_via_ir(start_pc, pc, &ops, retired, backend) {
             return Some(compiled);
         }
     }
@@ -858,8 +923,7 @@ fn compile_normal(
     let pin = pin_for_ops(
         &instrs,
         NORMAL_PIN_MIN_USES,
-        mem.has_loads,
-        mem.has_stores,
+        mem,
         /* pack_lrs = */ false,
     );
 
@@ -1016,9 +1080,10 @@ const PIN_PAIRS: [(Reg, Reg); 3] = [
 /// using `max(pin_pairs, 3)` whenever `has_mem` is true suffices.
 fn save_pairs(pin: &Pinning, mem: MemKind) -> usize {
     let pin_pairs = pin.hosts_used.len().div_ceil(2);
-    if mem.any() {
-        // Either region cache (LOAD or STORE) lives in x23-x28; always
-        // save all 3 pairs covering those slots.
+    // The inline fast-path region cache lives in x23-x28 — when in
+    // use it forces all 3 callee-save pairs to be saved. Backends
+    // without an inline fast path (SparsePages in M10.6) skip this.
+    if mem.any() && mem.use_inline_fastpath() {
         pin_pairs.max(3)
     } else {
         pin_pairs
@@ -1079,17 +1144,26 @@ fn emit_normal_prologue(e: &mut Emit, pin: &Pinning, mem: MemKind) {
     // has any store op. Loads in the same block also use this region
     // (the conservative single-region path). Used by emit_store_call's
     // and emit_load_call's inline probes.
-    if mem.has_stores {
-        e.ldr64(FAST_BASE_REG, ARENA_PTR, arena_fast_base_off());
-        e.ldr64(FAST_SIZE_REG, ARENA_PTR, arena_fast_size_off());
-        e.ldr64(FAST_HOST_PTR_REG, ARENA_PTR, arena_data_ptr_off());
-    } else if mem.has_loads {
-        // Loads-only block: cache the wider LOAD region (.rodata
-        // included) in x23/x24/x25 so even read-only-data loads hit
-        // the inline path. Pinning gets x26-x28 in this case.
-        e.ldr64(LOAD_BASE_REG, ARENA_PTR, arena_load_base_off());
-        e.ldr64(LOAD_SIZE_REG, ARENA_PTR, arena_load_size_off());
-        e.ldr64(LOAD_HOST_PTR_REG, ARENA_PTR, arena_load_host_ptr_off());
+    //
+    // M10.6: SparsePages skips the region cache — the inline fast
+    // path doesn't apply because SparsePages' memory is page-table-
+    // scattered. Every memory op goes through the helper. M10.6b
+    // adds an inline page-walk fast path; until then, the prologue
+    // for SparsePages just sets up callee-saves and the cpu/arena
+    // pointers.
+    if mem.use_inline_fastpath() {
+        if mem.has_stores {
+            e.ldr64(FAST_BASE_REG, ARENA_PTR, arena_fast_base_off());
+            e.ldr64(FAST_SIZE_REG, ARENA_PTR, arena_fast_size_off());
+            e.ldr64(FAST_HOST_PTR_REG, ARENA_PTR, arena_data_ptr_off());
+        } else if mem.has_loads {
+            // Loads-only block: cache the wider LOAD region (.rodata
+            // included) in x23/x24/x25 so even read-only-data loads hit
+            // the inline path. Pinning gets x26-x28 in this case.
+            e.ldr64(LOAD_BASE_REG, ARENA_PTR, arena_load_base_off());
+            e.ldr64(LOAD_SIZE_REG, ARENA_PTR, arena_load_size_off());
+            e.ldr64(LOAD_HOST_PTR_REG, ARENA_PTR, arena_load_host_ptr_off());
+        }
     }
 }
 
@@ -1232,19 +1306,20 @@ fn compile_self_loop(
     branch: BranchInfo,
     exit_pc: u64,
     retire_per_iter: u32,
+    backend: BackendKind,
 ) -> CompiledBlock {
     // Build pinning from the body + branch operands (rs1/rs2 of the
     // back-branch are also reads on every iter).
     let mut pin_ops: Vec<Instr> = body.iter().map(|(_, i, _)| *i).collect();
     pin_ops.push(synthetic_branch(branch));
     // Self-loop body never contains memory ops in M6 (classifier filters).
-    let no_mem = MemKind::default();
+    let no_mem = MemKind { has_loads: false, has_stores: false, backend };
     // Self-loop emits its body code once but executes it many times.
     // Packing two LRs onto one slot would require Spill/Reload code in
     // the body, but that code can't reset the slot to LR1 between
     // iterations — so we disable packing here and give each pinned LR
     // its own slot (M7-equivalent static pinning model).
-    let pin = pin_for_ops(&pin_ops, LOOP_PIN_MIN_USES, false, false, /* pack_lrs = */ false);
+    let pin = pin_for_ops(&pin_ops, LOOP_PIN_MIN_USES, no_mem, /* pack_lrs = */ false);
 
     let pairs = save_pairs(&pin, no_mem);
     let total: i16 = 32 + 16 * (pairs as i16);
@@ -1573,108 +1648,108 @@ fn try_emit(
         // ----- M10.2: A-extension. Each helper-call path mirrors the
         // load/store family — fault state goes through `fault_branches`,
         // result lands in `rd` via `emit_store_xreg`.
-        Instr::LrW { rd, rs1 } => { emit_lr_call(e, pin, op_idx, fault_branches, pc, rd, rs1, /*width_d=*/false); EmitOutcome::Straight }
-        Instr::LrD { rd, rs1 } => { emit_lr_call(e, pin, op_idx, fault_branches, pc, rd, rs1, /*width_d=*/true); EmitOutcome::Straight }
-        Instr::ScW { rd, rs1, rs2 } => { emit_sc_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, /*width_d=*/false); EmitOutcome::Straight }
-        Instr::ScD { rd, rs1, rs2 } => { emit_sc_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, /*width_d=*/true); EmitOutcome::Straight }
-        Instr::AmoSwapW { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_SWAP, false); EmitOutcome::Straight }
-        Instr::AmoAddW  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_ADD,  false); EmitOutcome::Straight }
-        Instr::AmoXorW  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_XOR,  false); EmitOutcome::Straight }
-        Instr::AmoAndW  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_AND,  false); EmitOutcome::Straight }
-        Instr::AmoOrW   { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_OR,   false); EmitOutcome::Straight }
-        Instr::AmoMinW  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MIN_S, false); EmitOutcome::Straight }
-        Instr::AmoMaxW  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MAX_S, false); EmitOutcome::Straight }
-        Instr::AmoMinuW { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MIN_U, false); EmitOutcome::Straight }
-        Instr::AmoMaxuW { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MAX_U, false); EmitOutcome::Straight }
-        Instr::AmoSwapD { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_SWAP, true); EmitOutcome::Straight }
-        Instr::AmoAddD  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_ADD,  true); EmitOutcome::Straight }
-        Instr::AmoXorD  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_XOR,  true); EmitOutcome::Straight }
-        Instr::AmoAndD  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_AND,  true); EmitOutcome::Straight }
-        Instr::AmoOrD   { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_OR,   true); EmitOutcome::Straight }
-        Instr::AmoMinD  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MIN_S, true); EmitOutcome::Straight }
-        Instr::AmoMaxD  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MAX_S, true); EmitOutcome::Straight }
-        Instr::AmoMinuD { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MIN_U, true); EmitOutcome::Straight }
-        Instr::AmoMaxuD { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MAX_U, true); EmitOutcome::Straight }
+        Instr::LrW { rd, rs1 } => { emit_lr_call(e, pin, op_idx, fault_branches, pc, rd, rs1, /*width_d=*/false, mem.backend); EmitOutcome::Straight }
+        Instr::LrD { rd, rs1 } => { emit_lr_call(e, pin, op_idx, fault_branches, pc, rd, rs1, /*width_d=*/true, mem.backend); EmitOutcome::Straight }
+        Instr::ScW { rd, rs1, rs2 } => { emit_sc_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, /*width_d=*/false, mem.backend); EmitOutcome::Straight }
+        Instr::ScD { rd, rs1, rs2 } => { emit_sc_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, /*width_d=*/true, mem.backend); EmitOutcome::Straight }
+        Instr::AmoSwapW { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_SWAP, false, mem.backend); EmitOutcome::Straight }
+        Instr::AmoAddW  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_ADD,  false, mem.backend); EmitOutcome::Straight }
+        Instr::AmoXorW  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_XOR,  false, mem.backend); EmitOutcome::Straight }
+        Instr::AmoAndW  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_AND,  false, mem.backend); EmitOutcome::Straight }
+        Instr::AmoOrW   { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_OR,   false, mem.backend); EmitOutcome::Straight }
+        Instr::AmoMinW  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MIN_S, false, mem.backend); EmitOutcome::Straight }
+        Instr::AmoMaxW  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MAX_S, false, mem.backend); EmitOutcome::Straight }
+        Instr::AmoMinuW { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MIN_U, false, mem.backend); EmitOutcome::Straight }
+        Instr::AmoMaxuW { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MAX_U, false, mem.backend); EmitOutcome::Straight }
+        Instr::AmoSwapD { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_SWAP, true, mem.backend); EmitOutcome::Straight }
+        Instr::AmoAddD  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_ADD,  true, mem.backend); EmitOutcome::Straight }
+        Instr::AmoXorD  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_XOR,  true, mem.backend); EmitOutcome::Straight }
+        Instr::AmoAndD  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_AND,  true, mem.backend); EmitOutcome::Straight }
+        Instr::AmoOrD   { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_OR,   true, mem.backend); EmitOutcome::Straight }
+        Instr::AmoMinD  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MIN_S, true, mem.backend); EmitOutcome::Straight }
+        Instr::AmoMaxD  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MAX_S, true, mem.backend); EmitOutcome::Straight }
+        Instr::AmoMinuD { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MIN_U, true, mem.backend); EmitOutcome::Straight }
+        Instr::AmoMaxuD { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MAX_U, true, mem.backend); EmitOutcome::Straight }
 
         // ----- M10.3 RV64F single-precision FP. All ops route through
         // the `jit_fp_step` dispatcher (see helpers.rs). Memory ops
         // need a fault check; pure FP ops don't.
-        Instr::Flw { rd, rs1, imm } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FLW, rd, rs1, 0, 0, imm, rs1, 0, true); EmitOutcome::Straight }
-        Instr::Fsw { rs1, rs2, imm } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FSW, 0, rs1, rs2, 0, imm, rs1, 0, true); EmitOutcome::Straight }
-        Instr::FaddS { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FADD_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FsubS { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FSUB_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FmulS { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FMUL_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FdivS { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FDIV_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FsqrtS { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FSQRT_S, rd, rs1, 0, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FminS { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FMIN_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FmaxS { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FMAX_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FsgnjS { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FSGNJ_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FsgnjnS { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FSGNJN_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FsgnjxS { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FSGNJX_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FmaddS { rd, rs1, rs2, rs3 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FMADD_S, rd, rs1, rs2, rs3, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FmsubS { rd, rs1, rs2, rs3 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FMSUB_S, rd, rs1, rs2, rs3, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FnmaddS { rd, rs1, rs2, rs3 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FNMADD_S, rd, rs1, rs2, rs3, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FnmsubS { rd, rs1, rs2, rs3 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FNMSUB_S, rd, rs1, rs2, rs3, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::Flw { rd, rs1, imm } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FLW, rd, rs1, 0, 0, imm, rs1, 0, true); EmitOutcome::Straight }
+        Instr::Fsw { rs1, rs2, imm } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSW, 0, rs1, rs2, 0, imm, rs1, 0, true); EmitOutcome::Straight }
+        Instr::FaddS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FADD_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FsubS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSUB_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FmulS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMUL_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FdivS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FDIV_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FsqrtS { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSQRT_S, rd, rs1, 0, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FminS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMIN_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FmaxS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMAX_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FsgnjS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSGNJ_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FsgnjnS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSGNJN_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FsgnjxS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSGNJX_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FmaddS { rd, rs1, rs2, rs3 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMADD_S, rd, rs1, rs2, rs3, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FmsubS { rd, rs1, rs2, rs3 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMSUB_S, rd, rs1, rs2, rs3, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FnmaddS { rd, rs1, rs2, rs3 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FNMADD_S, rd, rs1, rs2, rs3, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FnmsubS { rd, rs1, rs2, rs3 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FNMSUB_S, rd, rs1, rs2, rs3, 0, 0, 0, false); EmitOutcome::Straight }
         // F → int (writes x-reg rd).
-        Instr::FcvtWS { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_W_S, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
-        Instr::FcvtWuS { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_WU_S, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
-        Instr::FcvtLS { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_L_S, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
-        Instr::FcvtLuS { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_LU_S, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
+        Instr::FcvtWS { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_W_S, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
+        Instr::FcvtWuS { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_WU_S, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
+        Instr::FcvtLS { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_L_S, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
+        Instr::FcvtLuS { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_LU_S, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
         // int → F (reads x-reg rs1).
-        Instr::FcvtSW { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_S_W, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
-        Instr::FcvtSWu { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_S_WU, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
-        Instr::FcvtSL { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_S_L, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
-        Instr::FcvtSLu { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_S_LU, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
-        Instr::FmvXW { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FMV_X_W, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
-        Instr::FmvWX { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FMV_W_X, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
-        Instr::FeqS { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FEQ_S, rd, rs1, rs2, 0, 0, 0, rd, false); EmitOutcome::Straight }
-        Instr::FltS { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FLT_S, rd, rs1, rs2, 0, 0, 0, rd, false); EmitOutcome::Straight }
-        Instr::FleS { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FLE_S, rd, rs1, rs2, 0, 0, 0, rd, false); EmitOutcome::Straight }
-        Instr::FclassS { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FCLASS_S, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
+        Instr::FcvtSW { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_S_W, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
+        Instr::FcvtSWu { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_S_WU, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
+        Instr::FcvtSL { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_S_L, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
+        Instr::FcvtSLu { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_S_LU, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
+        Instr::FmvXW { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMV_X_W, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
+        Instr::FmvWX { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMV_W_X, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
+        Instr::FeqS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FEQ_S, rd, rs1, rs2, 0, 0, 0, rd, false); EmitOutcome::Straight }
+        Instr::FltS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FLT_S, rd, rs1, rs2, 0, 0, 0, rd, false); EmitOutcome::Straight }
+        Instr::FleS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FLE_S, rd, rs1, rs2, 0, 0, 0, rd, false); EmitOutcome::Straight }
+        Instr::FclassS { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCLASS_S, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
 
         // ----- M10.3 RV64D — wired now via the same dispatcher.
-        Instr::Fld { rd, rs1, imm } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FLD, rd, rs1, 0, 0, imm, rs1, 0, true); EmitOutcome::Straight }
-        Instr::Fsd { rs1, rs2, imm } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FSD, 0, rs1, rs2, 0, imm, rs1, 0, true); EmitOutcome::Straight }
-        Instr::FaddD { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FADD_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FsubD { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FSUB_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FmulD { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FMUL_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FdivD { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FDIV_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FsqrtD { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FSQRT_D, rd, rs1, 0, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FminD { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FMIN_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FmaxD { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FMAX_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FsgnjD { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FSGNJ_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FsgnjnD { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FSGNJN_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FsgnjxD { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FSGNJX_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FmaddD { rd, rs1, rs2, rs3 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FMADD_D, rd, rs1, rs2, rs3, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FmsubD { rd, rs1, rs2, rs3 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FMSUB_D, rd, rs1, rs2, rs3, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FnmaddD { rd, rs1, rs2, rs3 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FNMADD_D, rd, rs1, rs2, rs3, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FnmsubD { rd, rs1, rs2, rs3 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FNMSUB_D, rd, rs1, rs2, rs3, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FcvtWD { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_W_D, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
-        Instr::FcvtWuD { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_WU_D, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
-        Instr::FcvtLD { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_L_D, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
-        Instr::FcvtLuD { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_LU_D, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
-        Instr::FcvtDW { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_D_W, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
-        Instr::FcvtDWu { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_D_WU, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
-        Instr::FcvtDL { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_D_L, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
-        Instr::FcvtDLu { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_D_LU, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
-        Instr::FcvtSD { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_S_D, rd, rs1, 0, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FcvtDS { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_D_S, rd, rs1, 0, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FmvXD { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FMV_X_D, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
-        Instr::FmvDX { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FMV_D_X, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
-        Instr::FeqD { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FEQ_D, rd, rs1, rs2, 0, 0, 0, rd, false); EmitOutcome::Straight }
-        Instr::FltD { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FLT_D, rd, rs1, rs2, 0, 0, 0, rd, false); EmitOutcome::Straight }
-        Instr::FleD { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FLE_D, rd, rs1, rs2, 0, 0, 0, rd, false); EmitOutcome::Straight }
-        Instr::FclassD { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FCLASS_D, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
+        Instr::Fld { rd, rs1, imm } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FLD, rd, rs1, 0, 0, imm, rs1, 0, true); EmitOutcome::Straight }
+        Instr::Fsd { rs1, rs2, imm } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSD, 0, rs1, rs2, 0, imm, rs1, 0, true); EmitOutcome::Straight }
+        Instr::FaddD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FADD_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FsubD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSUB_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FmulD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMUL_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FdivD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FDIV_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FsqrtD { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSQRT_D, rd, rs1, 0, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FminD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMIN_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FmaxD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMAX_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FsgnjD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSGNJ_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FsgnjnD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSGNJN_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FsgnjxD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSGNJX_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FmaddD { rd, rs1, rs2, rs3 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMADD_D, rd, rs1, rs2, rs3, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FmsubD { rd, rs1, rs2, rs3 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMSUB_D, rd, rs1, rs2, rs3, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FnmaddD { rd, rs1, rs2, rs3 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FNMADD_D, rd, rs1, rs2, rs3, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FnmsubD { rd, rs1, rs2, rs3 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FNMSUB_D, rd, rs1, rs2, rs3, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FcvtWD { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_W_D, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
+        Instr::FcvtWuD { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_WU_D, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
+        Instr::FcvtLD { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_L_D, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
+        Instr::FcvtLuD { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_LU_D, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
+        Instr::FcvtDW { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_D_W, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
+        Instr::FcvtDWu { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_D_WU, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
+        Instr::FcvtDL { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_D_L, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
+        Instr::FcvtDLu { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_D_LU, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
+        Instr::FcvtSD { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_S_D, rd, rs1, 0, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FcvtDS { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_D_S, rd, rs1, 0, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FmvXD { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMV_X_D, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
+        Instr::FmvDX { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMV_D_X, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
+        Instr::FeqD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FEQ_D, rd, rs1, rs2, 0, 0, 0, rd, false); EmitOutcome::Straight }
+        Instr::FltD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FLT_D, rd, rs1, rs2, 0, 0, 0, rd, false); EmitOutcome::Straight }
+        Instr::FleD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FLE_D, rd, rs1, rs2, 0, 0, 0, rd, false); EmitOutcome::Straight }
+        Instr::FclassD { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCLASS_D, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
 
         // ----- M10.5 CSR + privileged-system. Reg-form CSRs read
         // rs1; all CSR ops write rd. MRET/SRET are terminators that
         // hand pc back to the runtime via STOP_NEXT_BLOCK.
-        Instr::Csrrw { rd, rs1, csr } => { emit_csr_call(e, pin, op_idx, pc, crate::helpers::COP_CSRRW, rd, rs1, csr, rs1); EmitOutcome::Straight }
-        Instr::Csrrs { rd, rs1, csr } => { emit_csr_call(e, pin, op_idx, pc, crate::helpers::COP_CSRRS, rd, rs1, csr, rs1); EmitOutcome::Straight }
-        Instr::Csrrc { rd, rs1, csr } => { emit_csr_call(e, pin, op_idx, pc, crate::helpers::COP_CSRRC, rd, rs1, csr, rs1); EmitOutcome::Straight }
-        Instr::Csrrwi { rd, uimm, csr } => { emit_csr_call(e, pin, op_idx, pc, crate::helpers::COP_CSRRWI, rd, uimm, csr, 0); EmitOutcome::Straight }
-        Instr::Csrrsi { rd, uimm, csr } => { emit_csr_call(e, pin, op_idx, pc, crate::helpers::COP_CSRRSI, rd, uimm, csr, 0); EmitOutcome::Straight }
-        Instr::Csrrci { rd, uimm, csr } => { emit_csr_call(e, pin, op_idx, pc, crate::helpers::COP_CSRRCI, rd, uimm, csr, 0); EmitOutcome::Straight }
+        Instr::Csrrw { rd, rs1, csr } => { emit_csr_call(e, pin, mem, op_idx, pc, crate::helpers::COP_CSRRW, rd, rs1, csr, rs1); EmitOutcome::Straight }
+        Instr::Csrrs { rd, rs1, csr } => { emit_csr_call(e, pin, mem, op_idx, pc, crate::helpers::COP_CSRRS, rd, rs1, csr, rs1); EmitOutcome::Straight }
+        Instr::Csrrc { rd, rs1, csr } => { emit_csr_call(e, pin, mem, op_idx, pc, crate::helpers::COP_CSRRC, rd, rs1, csr, rs1); EmitOutcome::Straight }
+        Instr::Csrrwi { rd, uimm, csr } => { emit_csr_call(e, pin, mem, op_idx, pc, crate::helpers::COP_CSRRWI, rd, uimm, csr, 0); EmitOutcome::Straight }
+        Instr::Csrrsi { rd, uimm, csr } => { emit_csr_call(e, pin, mem, op_idx, pc, crate::helpers::COP_CSRRSI, rd, uimm, csr, 0); EmitOutcome::Straight }
+        Instr::Csrrci { rd, uimm, csr } => { emit_csr_call(e, pin, mem, op_idx, pc, crate::helpers::COP_CSRRCI, rd, uimm, csr, 0); EmitOutcome::Straight }
 
         // Wfi is a single-hart no-op — no helper, no host emission
         // (`retired` is bumped by the outer loop regardless).
@@ -1744,10 +1819,10 @@ fn try_emit(
         Instr::Lbu { rd, rs1, imm } => emit_load_call(e, pin, mem, op_idx, fault_branches, pc, rd, rs1, imm, LoadKind::U8),
         Instr::Lhu { rd, rs1, imm } => emit_load_call(e, pin, mem, op_idx, fault_branches, pc, rd, rs1, imm, LoadKind::U16),
         Instr::Lwu { rd, rs1, imm } => emit_load_call(e, pin, mem, op_idx, fault_branches, pc, rd, rs1, imm, LoadKind::U32),
-        Instr::Sb { rs1, rs2, imm } => emit_store_call(e, pin, op_idx, fault_branches, pc, rs1, rs2, imm, StoreSize::B),
-        Instr::Sh { rs1, rs2, imm } => emit_store_call(e, pin, op_idx, fault_branches, pc, rs1, rs2, imm, StoreSize::H),
-        Instr::Sw { rs1, rs2, imm } => emit_store_call(e, pin, op_idx, fault_branches, pc, rs1, rs2, imm, StoreSize::W),
-        Instr::Sd { rs1, rs2, imm } => emit_store_call(e, pin, op_idx, fault_branches, pc, rs1, rs2, imm, StoreSize::D),
+        Instr::Sb { rs1, rs2, imm } => emit_store_call(e, pin, mem, op_idx, fault_branches, pc, rs1, rs2, imm, StoreSize::B),
+        Instr::Sh { rs1, rs2, imm } => emit_store_call(e, pin, mem, op_idx, fault_branches, pc, rs1, rs2, imm, StoreSize::H),
+        Instr::Sw { rs1, rs2, imm } => emit_store_call(e, pin, mem, op_idx, fault_branches, pc, rs1, rs2, imm, StoreSize::W),
+        Instr::Sd { rs1, rs2, imm } => emit_store_call(e, pin, mem, op_idx, fault_branches, pc, rs1, rs2, imm, StoreSize::D),
 
         // ----- Anything else → fall back to interpreter.
         _ => EmitOutcome::Unsupported,
@@ -1790,47 +1865,47 @@ fn emit_load_call(
     emit_load_xreg(e, pin, op_idx,T_RS1, rs1);
     emit_add_const(e, ADDR_REG, T_RS1, imm as u64);
 
-    // Pick which region cache to probe:
-    // - has_loads && !has_stores → LOAD region (wider, covers .rodata)
-    // - else → STORE/RW region (the M7 single-region path)
-    // The pinning helper agrees on which slots are used for which.
-    let (base_reg, size_reg, host_ptr_reg) = if mem.has_loads && !mem.has_stores {
-        (LOAD_BASE_REG, LOAD_SIZE_REG, LOAD_HOST_PTR_REG)
+    let helper_target = load_helper_addr(kind, mem.backend) as u64;
+    let inline_fp = mem.use_inline_fastpath();
+
+    let (to_slow, to_after) = if inline_fp {
+        // Pick which region cache to probe:
+        // - has_loads && !has_stores → LOAD region (wider, covers .rodata)
+        // - else → STORE/RW region (the M7 single-region path)
+        let (base_reg, size_reg, host_ptr_reg) = if mem.has_loads && !mem.has_stores {
+            (LOAD_BASE_REG, LOAD_SIZE_REG, LOAD_HOST_PTR_REG)
+        } else {
+            (FAST_BASE_REG, FAST_SIZE_REG, FAST_HOST_PTR_REG)
+        };
+        e.sub_reg(OFF_REG, ADDR_REG, base_reg);
+        e.cmp_reg(OFF_REG, size_reg);
+        let to_slow = e.pc();
+        e.b_cond(Cond::HS, 0); // patched once slow_path label is known
+
+        // Fast path: ldr T_RD, [host_ptr_reg, OFF_REG]
+        match kind {
+            LoadKind::I8  => e.ldrsb_rr(T_RD, host_ptr_reg, OFF_REG),
+            LoadKind::U8  => e.ldrb_rr(T_RD, host_ptr_reg, OFF_REG),
+            LoadKind::I16 => e.ldrsh_rr(T_RD, host_ptr_reg, OFF_REG),
+            LoadKind::U16 => e.ldrh_rr(T_RD, host_ptr_reg, OFF_REG),
+            LoadKind::I32 => e.ldrsw_rr(T_RD, host_ptr_reg, OFF_REG),
+            LoadKind::U32 => e.ldr32_rr(T_RD, host_ptr_reg, OFF_REG),
+            LoadKind::I64 => e.ldr64_rr(T_RD, host_ptr_reg, OFF_REG),
+        }
+        let to_after = e.pc();
+        e.b(0); // unconditional jump past slow path; patched below
+        (Some(to_slow), Some(to_after))
     } else {
-        (FAST_BASE_REG, FAST_SIZE_REG, FAST_HOST_PTR_REG)
+        (None, None)
     };
 
-    // Inline fast-path check.
-    e.sub_reg(OFF_REG, ADDR_REG, base_reg);
-    e.cmp_reg(OFF_REG, size_reg);
-    let to_slow = e.pc();
-    e.b_cond(Cond::HS, 0); // patched once slow_path label is known
-
-    // Fast path: ldr T_RD, [host_ptr_reg, OFF_REG]
-    match kind {
-        LoadKind::I8  => e.ldrsb_rr(T_RD, host_ptr_reg, OFF_REG),
-        LoadKind::U8  => e.ldrb_rr(T_RD, host_ptr_reg, OFF_REG),
-        LoadKind::I16 => e.ldrsh_rr(T_RD, host_ptr_reg, OFF_REG),
-        LoadKind::U16 => e.ldrh_rr(T_RD, host_ptr_reg, OFF_REG),
-        LoadKind::I32 => e.ldrsw_rr(T_RD, host_ptr_reg, OFF_REG),
-        LoadKind::U32 => e.ldr32_rr(T_RD, host_ptr_reg, OFF_REG),
-        LoadKind::I64 => e.ldr64_rr(T_RD, host_ptr_reg, OFF_REG),
-    }
-    let to_after = e.pc();
-    e.b(0); // unconditional jump past slow path; patched below
-
-    // Slow path: BLR helper. addr already in x2.
+    // Slow path (the only path for backends without an inline FP):
+    // BLR helper. addr already in x2.
     let slow_label = e.pc();
     e.mov_reg(Reg(0), CPU_BASE);   // x0 = cpu
     e.mov_reg(Reg(1), ARENA_PTR);  // x1 = arena
     e.mov_u64(Reg(3), pc);          // x3 = pc (for fault reporting)
-    let target = match kind {
-        LoadKind::I8 | LoadKind::U8 => crate::helpers::addr_load_u8(),
-        LoadKind::I16 | LoadKind::U16 => crate::helpers::addr_load_u16(),
-        LoadKind::I32 | LoadKind::U32 => crate::helpers::addr_load_u32(),
-        LoadKind::I64 => crate::helpers::addr_load_u64(),
-    };
-    emit_blr_const(e, target as u64);
+    emit_blr_const(e, helper_target);
     emit_fault_check(e, fault_branches);
     // Helper returned the value in x0 zero-extended; apply the same
     // extension the inline LDR variants do.
@@ -1845,16 +1920,47 @@ fn emit_load_call(
 
     // After label: store the loaded value into rd.
     let after_label = e.pc();
-    patch_b_cond(e, to_slow, slow_label, Cond::HS);
-    patch_b(e, to_after, after_label);
+    if let (Some(to_slow), Some(to_after)) = (to_slow, to_after) {
+        patch_b_cond(e, to_slow, slow_label, Cond::HS);
+        patch_b(e, to_after, after_label);
+    }
     emit_store_xreg(e, pin, op_idx,rd, T_RD);
     EmitOutcome::Straight
+}
+
+/// Look up the helper-call address for a load of `kind` on `backend`.
+fn load_helper_addr(kind: LoadKind, backend: BackendKind) -> usize {
+    match (backend, kind) {
+        (BackendKind::ContigArena, LoadKind::I8 | LoadKind::U8) => crate::helpers::addr_load_u8(),
+        (BackendKind::ContigArena, LoadKind::I16 | LoadKind::U16) => crate::helpers::addr_load_u16(),
+        (BackendKind::ContigArena, LoadKind::I32 | LoadKind::U32) => crate::helpers::addr_load_u32(),
+        (BackendKind::ContigArena, LoadKind::I64) => crate::helpers::addr_load_u64(),
+        (BackendKind::SparsePages, LoadKind::I8 | LoadKind::U8) => crate::helpers::addr_load_u8_sparse(),
+        (BackendKind::SparsePages, LoadKind::I16 | LoadKind::U16) => crate::helpers::addr_load_u16_sparse(),
+        (BackendKind::SparsePages, LoadKind::I32 | LoadKind::U32) => crate::helpers::addr_load_u32_sparse(),
+        (BackendKind::SparsePages, LoadKind::I64) => crate::helpers::addr_load_u64_sparse(),
+    }
+}
+
+/// Look up the helper-call address for a store of `size` on `backend`.
+fn store_helper_addr(size: StoreSize, backend: BackendKind) -> usize {
+    match (backend, size) {
+        (BackendKind::ContigArena, StoreSize::B) => crate::helpers::addr_store_u8(),
+        (BackendKind::ContigArena, StoreSize::H) => crate::helpers::addr_store_u16(),
+        (BackendKind::ContigArena, StoreSize::W) => crate::helpers::addr_store_u32(),
+        (BackendKind::ContigArena, StoreSize::D) => crate::helpers::addr_store_u64(),
+        (BackendKind::SparsePages, StoreSize::B) => crate::helpers::addr_store_u8_sparse(),
+        (BackendKind::SparsePages, StoreSize::H) => crate::helpers::addr_store_u16_sparse(),
+        (BackendKind::SparsePages, StoreSize::W) => crate::helpers::addr_store_u32_sparse(),
+        (BackendKind::SparsePages, StoreSize::D) => crate::helpers::addr_store_u64_sparse(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn emit_store_call(
     e: &mut Emit,
     pin: &Pinning,
+    mem: MemKind,
     op_idx: usize,
     fault_branches: &mut Vec<usize>,
     pc: u64,
@@ -1870,39 +1976,40 @@ fn emit_store_call(
     emit_load_xreg(e, pin, op_idx,T_RS1, rs1);
     emit_add_const(e, ADDR_REG, T_RS1, imm as u64);
 
-    // Inline fast-path check against cached fast region.
-    e.sub_reg(OFF_REG, ADDR_REG, FAST_BASE_REG);
-    e.cmp_reg(OFF_REG, FAST_SIZE_REG);
-    let to_slow = e.pc();
-    e.b_cond(Cond::HS, 0);
+    let helper_target = store_helper_addr(size, mem.backend) as u64;
+    let inline_fp = mem.use_inline_fastpath();
 
-    // Fast path: str x3, [FAST_HOST_PTR_REG, OFF_REG]
-    match size {
-        StoreSize::B => e.strb_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
-        StoreSize::H => e.strh_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
-        StoreSize::W => e.str32_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
-        StoreSize::D => e.str64_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
-    }
-    let to_after = e.pc();
-    e.b(0);
+    let (to_slow, to_after) = if inline_fp {
+        e.sub_reg(OFF_REG, ADDR_REG, FAST_BASE_REG);
+        e.cmp_reg(OFF_REG, FAST_SIZE_REG);
+        let to_slow = e.pc();
+        e.b_cond(Cond::HS, 0);
+        match size {
+            StoreSize::B => e.strb_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
+            StoreSize::H => e.strh_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
+            StoreSize::W => e.str32_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
+            StoreSize::D => e.str64_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
+        }
+        let to_after = e.pc();
+        e.b(0);
+        (Some(to_slow), Some(to_after))
+    } else {
+        (None, None)
+    };
 
     // Slow path: BLR helper. x2 (addr), x3 (val) already set.
     let slow_label = e.pc();
     e.mov_reg(Reg(0), CPU_BASE);
     e.mov_reg(Reg(1), ARENA_PTR);
     e.mov_u64(Reg(4), pc); // x4 = pc
-    let target = match size {
-        StoreSize::B => crate::helpers::addr_store_u8(),
-        StoreSize::H => crate::helpers::addr_store_u16(),
-        StoreSize::W => crate::helpers::addr_store_u32(),
-        StoreSize::D => crate::helpers::addr_store_u64(),
-    };
-    emit_blr_const(e, target as u64);
+    emit_blr_const(e, helper_target);
     emit_fault_check(e, fault_branches);
 
     let after_label = e.pc();
-    patch_b_cond(e, to_slow, slow_label, Cond::HS);
-    patch_b(e, to_after, after_label);
+    if let (Some(to_slow), Some(to_after)) = (to_slow, to_after) {
+        patch_b_cond(e, to_slow, slow_label, Cond::HS);
+        patch_b(e, to_after, after_label);
+    }
     EmitOutcome::Straight
 }
 
@@ -2373,15 +2480,17 @@ fn emit_lr_call(
     rd: u8,
     rs1: u8,
     width_d: bool,
+    backend: BackendKind,
 ) {
     emit_load_xreg(e, pin, op_idx, ADDR_REG, rs1);
     e.mov_reg(Reg(0), CPU_BASE);
     e.mov_reg(Reg(1), ARENA_PTR);
     e.mov_u64(Reg(3), pc);
-    let target = if width_d {
-        crate::helpers::addr_lr_d()
-    } else {
-        crate::helpers::addr_lr_w()
+    let target = match (backend, width_d) {
+        (BackendKind::ContigArena, false) => crate::helpers::addr_lr_w(),
+        (BackendKind::ContigArena, true) => crate::helpers::addr_lr_d(),
+        (BackendKind::SparsePages, false) => crate::helpers::addr_lr_w_sparse(),
+        (BackendKind::SparsePages, true) => crate::helpers::addr_lr_d_sparse(),
     };
     emit_blr_const(e, target as u64);
     emit_fault_check(e, fault_branches);
@@ -2400,16 +2509,18 @@ fn emit_sc_call(
     rs1: u8,
     rs2: u8,
     width_d: bool,
+    backend: BackendKind,
 ) {
     emit_load_xreg(e, pin, op_idx, ADDR_REG, rs1);
     emit_load_xreg(e, pin, op_idx, Reg(3), rs2);
     e.mov_reg(Reg(0), CPU_BASE);
     e.mov_reg(Reg(1), ARENA_PTR);
     e.mov_u64(Reg(4), pc);
-    let target = if width_d {
-        crate::helpers::addr_sc_d()
-    } else {
-        crate::helpers::addr_sc_w()
+    let target = match (backend, width_d) {
+        (BackendKind::ContigArena, false) => crate::helpers::addr_sc_w(),
+        (BackendKind::ContigArena, true) => crate::helpers::addr_sc_d(),
+        (BackendKind::SparsePages, false) => crate::helpers::addr_sc_w_sparse(),
+        (BackendKind::SparsePages, true) => crate::helpers::addr_sc_d_sparse(),
     };
     emit_blr_const(e, target as u64);
     emit_fault_check(e, fault_branches);
@@ -2429,6 +2540,7 @@ fn emit_amo_call(
     rs2: u8,
     op_id: u64,
     width_d: bool,
+    backend: BackendKind,
 ) {
     emit_load_xreg(e, pin, op_idx, ADDR_REG, rs1);
     emit_load_xreg(e, pin, op_idx, Reg(3), rs2);
@@ -2436,10 +2548,11 @@ fn emit_amo_call(
     e.mov_reg(Reg(1), ARENA_PTR);
     e.mov_u64(Reg(4), op_id);
     e.mov_u64(Reg(5), pc);
-    let target = if width_d {
-        crate::helpers::addr_amo_d()
-    } else {
-        crate::helpers::addr_amo_w()
+    let target = match (backend, width_d) {
+        (BackendKind::ContigArena, false) => crate::helpers::addr_amo_w(),
+        (BackendKind::ContigArena, true) => crate::helpers::addr_amo_d(),
+        (BackendKind::SparsePages, false) => crate::helpers::addr_amo_w_sparse(),
+        (BackendKind::SparsePages, true) => crate::helpers::addr_amo_d_sparse(),
     };
     emit_blr_const(e, target as u64);
     emit_fault_check(e, fault_branches);
@@ -2465,6 +2578,7 @@ fn emit_amo_call(
 fn emit_fp_call(
     e: &mut Emit,
     pin: &Pinning,
+    mem: MemKind,
     op_idx: usize,
     fault_branches: &mut Vec<usize>,
     pc: u64,
@@ -2490,7 +2604,11 @@ fn emit_fp_call(
     e.mov_u64(Reg(3), u64::from(regs));
     e.mov_u64(Reg(4), imm as u64);
     e.mov_u64(Reg(5), pc);
-    emit_blr_const(e, crate::helpers::addr_fp_step() as u64);
+    let target = match mem.backend {
+        BackendKind::ContigArena => crate::helpers::addr_fp_step(),
+        BackendKind::SparsePages => crate::helpers::addr_fp_step_sparse(),
+    };
+    emit_blr_const(e, target as u64);
     if needs_fault_check {
         emit_fault_check(e, fault_branches);
     }
@@ -2511,6 +2629,7 @@ fn emit_fp_call(
 fn emit_csr_call(
     e: &mut Emit,
     pin: &Pinning,
+    mem: MemKind,
     op_idx: usize,
     pc: u64,
     op_id: u32,
@@ -2531,7 +2650,11 @@ fn emit_csr_call(
     e.mov_u64(Reg(3), u64::from(regs));
     e.mov_u64(Reg(4), u64::from(csr));
     e.mov_u64(Reg(5), pc);
-    emit_blr_const(e, crate::helpers::addr_csr_step() as u64);
+    let target = match mem.backend {
+        BackendKind::ContigArena => crate::helpers::addr_csr_step(),
+        BackendKind::SparsePages => crate::helpers::addr_csr_step_sparse(),
+    };
+    emit_blr_const(e, target as u64);
     if rd != 0 {
         if let Some(host) = pin.host_for(op_idx, rd) {
             e.ldr64(host, CPU_BASE, xreg_off(rd));
@@ -2797,14 +2920,17 @@ fn ir_allocate_hosts(block: &ir::Block, mem: MemKind) -> Option<(Vec<Reg>, Vec<R
         last_use[v.idx()] = term_op;
     }
 
-    // Pool selection mirrors `pin_for_ops`:
-    //   - no memory ops:           x23..x28 (all six)
-    //   - loads only:              x26..x28 (load-region cache claims x23-x25)
-    //   - any store (incl. mixed): x23..x25 (store-region cache claims x26-x28)
-    let host_pool: Vec<Reg> = match (mem.has_loads, mem.has_stores) {
-        (false, false) => PIN_HOSTS_FULL.to_vec(),
-        (true, false) => vec![Reg(26), Reg(27), Reg(28)],
-        (_, true) => vec![Reg(23), Reg(24), Reg(25)],
+    // Pool selection mirrors `pin_for_ops`: with an inline fast
+    // path the region cache reserves 3 callee-saves; without it
+    // (SparsePages in M10.6), all 6 slots are pinning-available.
+    let host_pool: Vec<Reg> = if !mem.use_inline_fastpath() {
+        PIN_HOSTS_FULL.to_vec()
+    } else {
+        match (mem.has_loads, mem.has_stores) {
+            (false, false) => PIN_HOSTS_FULL.to_vec(),
+            (true, false) => vec![Reg(26), Reg(27), Reg(28)],
+            (_, true) => vec![Reg(23), Reg(24), Reg(25)],
+        }
     };
 
     let mut slot_expire: Vec<Option<usize>> = vec![None; host_pool.len()];
@@ -2837,7 +2963,7 @@ fn ir_allocate_hosts(block: &ir::Block, mem: MemKind) -> Option<(Vec<Reg>, Vec<R
 
 /// Scan an IR block for memory ops to produce a [`MemKind`] —
 /// drives prologue region-cache loads and host-pool partitioning.
-fn ir_mem_kind(block: &ir::Block) -> MemKind {
+fn ir_mem_kind(block: &ir::Block, backend: BackendKind) -> MemKind {
     let mut has_loads = false;
     let mut has_stores = false;
     for op in &block.ops {
@@ -2847,7 +2973,7 @@ fn ir_mem_kind(block: &ir::Block) -> MemKind {
             _ => {}
         }
     }
-    MemKind { has_loads, has_stores }
+    MemKind { has_loads, has_stores, backend }
 }
 
 /// Map IR's `LoadKind` to the codegen-side `LoadKind` (the two enums
@@ -2976,40 +3102,40 @@ fn emit_ir_load(
     // addr = base + imm in ADDR_REG.
     emit_add_const(e, ADDR_REG, base_host, imm as u64);
 
-    let (region_base, region_size, region_host_ptr) = if mem.has_loads && !mem.has_stores {
-        (LOAD_BASE_REG, LOAD_SIZE_REG, LOAD_HOST_PTR_REG)
+    let helper_target = load_helper_addr(kind, mem.backend) as u64;
+    let inline_fp = mem.use_inline_fastpath();
+
+    let (to_slow, to_after) = if inline_fp {
+        let (region_base, region_size, region_host_ptr) = if mem.has_loads && !mem.has_stores {
+            (LOAD_BASE_REG, LOAD_SIZE_REG, LOAD_HOST_PTR_REG)
+        } else {
+            (FAST_BASE_REG, FAST_SIZE_REG, FAST_HOST_PTR_REG)
+        };
+        e.sub_reg(OFF_REG, ADDR_REG, region_base);
+        e.cmp_reg(OFF_REG, region_size);
+        let to_slow = e.pc();
+        e.b_cond(Cond::HS, 0);
+        match kind {
+            LoadKind::I8 => e.ldrsb_rr(T_RD, region_host_ptr, OFF_REG),
+            LoadKind::U8 => e.ldrb_rr(T_RD, region_host_ptr, OFF_REG),
+            LoadKind::I16 => e.ldrsh_rr(T_RD, region_host_ptr, OFF_REG),
+            LoadKind::U16 => e.ldrh_rr(T_RD, region_host_ptr, OFF_REG),
+            LoadKind::I32 => e.ldrsw_rr(T_RD, region_host_ptr, OFF_REG),
+            LoadKind::U32 => e.ldr32_rr(T_RD, region_host_ptr, OFF_REG),
+            LoadKind::I64 => e.ldr64_rr(T_RD, region_host_ptr, OFF_REG),
+        }
+        let to_after = e.pc();
+        e.b(0);
+        (Some(to_slow), Some(to_after))
     } else {
-        (FAST_BASE_REG, FAST_SIZE_REG, FAST_HOST_PTR_REG)
+        (None, None)
     };
-
-    e.sub_reg(OFF_REG, ADDR_REG, region_base);
-    e.cmp_reg(OFF_REG, region_size);
-    let to_slow = e.pc();
-    e.b_cond(Cond::HS, 0);
-
-    match kind {
-        LoadKind::I8 => e.ldrsb_rr(T_RD, region_host_ptr, OFF_REG),
-        LoadKind::U8 => e.ldrb_rr(T_RD, region_host_ptr, OFF_REG),
-        LoadKind::I16 => e.ldrsh_rr(T_RD, region_host_ptr, OFF_REG),
-        LoadKind::U16 => e.ldrh_rr(T_RD, region_host_ptr, OFF_REG),
-        LoadKind::I32 => e.ldrsw_rr(T_RD, region_host_ptr, OFF_REG),
-        LoadKind::U32 => e.ldr32_rr(T_RD, region_host_ptr, OFF_REG),
-        LoadKind::I64 => e.ldr64_rr(T_RD, region_host_ptr, OFF_REG),
-    }
-    let to_after = e.pc();
-    e.b(0);
 
     let slow_label = e.pc();
     e.mov_reg(Reg(0), CPU_BASE);
     e.mov_reg(Reg(1), ARENA_PTR);
     e.mov_u64(Reg(3), pc);
-    let target = match kind {
-        LoadKind::I8 | LoadKind::U8 => crate::helpers::addr_load_u8(),
-        LoadKind::I16 | LoadKind::U16 => crate::helpers::addr_load_u16(),
-        LoadKind::I32 | LoadKind::U32 => crate::helpers::addr_load_u32(),
-        LoadKind::I64 => crate::helpers::addr_load_u64(),
-    };
-    emit_blr_const(e, target as u64);
+    emit_blr_const(e, helper_target);
     emit_fault_check(e, fault_branches);
     match kind {
         LoadKind::I8 => emit_sxtb(e, T_RD, Reg(0)),
@@ -3021,8 +3147,10 @@ fn emit_ir_load(
     }
 
     let after_label = e.pc();
-    patch_b_cond(e, to_slow, slow_label, Cond::HS);
-    patch_b(e, to_after, after_label);
+    if let (Some(to_slow), Some(to_after)) = (to_slow, to_after) {
+        patch_b_cond(e, to_slow, slow_label, Cond::HS);
+        patch_b(e, to_after, after_label);
+    }
 
     // Stash the loaded value into the SSA value's host slot. For
     // larger blocks the linear-scan allocator may reuse the slot for
@@ -3047,41 +3175,39 @@ fn emit_ir_store(
     e.mov_reg(Reg(3), val_host);
     emit_add_const(e, ADDR_REG, base_host, imm as u64);
 
-    // Stores always probe the RW (store) region; mixed-load blocks
-    // share that single region cache. Loads-only blocks use the
-    // wider load region, but they don't reach this function.
-    let _ = mem;
+    let helper_target = store_helper_addr(size, mem.backend) as u64;
+    let inline_fp = mem.use_inline_fastpath();
 
-    e.sub_reg(OFF_REG, ADDR_REG, FAST_BASE_REG);
-    e.cmp_reg(OFF_REG, FAST_SIZE_REG);
-    let to_slow = e.pc();
-    e.b_cond(Cond::HS, 0);
-
-    match size {
-        StoreSize::B => e.strb_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
-        StoreSize::H => e.strh_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
-        StoreSize::W => e.str32_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
-        StoreSize::D => e.str64_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
-    }
-    let to_after = e.pc();
-    e.b(0);
+    let (to_slow, to_after) = if inline_fp {
+        e.sub_reg(OFF_REG, ADDR_REG, FAST_BASE_REG);
+        e.cmp_reg(OFF_REG, FAST_SIZE_REG);
+        let to_slow = e.pc();
+        e.b_cond(Cond::HS, 0);
+        match size {
+            StoreSize::B => e.strb_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
+            StoreSize::H => e.strh_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
+            StoreSize::W => e.str32_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
+            StoreSize::D => e.str64_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
+        }
+        let to_after = e.pc();
+        e.b(0);
+        (Some(to_slow), Some(to_after))
+    } else {
+        (None, None)
+    };
 
     let slow_label = e.pc();
     e.mov_reg(Reg(0), CPU_BASE);
     e.mov_reg(Reg(1), ARENA_PTR);
     e.mov_u64(Reg(4), pc);
-    let target = match size {
-        StoreSize::B => crate::helpers::addr_store_u8(),
-        StoreSize::H => crate::helpers::addr_store_u16(),
-        StoreSize::W => crate::helpers::addr_store_u32(),
-        StoreSize::D => crate::helpers::addr_store_u64(),
-    };
-    emit_blr_const(e, target as u64);
+    emit_blr_const(e, helper_target);
     emit_fault_check(e, fault_branches);
 
     let after_label = e.pc();
-    patch_b_cond(e, to_slow, slow_label, Cond::HS);
-    patch_b(e, to_after, after_label);
+    if let (Some(to_slow), Some(to_after)) = (to_slow, to_after) {
+        patch_b_cond(e, to_slow, slow_label, Cond::HS);
+        patch_b(e, to_after, after_label);
+    }
 }
 
 /// Bridge from `compile_normal`'s parsed `ops` list to the IR
@@ -3094,6 +3220,7 @@ fn try_compile_via_ir(
     end_pc: u64,
     ops: &[(Instr, u64, u64)],
     instr_count: u32,
+    backend: BackendKind,
 ) -> Option<CompiledBlock> {
     let (term_instr, term_pc, term_length) = *ops.last()?;
 
@@ -3177,7 +3304,7 @@ fn try_compile_via_ir(
     // placeholders and any other dead values exposed by CSE.
     crate::cse::run(&mut block);
     crate::dce::run(&mut block);
-    compile_ir(&block)
+    compile_ir_for(&block, backend)
 }
 
 /// Compile an IR block to AArch64. Returns `None` if the value-to-
@@ -3188,7 +3315,11 @@ fn try_compile_via_ir(
 /// link-pool layout as `compile_normal`, so cache lookups and block
 /// linking treat IR-compiled and direct-compiled blocks identically.
 pub fn compile_ir(block: &ir::Block) -> Option<CompiledBlock> {
-    let mem = ir_mem_kind(block);
+    compile_ir_for(block, BackendKind::ContigArena)
+}
+
+pub fn compile_ir_for(block: &ir::Block, backend: BackendKind) -> Option<CompiledBlock> {
+    let mem = ir_mem_kind(block, backend);
     let (value_to_host, hosts_used) = ir_allocate_hosts(block, mem)?;
 
     // Build the Pinning the prologue/epilogue/linking-exit helpers

@@ -37,9 +37,13 @@ use std::sync::{Arc, RwLock};
 /// Held in the cache via `Arc<JitEntry>` so multiple Runtimes (and
 /// post-snapshot replays) can dispatch the same block.
 pub(crate) struct JitEntry {
-    /// Pointer to the start of native code. Stable for the lifetime of
-    /// `mem` (we never relocate after writing).
-    pub(crate) entry: extern "C" fn(*mut Cpu64, *mut ContigArena) -> u64,
+    /// Raw entry-point address. Stored as `usize` so the same cache
+    /// works for any memory-backend type — the dispatch site
+    /// transmutes to `extern "C" fn(*mut Cpu64, *mut M) -> u64`
+    /// for the active backend. Calling-convention is identical
+    /// across backends (the 2nd arg is just a pointer), so the
+    /// transmute is sound.
+    pub(crate) entry: usize,
     /// Owns the executable mapping; dropping it unmaps. Also the
     /// patching surface for block-linking pool entries.
     pub(crate) mem: risky_jit::ExecMem,
@@ -151,6 +155,7 @@ impl JitBlockCache {
         &self,
         predecoded: &Predecoded,
         pc: u64,
+        backend: risky_jit::BackendKind,
     ) -> Option<Arc<JitEntry>> {
         // Fast path: read lock + lookup.
         if let Some(slot) = self.state.read().expect("jit cache poisoned").blocks.get(&pc) {
@@ -158,7 +163,7 @@ impl JitBlockCache {
         }
         // Slow path: compile outside the lock, then insert + patch
         // links under the writer side.
-        let entry = compile_one(predecoded, pc).map(Arc::new);
+        let entry = compile_one(predecoded, pc, backend).map(Arc::new);
         let mut state = self.state.write().expect("jit cache poisoned");
         // Race-safe insert: another thread may have inserted already.
         if let Some(existing) = state.blocks.get(&pc) {
@@ -195,12 +200,8 @@ impl JitBlockCache {
 
 /// Patch a single block's pool entry to point at `target_entry`.
 /// Wrapped here so call sites stay readable.
-fn patch_pool(
-    source: &Arc<JitEntry>,
-    pool_offset: usize,
-    target_entry: extern "C" fn(*mut Cpu64, *mut ContigArena) -> u64,
-) {
-    let target_addr = target_entry as usize as u64;
+fn patch_pool(source: &Arc<JitEntry>, pool_offset: usize, target_entry: usize) {
+    let target_addr = target_entry as u64;
     // SAFETY: `pool_offset` came from the block's own `link_sites`
     // and was emitted 8-byte aligned by codegen; the mapping is
     // alive as long as `source` Arc keeps it.
@@ -209,17 +210,23 @@ fn patch_pool(
     }
 }
 
-fn compile_one(predecoded: &Predecoded, pc: u64) -> Option<JitEntry> {
-    let block = risky_jit::compile_block(predecoded, pc)?;
+fn compile_one(
+    predecoded: &Predecoded,
+    pc: u64,
+    backend: risky_jit::BackendKind,
+) -> Option<JitEntry> {
+    let block = risky_jit::compile_block_for(predecoded, pc, backend)?;
     let mut mem = risky_jit::ExecMem::alloc(block.bytes.len()).ok()?;
     mem.write(&block.bytes);
     mem.finalize();
     // SAFETY: codegen emits valid AArch64 with the documented
     // two-arg `extern "C"` shape; the entry point is at offset 0.
+    // We store the raw address — the dispatch site transmutes to
+    // the backend-specific fn pointer type at call time.
     let entry: extern "C" fn(*mut Cpu64, *mut ContigArena) -> u64 =
         unsafe { mem.as_fn() };
     Some(JitEntry {
-        entry,
+        entry: entry as usize,
         mem,
         link_sites: block.link_sites,
         instr_count: block.instr_count,

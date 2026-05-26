@@ -30,7 +30,7 @@
 
 use risky_core::decode::Instr;
 use risky_core::{Cpu64, GuestMemory, MemFault, Reservation, StepOutcome, Trap, step_with_instr};
-use risky_memory::ContigArena;
+use risky_memory::{ContigArena, SparsePages};
 
 fn load_trap(pc: u64, addr: u64, fault: MemFault) -> Trap {
     match fault {
@@ -53,144 +53,112 @@ unsafe fn record_fault(cpu: *mut Cpu64, trap: Trap) {
     cpu.pending_trap = Some(trap);
 }
 
-// ---- Loads.
+// ---- Loads / stores. Bodies are generic over the memory backend
+// via `M: GuestMemory`; per-backend `extern "C"` wrappers below
+// give the JIT a stable function pointer to call with a specific
+// pointer type.
 //
 // # Safety
 //
-// All load helpers require: `cpu` and `arena` point to live,
-// exclusively-owned `Cpu64`/`ContigArena` instances for the duration of
-// the call. The risky runtime upholds this by holding `&mut self` across
-// the JIT block invocation; raw pointers passed to the JIT are derived
-// from that exclusive borrow.
+// All load/store helpers require: `cpu` and `arena` point to live,
+// exclusively-owned `Cpu64`/`M` instances for the duration of the
+// call. The risky runtime upholds this by holding `&mut self` across
+// the JIT block invocation; raw pointers passed to the JIT are
+// derived from that exclusive borrow.
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn jit_load_u8(
-    cpu: *mut Cpu64,
-    arena: *const ContigArena,
-    addr: u64,
-    pc: u64,
-) -> u64 {
+#[inline]
+unsafe fn load_u8_impl<M: GuestMemory>(cpu: *mut Cpu64, arena: *const M, addr: u64, pc: u64) -> u64 {
     let a = unsafe { &*arena };
     match a.read_u8(addr) {
         Ok(v) => u64::from(v),
-        Err(f) => {
-            unsafe { record_fault(cpu, load_trap(pc, addr, f)) };
-            0
-        }
+        Err(f) => { unsafe { record_fault(cpu, load_trap(pc, addr, f)) }; 0 }
     }
 }
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn jit_load_u16(
-    cpu: *mut Cpu64,
-    arena: *const ContigArena,
-    addr: u64,
-    pc: u64,
-) -> u64 {
+#[inline]
+unsafe fn load_u16_impl<M: GuestMemory>(cpu: *mut Cpu64, arena: *const M, addr: u64, pc: u64) -> u64 {
     let a = unsafe { &*arena };
     match a.read_u16(addr) {
         Ok(v) => u64::from(v),
-        Err(f) => {
-            unsafe { record_fault(cpu, load_trap(pc, addr, f)) };
-            0
-        }
+        Err(f) => { unsafe { record_fault(cpu, load_trap(pc, addr, f)) }; 0 }
     }
 }
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn jit_load_u32(
-    cpu: *mut Cpu64,
-    arena: *const ContigArena,
-    addr: u64,
-    pc: u64,
-) -> u64 {
+#[inline]
+unsafe fn load_u32_impl<M: GuestMemory>(cpu: *mut Cpu64, arena: *const M, addr: u64, pc: u64) -> u64 {
     let a = unsafe { &*arena };
     match a.read_u32(addr) {
         Ok(v) => u64::from(v),
-        Err(f) => {
-            unsafe { record_fault(cpu, load_trap(pc, addr, f)) };
-            0
-        }
+        Err(f) => { unsafe { record_fault(cpu, load_trap(pc, addr, f)) }; 0 }
     }
 }
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn jit_load_u64(
-    cpu: *mut Cpu64,
-    arena: *const ContigArena,
-    addr: u64,
-    pc: u64,
-) -> u64 {
+#[inline]
+unsafe fn load_u64_impl<M: GuestMemory>(cpu: *mut Cpu64, arena: *const M, addr: u64, pc: u64) -> u64 {
     let a = unsafe { &*arena };
     match a.read_u64(addr) {
         Ok(v) => v,
-        Err(f) => {
-            unsafe { record_fault(cpu, load_trap(pc, addr, f)) };
-            0
-        }
+        Err(f) => { unsafe { record_fault(cpu, load_trap(pc, addr, f)) }; 0 }
     }
 }
 
-// ---- Stores. Return value unused — fault state is in cpu.jit_fault.
-//
-// # Safety
-//
-// As for the load helpers; additionally requires that `arena` be
-// uniquely accessed (no other `&` or `&mut` to the same memory).
+#[inline]
+unsafe fn store_u8_impl<M: GuestMemory>(cpu: *mut Cpu64, arena: *mut M, addr: u64, val: u64, pc: u64) -> u64 {
+    let a = unsafe { &mut *arena };
+    if let Err(f) = a.write_u8(addr, val as u8) { unsafe { record_fault(cpu, store_trap(pc, addr, f)) }; }
+    0
+}
+#[inline]
+unsafe fn store_u16_impl<M: GuestMemory>(cpu: *mut Cpu64, arena: *mut M, addr: u64, val: u64, pc: u64) -> u64 {
+    let a = unsafe { &mut *arena };
+    if let Err(f) = a.write_u16(addr, val as u16) { unsafe { record_fault(cpu, store_trap(pc, addr, f)) }; }
+    0
+}
+#[inline]
+unsafe fn store_u32_impl<M: GuestMemory>(cpu: *mut Cpu64, arena: *mut M, addr: u64, val: u64, pc: u64) -> u64 {
+    let a = unsafe { &mut *arena };
+    if let Err(f) = a.write_u32(addr, val as u32) { unsafe { record_fault(cpu, store_trap(pc, addr, f)) }; }
+    0
+}
+#[inline]
+unsafe fn store_u64_impl<M: GuestMemory>(cpu: *mut Cpu64, arena: *mut M, addr: u64, val: u64, pc: u64) -> u64 {
+    let a = unsafe { &mut *arena };
+    if let Err(f) = a.write_u64(addr, val) { unsafe { record_fault(cpu, store_trap(pc, addr, f)) }; }
+    0
+}
 
+// ContigArena extern wrappers.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn jit_store_u8(
-    cpu: *mut Cpu64,
-    arena: *mut ContigArena,
-    addr: u64,
-    val: u64,
-    pc: u64,
-) -> u64 {
-    let a = unsafe { &mut *arena };
-    if let Err(f) = a.write_u8(addr, val as u8) {
-        unsafe { record_fault(cpu, store_trap(pc, addr, f)) };
-    }
-    0
-}
+pub unsafe extern "C" fn jit_load_u8(cpu: *mut Cpu64, arena: *const ContigArena, addr: u64, pc: u64) -> u64 { unsafe { load_u8_impl(cpu, arena, addr, pc) } }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn jit_store_u16(
-    cpu: *mut Cpu64,
-    arena: *mut ContigArena,
-    addr: u64,
-    val: u64,
-    pc: u64,
-) -> u64 {
-    let a = unsafe { &mut *arena };
-    if let Err(f) = a.write_u16(addr, val as u16) {
-        unsafe { record_fault(cpu, store_trap(pc, addr, f)) };
-    }
-    0
-}
+pub unsafe extern "C" fn jit_load_u16(cpu: *mut Cpu64, arena: *const ContigArena, addr: u64, pc: u64) -> u64 { unsafe { load_u16_impl(cpu, arena, addr, pc) } }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn jit_store_u32(
-    cpu: *mut Cpu64,
-    arena: *mut ContigArena,
-    addr: u64,
-    val: u64,
-    pc: u64,
-) -> u64 {
-    let a = unsafe { &mut *arena };
-    if let Err(f) = a.write_u32(addr, val as u32) {
-        unsafe { record_fault(cpu, store_trap(pc, addr, f)) };
-    }
-    0
-}
+pub unsafe extern "C" fn jit_load_u32(cpu: *mut Cpu64, arena: *const ContigArena, addr: u64, pc: u64) -> u64 { unsafe { load_u32_impl(cpu, arena, addr, pc) } }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn jit_store_u64(
-    cpu: *mut Cpu64,
-    arena: *mut ContigArena,
-    addr: u64,
-    val: u64,
-    pc: u64,
-) -> u64 {
-    let a = unsafe { &mut *arena };
-    if let Err(f) = a.write_u64(addr, val) {
-        unsafe { record_fault(cpu, store_trap(pc, addr, f)) };
-    }
-    0
-}
+pub unsafe extern "C" fn jit_load_u64(cpu: *mut Cpu64, arena: *const ContigArena, addr: u64, pc: u64) -> u64 { unsafe { load_u64_impl(cpu, arena, addr, pc) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_store_u8(cpu: *mut Cpu64, arena: *mut ContigArena, addr: u64, val: u64, pc: u64) -> u64 { unsafe { store_u8_impl(cpu, arena, addr, val, pc) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_store_u16(cpu: *mut Cpu64, arena: *mut ContigArena, addr: u64, val: u64, pc: u64) -> u64 { unsafe { store_u16_impl(cpu, arena, addr, val, pc) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_store_u32(cpu: *mut Cpu64, arena: *mut ContigArena, addr: u64, val: u64, pc: u64) -> u64 { unsafe { store_u32_impl(cpu, arena, addr, val, pc) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_store_u64(cpu: *mut Cpu64, arena: *mut ContigArena, addr: u64, val: u64, pc: u64) -> u64 { unsafe { store_u64_impl(cpu, arena, addr, val, pc) } }
+
+// SparsePages extern wrappers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_load_u8_sparse(cpu: *mut Cpu64, arena: *const SparsePages, addr: u64, pc: u64) -> u64 { unsafe { load_u8_impl(cpu, arena, addr, pc) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_load_u16_sparse(cpu: *mut Cpu64, arena: *const SparsePages, addr: u64, pc: u64) -> u64 { unsafe { load_u16_impl(cpu, arena, addr, pc) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_load_u32_sparse(cpu: *mut Cpu64, arena: *const SparsePages, addr: u64, pc: u64) -> u64 { unsafe { load_u32_impl(cpu, arena, addr, pc) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_load_u64_sparse(cpu: *mut Cpu64, arena: *const SparsePages, addr: u64, pc: u64) -> u64 { unsafe { load_u64_impl(cpu, arena, addr, pc) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_store_u8_sparse(cpu: *mut Cpu64, arena: *mut SparsePages, addr: u64, val: u64, pc: u64) -> u64 { unsafe { store_u8_impl(cpu, arena, addr, val, pc) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_store_u16_sparse(cpu: *mut Cpu64, arena: *mut SparsePages, addr: u64, val: u64, pc: u64) -> u64 { unsafe { store_u16_impl(cpu, arena, addr, val, pc) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_store_u32_sparse(cpu: *mut Cpu64, arena: *mut SparsePages, addr: u64, val: u64, pc: u64) -> u64 { unsafe { store_u32_impl(cpu, arena, addr, val, pc) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_store_u64_sparse(cpu: *mut Cpu64, arena: *mut SparsePages, addr: u64, val: u64, pc: u64) -> u64 { unsafe { store_u64_impl(cpu, arena, addr, val, pc) } }
 
 // ---- Helper address table — JIT codegen uses these to materialize
 // function pointers for BLR calls.
@@ -203,6 +171,17 @@ pub fn addr_store_u8()  -> usize { jit_store_u8  as usize }
 pub fn addr_store_u16() -> usize { jit_store_u16 as usize }
 pub fn addr_store_u32() -> usize { jit_store_u32 as usize }
 pub fn addr_store_u64() -> usize { jit_store_u64 as usize }
+
+// SparsePages variants. The runtime selects between these and the
+// ContigArena ones via `BackendKind` at JIT-compile time.
+pub fn addr_load_u8_sparse()  -> usize { jit_load_u8_sparse  as usize }
+pub fn addr_load_u16_sparse() -> usize { jit_load_u16_sparse as usize }
+pub fn addr_load_u32_sparse() -> usize { jit_load_u32_sparse as usize }
+pub fn addr_load_u64_sparse() -> usize { jit_load_u64_sparse as usize }
+pub fn addr_store_u8_sparse()  -> usize { jit_store_u8_sparse  as usize }
+pub fn addr_store_u16_sparse() -> usize { jit_store_u16_sparse as usize }
+pub fn addr_store_u32_sparse() -> usize { jit_store_u32_sparse as usize }
+pub fn addr_store_u64_sparse() -> usize { jit_store_u64_sparse as usize }
 
 // ---- A-extension helpers (M10.2).
 //
@@ -221,13 +200,8 @@ pub fn addr_store_u64() -> usize { jit_store_u64 as usize }
 //
 // Load and record reservation. Fault on misaligned addr.
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn jit_lr_w(
-    cpu: *mut Cpu64,
-    arena: *const ContigArena,
-    addr: u64,
-    pc: u64,
-) -> u64 {
+#[inline]
+unsafe fn lr_w_impl<M: GuestMemory>(cpu: *mut Cpu64, arena: *const M, addr: u64, pc: u64) -> u64 {
     if addr & 0x3 != 0 {
         unsafe { record_fault(cpu, Trap::MisalignedLoad { pc, addr }) };
         return 0;
@@ -238,20 +212,12 @@ pub unsafe extern "C" fn jit_lr_w(
             unsafe { (*cpu).reservation = Some(Reservation { addr, size: 4 }) };
             v as i32 as i64 as u64
         }
-        Err(f) => {
-            unsafe { record_fault(cpu, load_trap(pc, addr, f)) };
-            0
-        }
+        Err(f) => { unsafe { record_fault(cpu, load_trap(pc, addr, f)) }; 0 }
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn jit_lr_d(
-    cpu: *mut Cpu64,
-    arena: *const ContigArena,
-    addr: u64,
-    pc: u64,
-) -> u64 {
+#[inline]
+unsafe fn lr_d_impl<M: GuestMemory>(cpu: *mut Cpu64, arena: *const M, addr: u64, pc: u64) -> u64 {
     if addr & 0x7 != 0 {
         unsafe { record_fault(cpu, Trap::MisalignedLoad { pc, addr }) };
         return 0;
@@ -262,26 +228,26 @@ pub unsafe extern "C" fn jit_lr_d(
             unsafe { (*cpu).reservation = Some(Reservation { addr, size: 8 }) };
             v
         }
-        Err(f) => {
-            unsafe { record_fault(cpu, load_trap(pc, addr, f)) };
-            0
-        }
+        Err(f) => { unsafe { record_fault(cpu, load_trap(pc, addr, f)) }; 0 }
     }
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_lr_w(cpu: *mut Cpu64, arena: *const ContigArena, addr: u64, pc: u64) -> u64 { unsafe { lr_w_impl(cpu, arena, addr, pc) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_lr_d(cpu: *mut Cpu64, arena: *const ContigArena, addr: u64, pc: u64) -> u64 { unsafe { lr_d_impl(cpu, arena, addr, pc) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_lr_w_sparse(cpu: *mut Cpu64, arena: *const SparsePages, addr: u64, pc: u64) -> u64 { unsafe { lr_w_impl(cpu, arena, addr, pc) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_lr_d_sparse(cpu: *mut Cpu64, arena: *const SparsePages, addr: u64, pc: u64) -> u64 { unsafe { lr_d_impl(cpu, arena, addr, pc) } }
 
 // ## SC.W / SC.D
 //
 // Conditional store. Returns 0 on success, 1 on failure. The
 // reservation is cleared either way.
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn jit_sc_w(
-    cpu: *mut Cpu64,
-    arena: *mut ContigArena,
-    addr: u64,
-    val: u64,
-    pc: u64,
-) -> u64 {
+#[inline]
+unsafe fn sc_w_impl<M: GuestMemory>(cpu: *mut Cpu64, arena: *mut M, addr: u64, val: u64, pc: u64) -> u64 {
     if addr & 0x3 != 0 {
         unsafe { record_fault(cpu, Trap::MisalignedStore { pc, addr }) };
         return 1;
@@ -289,9 +255,7 @@ pub unsafe extern "C" fn jit_sc_w(
     let cpu_ref = unsafe { &mut *cpu };
     let valid = matches!(cpu_ref.reservation, Some(r) if r.addr == addr && r.size == 4);
     cpu_ref.reservation = None;
-    if !valid {
-        return 1;
-    }
+    if !valid { return 1; }
     let a = unsafe { &mut *arena };
     if let Err(f) = a.write_u32(addr, val as u32) {
         unsafe { record_fault(cpu, store_trap(pc, addr, f)) };
@@ -300,14 +264,8 @@ pub unsafe extern "C" fn jit_sc_w(
     0
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn jit_sc_d(
-    cpu: *mut Cpu64,
-    arena: *mut ContigArena,
-    addr: u64,
-    val: u64,
-    pc: u64,
-) -> u64 {
+#[inline]
+unsafe fn sc_d_impl<M: GuestMemory>(cpu: *mut Cpu64, arena: *mut M, addr: u64, val: u64, pc: u64) -> u64 {
     if addr & 0x7 != 0 {
         unsafe { record_fault(cpu, Trap::MisalignedStore { pc, addr }) };
         return 1;
@@ -315,9 +273,7 @@ pub unsafe extern "C" fn jit_sc_d(
     let cpu_ref = unsafe { &mut *cpu };
     let valid = matches!(cpu_ref.reservation, Some(r) if r.addr == addr && r.size == 8);
     cpu_ref.reservation = None;
-    if !valid {
-        return 1;
-    }
+    if !valid { return 1; }
     let a = unsafe { &mut *arena };
     if let Err(f) = a.write_u64(addr, val) {
         unsafe { record_fault(cpu, store_trap(pc, addr, f)) };
@@ -325,6 +281,15 @@ pub unsafe extern "C" fn jit_sc_d(
     }
     0
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_sc_w(cpu: *mut Cpu64, arena: *mut ContigArena, addr: u64, val: u64, pc: u64) -> u64 { unsafe { sc_w_impl(cpu, arena, addr, val, pc) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_sc_d(cpu: *mut Cpu64, arena: *mut ContigArena, addr: u64, val: u64, pc: u64) -> u64 { unsafe { sc_d_impl(cpu, arena, addr, val, pc) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_sc_w_sparse(cpu: *mut Cpu64, arena: *mut SparsePages, addr: u64, val: u64, pc: u64) -> u64 { unsafe { sc_w_impl(cpu, arena, addr, val, pc) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_sc_d_sparse(cpu: *mut Cpu64, arena: *mut SparsePages, addr: u64, val: u64, pc: u64) -> u64 { unsafe { sc_d_impl(cpu, arena, addr, val, pc) } }
 
 // ## AMO ops
 //
@@ -337,15 +302,8 @@ pub unsafe extern "C" fn jit_sc_d(
 /// One central dispatcher for the 9 W-form AMOs. The `op_id` is a
 /// small tag; less code than 9 separate helpers, and the JIT
 /// emits a single materialize-tag + BLR.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn jit_amo_w(
-    cpu: *mut Cpu64,
-    arena: *mut ContigArena,
-    addr: u64,
-    rs2_val: u64,
-    op_id: u64,
-    pc: u64,
-) -> u64 {
+#[inline]
+unsafe fn amo_w_impl<M: GuestMemory>(cpu: *mut Cpu64, arena: *mut M, addr: u64, rs2_val: u64, op_id: u64, pc: u64) -> u64 {
     if addr & 0x3 != 0 {
         unsafe { record_fault(cpu, Trap::MisalignedStore { pc, addr }) };
         return 0;
@@ -353,10 +311,7 @@ pub unsafe extern "C" fn jit_amo_w(
     let a = unsafe { &mut *arena };
     let old = match a.read_u32(addr) {
         Ok(v) => v,
-        Err(f) => {
-            unsafe { record_fault(cpu, load_trap(pc, addr, f)) };
-            return 0;
-        }
+        Err(f) => { unsafe { record_fault(cpu, load_trap(pc, addr, f)) }; return 0; }
     };
     let rs2_u32 = rs2_val as u32;
     let new_val: u32 = match op_id {
@@ -369,7 +324,7 @@ pub unsafe extern "C" fn jit_amo_w(
         AMO_MAX_S => (old as i32).max(rs2_u32 as i32) as u32,
         AMO_MIN_U => old.min(rs2_u32),
         AMO_MAX_U => old.max(rs2_u32),
-        _ => 0, // unreachable per JIT codegen
+        _ => 0,
     };
     if let Err(f) = a.write_u32(addr, new_val) {
         unsafe { record_fault(cpu, store_trap(pc, addr, f)) };
@@ -379,15 +334,8 @@ pub unsafe extern "C" fn jit_amo_w(
     old as i32 as i64 as u64
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn jit_amo_d(
-    cpu: *mut Cpu64,
-    arena: *mut ContigArena,
-    addr: u64,
-    rs2_val: u64,
-    op_id: u64,
-    pc: u64,
-) -> u64 {
+#[inline]
+unsafe fn amo_d_impl<M: GuestMemory>(cpu: *mut Cpu64, arena: *mut M, addr: u64, rs2_val: u64, op_id: u64, pc: u64) -> u64 {
     if addr & 0x7 != 0 {
         unsafe { record_fault(cpu, Trap::MisalignedStore { pc, addr }) };
         return 0;
@@ -395,10 +343,7 @@ pub unsafe extern "C" fn jit_amo_d(
     let a = unsafe { &mut *arena };
     let old = match a.read_u64(addr) {
         Ok(v) => v,
-        Err(f) => {
-            unsafe { record_fault(cpu, load_trap(pc, addr, f)) };
-            return 0;
-        }
+        Err(f) => { unsafe { record_fault(cpu, load_trap(pc, addr, f)) }; return 0; }
     };
     let new_val: u64 = match op_id {
         AMO_SWAP => rs2_val,
@@ -420,6 +365,15 @@ pub unsafe extern "C" fn jit_amo_d(
     old
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_amo_w(cpu: *mut Cpu64, arena: *mut ContigArena, addr: u64, rs2_val: u64, op_id: u64, pc: u64) -> u64 { unsafe { amo_w_impl(cpu, arena, addr, rs2_val, op_id, pc) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_amo_d(cpu: *mut Cpu64, arena: *mut ContigArena, addr: u64, rs2_val: u64, op_id: u64, pc: u64) -> u64 { unsafe { amo_d_impl(cpu, arena, addr, rs2_val, op_id, pc) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_amo_w_sparse(cpu: *mut Cpu64, arena: *mut SparsePages, addr: u64, rs2_val: u64, op_id: u64, pc: u64) -> u64 { unsafe { amo_w_impl(cpu, arena, addr, rs2_val, op_id, pc) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_amo_d_sparse(cpu: *mut Cpu64, arena: *mut SparsePages, addr: u64, rs2_val: u64, op_id: u64, pc: u64) -> u64 { unsafe { amo_d_impl(cpu, arena, addr, rs2_val, op_id, pc) } }
+
 /// AMO `op_id` tags. Shared between the JIT codegen (which
 /// materializes one of these as an immediate) and the dispatcher
 /// helpers above. Keep these values stable — they're encoded into
@@ -440,6 +394,13 @@ pub fn addr_sc_w() -> usize { jit_sc_w as usize }
 pub fn addr_sc_d() -> usize { jit_sc_d as usize }
 pub fn addr_amo_w() -> usize { jit_amo_w as usize }
 pub fn addr_amo_d() -> usize { jit_amo_d as usize }
+
+pub fn addr_lr_w_sparse() -> usize { jit_lr_w_sparse as usize }
+pub fn addr_lr_d_sparse() -> usize { jit_lr_d_sparse as usize }
+pub fn addr_sc_w_sparse() -> usize { jit_sc_w_sparse as usize }
+pub fn addr_sc_d_sparse() -> usize { jit_sc_d_sparse as usize }
+pub fn addr_amo_w_sparse() -> usize { jit_amo_w_sparse as usize }
+pub fn addr_amo_d_sparse() -> usize { jit_amo_d_sparse as usize }
 
 // ---- M10.3 F/D floating-point dispatch helper.
 //
@@ -614,13 +575,10 @@ fn rebuild_fp_instr(op_id: u32, regs: u32, imm: i64) -> Instr {
     }
 }
 
-/// Execute one FP instruction via the interp. Returns 0 always; the
-/// JIT inspects `cpu.jit_fault` after this call to detect a memory
-/// fault on Flw/Fsw/Fld/Fsd.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn jit_fp_step(
+#[inline]
+unsafe fn fp_step_impl<M: GuestMemory>(
     cpu: *mut Cpu64,
-    arena: *mut ContigArena,
+    arena: *mut M,
     op_id: u32,
     regs: u32,
     imm: u64,
@@ -632,8 +590,6 @@ pub unsafe extern "C" fn jit_fp_step(
     let saved_instret = cpu_ref.instret;
     let instr = rebuild_fp_instr(op_id, regs, imm as i64);
     let outcome = step_with_instr(cpu_ref, arena_ref, pc, instr, 4);
-    // The interp's `execute` advances cpu.pc and bumps cpu.instret;
-    // the JIT manages both itself, so restore.
     cpu_ref.pc = saved_pc;
     cpu_ref.instret = saved_instret;
     if let StepOutcome::Trapped(trap) = outcome {
@@ -643,7 +599,17 @@ pub unsafe extern "C" fn jit_fp_step(
     0
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_fp_step(cpu: *mut Cpu64, arena: *mut ContigArena, op_id: u32, regs: u32, imm: u64, pc: u64) -> u64 {
+    unsafe { fp_step_impl(cpu, arena, op_id, regs, imm, pc) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_fp_step_sparse(cpu: *mut Cpu64, arena: *mut SparsePages, op_id: u32, regs: u32, imm: u64, pc: u64) -> u64 {
+    unsafe { fp_step_impl(cpu, arena, op_id, regs, imm, pc) }
+}
+
 pub fn addr_fp_step() -> usize { jit_fp_step as usize }
+pub fn addr_fp_step_sparse() -> usize { jit_fp_step_sparse as usize }
 
 /// Pack `(rd, rs1, rs2, rs3)` for the `regs` arg of `jit_fp_step`.
 #[inline]
@@ -687,10 +653,10 @@ fn rebuild_csr_instr(op_id: u32, regs: u32, csr: u16) -> Instr {
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn jit_csr_step(
+#[inline]
+unsafe fn csr_step_impl<M: GuestMemory>(
     cpu: *mut Cpu64,
-    arena: *mut ContigArena,
+    arena: *mut M,
     op_id: u32,
     regs: u32,
     csr: u32,
@@ -711,6 +677,15 @@ pub unsafe extern "C" fn jit_csr_step(
     0
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_csr_step(cpu: *mut Cpu64, arena: *mut ContigArena, op_id: u32, regs: u32, csr: u32, pc: u64) -> u64 {
+    unsafe { csr_step_impl(cpu, arena, op_id, regs, csr, pc) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_csr_step_sparse(cpu: *mut Cpu64, arena: *mut SparsePages, op_id: u32, regs: u32, csr: u32, pc: u64) -> u64 {
+    unsafe { csr_step_impl(cpu, arena, op_id, regs, csr, pc) }
+}
+
 /// MRET: cpu.pc = cpu.read_csr(0x341 = mepc). No restore of pc —
 /// the whole point is to change it.
 #[unsafe(no_mangle)]
@@ -729,6 +704,7 @@ pub unsafe extern "C" fn jit_sret(cpu: *mut Cpu64) -> u64 {
 }
 
 pub fn addr_csr_step() -> usize { jit_csr_step as usize }
+pub fn addr_csr_step_sparse() -> usize { jit_csr_step_sparse as usize }
 pub fn addr_mret() -> usize { jit_mret as usize }
 pub fn addr_sret() -> usize { jit_sret as usize }
 
@@ -746,5 +722,14 @@ fn _force_keep() {
         addr_amo_w as usize, addr_amo_d as usize,
         addr_fp_step as usize,
         addr_csr_step as usize, addr_mret as usize, addr_sret as usize,
+        // SparsePages variants
+        addr_load_u8_sparse as usize, addr_load_u16_sparse as usize,
+        addr_load_u32_sparse as usize, addr_load_u64_sparse as usize,
+        addr_store_u8_sparse as usize, addr_store_u16_sparse as usize,
+        addr_store_u32_sparse as usize, addr_store_u64_sparse as usize,
+        addr_lr_w_sparse as usize, addr_lr_d_sparse as usize,
+        addr_sc_w_sparse as usize, addr_sc_d_sparse as usize,
+        addr_amo_w_sparse as usize, addr_amo_d_sparse as usize,
+        addr_fp_step_sparse as usize, addr_csr_step_sparse as usize,
     );
 }

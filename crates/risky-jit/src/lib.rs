@@ -26,6 +26,6 @@ pub use execmem::{ExecError, ExecMem};
 
 #[cfg(target_arch = "aarch64")]
 pub use codegen::{
-    CompiledBlock, LinkSite, STOP_FAULT, STOP_NEXT_BLOCK, STOP_UNSUPPORTED, compile_block,
-    jit_exit_to_runtime,
+    BackendKind, CompiledBlock, LinkSite, STOP_FAULT, STOP_NEXT_BLOCK, STOP_UNSUPPORTED,
+    compile_block, compile_block_for, jit_exit_to_runtime,
 };

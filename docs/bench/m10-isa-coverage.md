@@ -386,21 +386,92 @@ fallbacks are for unhandled-by-design ops (`Ecall`, `Ebreak`,
 `Fence`, `FenceI`) which all need to round-trip to the runtime
 anyway (system calls, debugger, fence semantics).
 
+## M10.6 — SparsePages JIT (helper-only path)
+
+SparsePages-backed runtimes can now `run_jit`. Memory ops route
+through a parallel helper set; the inline fast-path skeleton is
+disabled for the SparsePages backend (the page-walk fast path
+lands as M10.6b).
+
+### Architecture changes
+
+- **`BackendKind`** enum (public in `risky_jit`) with
+  `ContigArena` / `SparsePages` variants. Threaded through
+  `compile_block_for(predecoded, pc, backend)`. The old
+  `compile_block(predecoded, pc)` is now a thin shim that targets
+  `ContigArena` — every existing call site unchanged.
+- **`MemKind`** gains a `backend` field plus a
+  `use_inline_fastpath()` predicate. `ContigArena` returns true;
+  `SparsePages` returns false (every memory op is a helper call).
+- **Helper set doubled**: every memory-touching helper in
+  `helpers.rs` now has a `_sparse` extern wrapper alongside the
+  `ContigArena` one. Bodies are shared via generic `*_impl<M:
+  GuestMemory>` functions — one body, two extern wrappers.
+  - Loads / Stores: `jit_{load,store}_u{8,16,32,64}_sparse`.
+  - LR/SC: `jit_lr_{w,d}_sparse`, `jit_sc_{w,d}_sparse`.
+  - AMO: `jit_amo_{w,d}_sparse`.
+  - FP/CSR dispatchers: `jit_fp_step_sparse`,
+    `jit_csr_step_sparse`. MRET/SRET don't touch memory — shared.
+- **`JitEntry.entry` / `JitLocalEntry.fn_ptr`** are now raw
+  `usize`s. The dispatch site transmutes to a backend-specific
+  `extern "C" fn(*mut Cpu64, *mut M) -> u64`. Calling convention
+  is identical across backends so the transmute is sound.
+
+### Codegen behavior under `BackendKind::SparsePages`
+
+- Prologue skips region-cache loads.
+- Host-pool partitioning gives pinning the full `x23..x28` (no
+  callee-saves reserved for the non-existent region cache).
+- `save_pairs` stops forcing 3 callee-save pairs when inline FP
+  is off.
+- `emit_load_call` / `emit_store_call` / `emit_ir_load` /
+  `emit_ir_store` skip the inline bounds-check and emit a
+  helper-only path.
+- `emit_lr_call` / `emit_sc_call` / `emit_amo_call` /
+  `emit_fp_call` / `emit_csr_call` select the helper address via
+  `BackendKind`.
+
+### Runtime integration
+
+- **`Runtime<H, SparsePages>::run_jit`** mirrors the ContigArena
+  flavor. Dispatch goes through `dispatch_jit_sparse`, which
+  compiles with `BackendKind::SparsePages` and transmutes the
+  entry to `fn(*mut Cpu64, *mut SparsePages) -> u64`.
+- **JIT cache scope**: SparsePages runtimes use a *private*
+  per-Runtime `JitBlockCache`, not shared via `Module`. The
+  Module's cache holds blocks compiled for `ContigArena`; sharing
+  across backends would dispatch wrong-backend code. A future
+  split-cache enhancement could re-enable cross-Runtime sharing
+  for SparsePages too.
+
+### Tests
+
+3 new SparsePages JIT smoke tests in `sparse_runtime.rs`:
+- `arith` ELF on SparsePages JIT → exit 98.
+- `hello` ELF on SparsePages JIT → exit 0, stdout =
+  "hello from risky\n".
+- `musl_hello` on SparsePages JIT → exit 0, stdout =
+  "hello from musl\n".
+
+`rv64ua`/`rv64uf`/`rv64ud`/`rv64um`/`rv64ui`/`rv64uc` diff (8/8)
+stay green on ContigArena — the refactor is non-invasive there.
+
 ## What's next in M10
 
 | Group           | Estimated effort | Notes                                                              |
 | --------------- | ---------------- | ------------------------------------------------------------------ |
-| SparsePages JIT | medium           | Page-table fast path for the SparsePages backend                   |
+| SparsePages inline page-walk (M10.6b) | high | Cache the active page snapshot in callee-saves; inline page-walk + helper-fallback on miss |
 | IR coverage     | low              | Extend `lower.rs` to cover M10.1-M10.5 ops so they get CSE/load-fwd |
 | Native FP (M10.3b) | high          | Replace dispatch with ASIMD scalar emission; profile-driven        |
-| Fence/Ecall paths | low            | Currently `Unsupported` (block-terminating); these *intentionally* round-trip to the runtime, so the question is just whether we want to model them as proper Terminators instead of fall-out-the-bottom |
+| Fence/Ecall paths | low            | Currently `Unsupported` (block-terminating); these *intentionally* round-trip to the runtime — question is whether to model them as proper Terminators |
 
-Recommended order: **SparsePages → IR coverage → Native FP
+Recommended order: **M10.6b page-walk → IR coverage → Native FP
 (only if profile shows FP-bound workload)**.
 
 ## Status
 
 - 109/109 upstream conformance × 3 engines via differential runner:
   all green.
-- 55/55 risky-jit unit tests + 17/17 workspace test groups: green.
+- 55/55 risky-jit unit tests + 7/7 SparsePages tests (now including
+  3 JIT-engine smoke tests) + 17/17 workspace test groups: green.
 - Clippy clean with `-D warnings`.

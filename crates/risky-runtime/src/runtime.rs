@@ -106,7 +106,10 @@ pub struct Runtime<H: SyscallHandler = LinuxLike, M: LoaderMemory = ContigArena>
 #[cfg(target_arch = "aarch64")]
 #[derive(Clone)]
 struct JitLocalEntry {
-    fn_ptr: extern "C" fn(*mut Cpu64, *mut ContigArena) -> u64,
+    /// Raw entry-point address. Cast to a backend-specific `extern
+    /// "C" fn(*mut Cpu64, *mut M) -> u64` at dispatch time — the
+    /// calling convention is identical across backends.
+    fn_ptr: usize,
     /// Holds the shared JitEntry alive so `fn_ptr` stays valid.
     #[allow(dead_code)]
     keepalive: Arc<crate::jit::JitEntry>,
@@ -301,8 +304,13 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
         Ok(Self {
             cpu, mem, syscalls, cfg, tohost_addr, layout,
             predecoded: module.predecoded.clone(),
+            // SparsePages JIT (M10.6): use a private cache, not the
+            // Module's. The Module's cache holds blocks compiled for
+            // `BackendKind::ContigArena`; sharing it across backends
+            // would dispatch wrong-backend code. A future enhancement
+            // could split Module's cache by backend.
             #[cfg(target_arch = "aarch64")]
-            jit_cache: module.jit_cache.clone(),
+            jit_cache: Arc::new(crate::jit::JitBlockCache::new()),
             #[cfg(target_arch = "aarch64")]
             jit_local: std::collections::HashMap::new(),
         })
@@ -618,10 +626,13 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
         let fn_ptr = match self.jit_local.entry(pc) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut().as_ref()?.fn_ptr,
             std::collections::hash_map::Entry::Vacant(slot) => {
-                let local = self.jit_cache.get_or_compile(pre, pc).map(|arc| JitLocalEntry {
-                    fn_ptr: arc.entry,
-                    keepalive: arc,
-                });
+                let local = self
+                    .jit_cache
+                    .get_or_compile(pre, pc, risky_jit::BackendKind::ContigArena)
+                    .map(|arc| JitLocalEntry {
+                        fn_ptr: arc.entry,
+                        keepalive: arc,
+                    });
                 slot.insert(local).as_ref()?.fn_ptr
             }
         };
@@ -631,19 +642,115 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
         let bucket = (pc as usize) & (risky_core::cpu::IBC_SIZE - 1);
         self.cpu.ibc[bucket] = risky_core::cpu::IbcEntry {
             target_pc: pc,
-            entry: fn_ptr as usize as u64,
+            entry: fn_ptr as u64,
         };
         // Reset the block-linking budget so the linked-block chain
         // can run up to JIT_LINK_BUDGET tail-calls before falling
         // back to the runtime for limit/tohost/cancellation checks.
         self.cpu.jit_link_budget = risky_core::JIT_LINK_BUDGET;
         // SAFETY: `fn_ptr` is held alive by the keepalive `Arc` in
-        // `self.jit_local`. The HashMap is not modified during the
-        // call (JIT-emitted code only touches cpu/arena). Both
+        // `self.jit_local`. The compiled code was emitted with the
+        // `ContigArena` backend, matching `Self`'s `M`. Both
         // pointers are exclusive via `&mut self`.
         let cpu_ptr = &raw mut self.cpu;
         let mem_ptr = &raw mut self.mem;
-        Some(fn_ptr(cpu_ptr, mem_ptr))
+        let f: extern "C" fn(*mut Cpu64, *mut ContigArena) -> u64 =
+            unsafe { std::mem::transmute::<usize, _>(fn_ptr) };
+        Some(f(cpu_ptr, mem_ptr))
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl<H: SyscallHandler> Runtime<H, SparsePages> {
+    /// M10.6: SparsePages-backed JIT. Uses a private (per-Runtime)
+    /// JIT cache compiled with [`BackendKind::SparsePages`]. Memory
+    /// ops route through helpers — no inline fast path until M10.6b.
+    ///
+    /// Falls back to the interpreter on unsupported instructions
+    /// (same shape as the `ContigArena` flavor).
+    pub fn run_jit(&mut self) -> RunOutcome {
+        let mut state = LimitState::new();
+        let pre = self.predecoded.clone();
+        loop {
+            if let Some(name) = state.check(&self.cfg.limits) {
+                self.cpu.instret = state.retired;
+                return RunOutcome::LimitReached(name);
+            }
+            if let Some(addr) = self.tohost_addr
+                && let Ok(v) = self.mem.read_u64(addr)
+                && v != 0
+            {
+                self.cpu.instret = state.retired;
+                return RunOutcome::TestSignal { raw: v };
+            }
+
+            let pc = self.cpu.pc;
+            let pre_instret = self.cpu.instret;
+            let stop_code = self.dispatch_jit_sparse(&pre, pc);
+            let retired_now = self.cpu.instret.wrapping_sub(pre_instret);
+            state.retired = state.retired.wrapping_add(retired_now);
+
+            match stop_code {
+                Some(risky_jit::STOP_NEXT_BLOCK) => {}
+                Some(risky_jit::STOP_FAULT) => {
+                    let trap = self
+                        .cpu
+                        .take_pending_trap()
+                        .expect("STOP_FAULT without pending_trap");
+                    self.cpu.instret = state.retired;
+                    return RunOutcome::Trapped(trap);
+                }
+                Some(risky_jit::STOP_UNSUPPORTED) | None => {
+                    match step(&mut self.cpu, &mut self.mem) {
+                        StepOutcome::Ok => {
+                            state.retired = state.retired.wrapping_add(1);
+                        }
+                        StepOutcome::Trapped(Trap::EnvCall { pc: epc }) => {
+                            if let Some(out) = self.handle_ecall(epc, &mut state) {
+                                return out;
+                            }
+                        }
+                        StepOutcome::Trapped(t) => {
+                            self.cpu.instret = state.retired;
+                            return RunOutcome::Trapped(t);
+                        }
+                    }
+                }
+                Some(_unknown) => {
+                    return RunOutcome::Trapped(Trap::IllegalInstruction { pc, raw: 0 });
+                }
+            }
+        }
+    }
+
+    fn dispatch_jit_sparse(&mut self, pre: &Predecoded, pc: u64) -> Option<u64> {
+        let fn_ptr = match self.jit_local.entry(pc) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut().as_ref()?.fn_ptr,
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let local = self
+                    .jit_cache
+                    .get_or_compile(pre, pc, risky_jit::BackendKind::SparsePages)
+                    .map(|arc| JitLocalEntry {
+                        fn_ptr: arc.entry,
+                        keepalive: arc,
+                    });
+                slot.insert(local).as_ref()?.fn_ptr
+            }
+        };
+        let bucket = (pc as usize) & (risky_core::cpu::IBC_SIZE - 1);
+        self.cpu.ibc[bucket] = risky_core::cpu::IbcEntry {
+            target_pc: pc,
+            entry: fn_ptr as u64,
+        };
+        self.cpu.jit_link_budget = risky_core::JIT_LINK_BUDGET;
+        // SAFETY: `fn_ptr` was emitted by compile_block_for(.., SparsePages);
+        // calling it with a `*mut SparsePages` matches the embedded
+        // helper-address table. Kept alive by the `Arc` in `jit_local`.
+        let cpu_ptr = &raw mut self.cpu;
+        let mem_ptr = &raw mut self.mem;
+        let f: extern "C" fn(*mut Cpu64, *mut SparsePages) -> u64 =
+            unsafe { std::mem::transmute::<usize, _>(fn_ptr) };
+        Some(f(cpu_ptr, mem_ptr))
     }
 }
 
