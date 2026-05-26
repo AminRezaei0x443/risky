@@ -30,6 +30,10 @@ pub enum Cond {
     HS = 0b0010,
     /// LO = unsigned less-than (a.k.a. CC).
     LO = 0b0011,
+    /// HI = unsigned greater-than.
+    HI = 0b1000,
+    /// LS = unsigned less-than-or-equal.
+    LS = 0b1001,
     MI = 0b0100,
     PL = 0b0101,
     GE = 0b1010,
@@ -294,6 +298,17 @@ impl Emit {
         let imm14 = ((offset_bytes >> 2) as u32) & 0x3fff;
         // sf:b5 0110111 b40 imm14 Rt
         self.raw(0x37000000 | (b5 << 31) | (b40 << 19) | (imm14 << 5) | rt.idx());
+    }
+
+    /// `TBZ Xt, #bit, offset` — test bit and branch on zero. Same
+    /// encoding as `TBNZ` with bit 24 cleared.
+    pub fn tbz(&mut self, rt: Reg, bit: u8, offset_bytes: i32) {
+        debug_assert!(offset_bytes & 0x3 == 0);
+        debug_assert!(bit < 64);
+        let b5: u32 = (bit as u32 >> 5) & 1;
+        let b40: u32 = (bit as u32) & 0x1f;
+        let imm14 = ((offset_bytes >> 2) as u32) & 0x3fff;
+        self.raw(0x36000000 | (b5 << 31) | (b40 << 19) | (imm14 << 5) | rt.idx());
     }
 
     /// `ADD Xd, Xn, Xm, LSL #shift` — add shifted register, 64-bit.

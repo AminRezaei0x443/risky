@@ -58,6 +58,41 @@ pub struct SparsePages {
     /// Using u64::MAX as sentinel.
     /// Global mutation counter bumped on every map/protect/unmap.
     generation: u32,
+
+    // ---- M10.6b JIT inline page-walk cache.
+    //
+    // The JIT-emitted code reads these three fields through the
+    // arena pointer (x22) on every memory access. On a hit (`addr >>
+    // 12 == jit_page_num` AND the requested perm bit is set AND the
+    // access doesn't straddle the page boundary) the JIT bypasses
+    // the helper and does an inline load/store at
+    // `jit_page_host + (addr & 0xFFF)`.
+    //
+    // The helper (jit_load/store/lr/sc/amo_*_sparse) updates these
+    // after a successful access, so subsequent accesses to the same
+    // page short-circuit. `map/protect/unmap` reset
+    // `jit_page_num` to `NO_PAGE` so stale snapshots can't survive
+    // a page-table mutation.
+    //
+    /// Page number currently cached, or `NO_PAGE` (== u64::MAX) if
+    /// the cache is empty. JIT reads this with one `ldr`.
+    ///
+    /// Wrapped in `Cell` because the GuestMemory `read_*` methods
+    /// take `&self` — successful reads still update the cache so
+    /// repeated reads to the same page short-circuit. `Cell` is
+    /// `repr(transparent)`, so the JIT's raw-pointer offset reads
+    /// see the same byte pattern as a plain `u64`.
+    pub jit_page_num: Cell<u64>,
+    /// Host pointer to the cached page's data (`Box<[u8; 4096]>`
+    /// contents). Stable for the lifetime of the page (Box doesn't
+    /// move). JIT does `LDR/STR Xt, [jit_page_host, offset]` where
+    /// `offset = addr & 0xFFF`.
+    pub jit_page_host: Cell<*const u8>,
+    /// Perm bits of the cached page. R = 0b001 (`Perm::R`), W =
+    /// 0b010 (`Perm::W`), X = 0b100. JIT checks the appropriate
+    /// bit (R for loads, W for stores) via `tbz` and falls to the
+    /// helper on mismatch.
+    pub jit_page_perm: Cell<u8>,
 }
 
 const NO_PAGE: u64 = u64::MAX;
@@ -68,7 +103,35 @@ impl SparsePages {
             pages: BTreeMap::new(),
             last_page: Cell::new(NO_PAGE),
             generation: 0,
+            jit_page_num: Cell::new(NO_PAGE),
+            jit_page_host: Cell::new(core::ptr::null()),
+            jit_page_perm: Cell::new(0),
         }
+    }
+
+    /// Update the JIT page-walk cache to point at `pn`. Called from
+    /// each successful read/write so subsequent accesses to the same
+    /// page short-circuit the helper. Skipped (caller responsibility)
+    /// when the page is being mutated via `map`/`unmap`/`protect`.
+    #[inline]
+    fn refresh_jit_page_cache(&self, pn: u64) {
+        if let Some(page) = self.pages.get(&pn) {
+            self.jit_page_num.set(pn);
+            self.jit_page_host.set(page.data.as_ptr());
+            self.jit_page_perm.set(page.perm.0);
+        } else {
+            self.invalidate_jit_page_cache();
+        }
+    }
+
+    /// Reset the JIT page-walk cache so the next access goes through
+    /// the helper. Called after `map`/`unmap`/`protect` and any
+    /// other mutation that could invalidate `jit_page_host`.
+    #[inline]
+    fn invalidate_jit_page_cache(&self) {
+        self.jit_page_num.set(NO_PAGE);
+        self.jit_page_host.set(core::ptr::null());
+        self.jit_page_perm.set(0);
     }
 
     pub fn page_count(&self) -> usize {
@@ -96,6 +159,7 @@ impl SparsePages {
             entry.generation = self.generation;
         }
         self.last_page.set(NO_PAGE);
+        self.invalidate_jit_page_cache();
         Ok(())
     }
 
@@ -115,6 +179,7 @@ impl SparsePages {
         }
         self.generation = self.generation.wrapping_add(1);
         self.last_page.set(NO_PAGE);
+        self.invalidate_jit_page_cache();
         Ok(())
     }
 
@@ -147,6 +212,7 @@ impl SparsePages {
             p.generation = self.generation;
         }
         self.last_page.set(NO_PAGE);
+        self.invalidate_jit_page_cache();
         Ok(())
     }
 
@@ -284,7 +350,9 @@ impl GuestMemory for SparsePages {
     #[inline]
     fn read_u8(&self, addr: u64) -> Result<u8, MemFault> {
         let p = self.check_single_page(addr, 1, Perm::R)?;
-        Ok(p.data[(addr & PAGE_MASK) as usize])
+        let v = p.data[(addr & PAGE_MASK) as usize];
+        self.refresh_jit_page_cache(addr >> PAGE_BITS);
+        Ok(v)
     }
 
     fn read_u16(&self, addr: u64) -> Result<u16, MemFault> {
@@ -293,6 +361,7 @@ impl GuestMemory for SparsePages {
         }
         let mut buf = [0u8; 2];
         self.read_into(addr, &mut buf, Perm::R)?;
+        self.refresh_jit_page_cache(addr >> PAGE_BITS);
         Ok(u16::from_le_bytes(buf))
     }
 
@@ -302,6 +371,7 @@ impl GuestMemory for SparsePages {
         }
         let mut buf = [0u8; 4];
         self.read_into(addr, &mut buf, Perm::R)?;
+        self.refresh_jit_page_cache(addr >> PAGE_BITS);
         Ok(u32::from_le_bytes(buf))
     }
 
@@ -311,33 +381,42 @@ impl GuestMemory for SparsePages {
         }
         let mut buf = [0u8; 8];
         self.read_into(addr, &mut buf, Perm::R)?;
+        self.refresh_jit_page_cache(addr >> PAGE_BITS);
         Ok(u64::from_le_bytes(buf))
     }
 
     #[inline]
     fn write_u8(&mut self, addr: u64, val: u8) -> Result<(), MemFault> {
-        self.write_from(addr, &[val], Perm::W)
+        self.write_from(addr, &[val], Perm::W)?;
+        self.refresh_jit_page_cache(addr >> PAGE_BITS);
+        Ok(())
     }
 
     fn write_u16(&mut self, addr: u64, val: u16) -> Result<(), MemFault> {
         if addr & 1 != 0 {
             return Err(MemFault::Misaligned { addr, len: 2 });
         }
-        self.write_from(addr, &val.to_le_bytes(), Perm::W)
+        self.write_from(addr, &val.to_le_bytes(), Perm::W)?;
+        self.refresh_jit_page_cache(addr >> PAGE_BITS);
+        Ok(())
     }
 
     fn write_u32(&mut self, addr: u64, val: u32) -> Result<(), MemFault> {
         if addr & 3 != 0 {
             return Err(MemFault::Misaligned { addr, len: 4 });
         }
-        self.write_from(addr, &val.to_le_bytes(), Perm::W)
+        self.write_from(addr, &val.to_le_bytes(), Perm::W)?;
+        self.refresh_jit_page_cache(addr >> PAGE_BITS);
+        Ok(())
     }
 
     fn write_u64(&mut self, addr: u64, val: u64) -> Result<(), MemFault> {
         if addr & 7 != 0 {
             return Err(MemFault::Misaligned { addr, len: 8 });
         }
-        self.write_from(addr, &val.to_le_bytes(), Perm::W)
+        self.write_from(addr, &val.to_le_bytes(), Perm::W)?;
+        self.refresh_jit_page_cache(addr >> PAGE_BITS);
+        Ok(())
     }
 
     #[inline]

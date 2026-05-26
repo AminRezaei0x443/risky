@@ -456,22 +456,130 @@ lands as M10.6b).
 `rv64ua`/`rv64uf`/`rv64ud`/`rv64um`/`rv64ui`/`rv64uc` diff (8/8)
 stay green on ContigArena — the refactor is non-invasive there.
 
+## M10.6b — SparsePages inline page-walk fast path
+
+Closes the perf gap left by M10.6's helper-only path. The
+JIT-emitted load/store now starts with an inline page-walk against
+a one-page snapshot cached in callee-saves; only a mismatch
+(different page, wrong perm, or page-bound straddle) falls through
+to the helper.
+
+### SparsePages JIT cache fields
+
+Three new fields on `SparsePages` (in `risky-memory/src/sparse.rs`):
+
+| Field            | Type           | Slot at JIT runtime  | Updated by                                       |
+| ---------------- | -------------- | -------------------- | ------------------------------------------------ |
+| `jit_page_num`   | `Cell<u64>`    | `x26`                | every successful read/write in `GuestMemory` impl |
+| `jit_page_host`  | `Cell<*const u8>` | `x27`              | same                                             |
+| `jit_page_perm`  | `Cell<u8>`     | `x28` (low byte)     | same                                             |
+
+`Cell<_>` is `repr(transparent)`, so the JIT's raw-pointer offset
+loads see the same byte pattern as plain `u64`/`*const u8`/`u8`.
+`map`/`unmap`/`protect` invalidate the cache (`jit_page_num =
+NO_PAGE = u64::MAX`) so a stale snapshot can't outlive a
+page-table mutation.
+
+The cache update lives in `refresh_jit_page_cache(pn)` — called
+from each `read_u{8,16,32,64}` / `write_u{8,16,32,64}` on success.
+Cache misses fall through to the BTreeMap lookup in the helper,
+which itself calls `refresh_jit_page_cache` so the next access to
+the same page short-circuits.
+
+### Inline page-walk sequence (per load/store)
+
+For a load at address `addr` of `N` bytes (where `N ∈ {1,2,4,8}`):
+
+```text
+   lsr   T_TMP, ADDR_REG, #12      ; T_TMP = page_num
+   cmp   T_TMP, SPARSE_PAGE_NUM_REG ; vs cached snapshot
+   b.ne  slow                      ; → helper on different page
+   tbz   SPARSE_PAGE_PERM_REG, #0, slow  ; R bit cleared → helper
+   and   OFF_REG, ADDR_REG, #0xFFF  ; offset within page
+   cmp   OFF_REG, #(0x1000 - N)     ; straddle check (omitted for N=1)
+   b.hi  slow
+   ldr*  T_RD, [SPARSE_PAGE_HOST_REG, OFF_REG]  ; aligned host load
+   b     after
+slow:
+   ; same helper-call path as M10.6 (cpu/arena/addr/pc → BLR)
+after:
+```
+
+Stores use the same skeleton with `tbz #1` (`W` bit) and `str*`.
+
+Five extra inline instructions per access (`lsr`, `cmp`, `b.ne`,
+`tbz`, plus optional `cmp+b.hi` for N>1) replace the ~20 setup +
+BLR + fault-check + extension instructions of the helper-only
+path. Same-page repeated accesses (memcpy's inner loop, function
+prologue's reg push/pop, etc.) all hit the fast path; per-access
+cost drops to roughly that of ContigArena's region-check path.
+
+### Refactor on the codegen side
+
+- **`use_inline_fastpath()`** now returns `true` for SparsePages
+  when the block has memory ops — matching ContigArena.
+- **`pin_for_ops`** and **`ir_allocate_hosts`** partition the host
+  pool so SparsePages always uses `x23-x25` for pinning (page
+  cache claims `x26-x28`). ContigArena's existing split (`x23-x25`
+  for loads-only, `x26-x28` for any-store) stays.
+- **`save_pairs`** treats SparsePages-with-mem the same as
+  ContigArena-with-mem — all three callee-save pairs saved so the
+  page-cache regs survive across helper calls.
+- **`emit_load_call`**/**`emit_store_call`** extracted their
+  inline-probe sequence into `emit_inline_load`/`emit_inline_store`,
+  each returning a `Vec<usize>` of branch-to-slow sites. Multiple
+  conditional branches per probe (page-num miss, perm miss,
+  page-bound miss) all funnel into the shared slow path.
+- **`patch_inline_to_slow`** routes each branch-to-slow site
+  through the right encoding patcher — `b.cond` (imm19) or `tbz`
+  (imm14) — by inspecting the placeholder word's opcode.
+- **`emit_ir_load`** / **`emit_ir_store`** route through the same
+  shared `emit_inline_load`/`store` helpers, so the IR path
+  picks up the page-walk for free.
+- New AArch64 emit helpers: `tbz` (was missing — only `tbnz`
+  existed); `Cond::HI` / `Cond::LS` (added to the `Cond` enum for
+  the page-straddle check).
+
+### Tests
+
+All 3 SparsePages JIT smoke tests (`arith`, `hello`, `musl_hello`)
+pass through the inline page-walk path. The 8-test differential
+suite stays green on ContigArena (refactor is non-invasive
+there — the shared `emit_inline_load/store` falls back to the
+existing region-check skeleton for `BackendKind::ContigArena`).
+
+The cache-invalidation sites (`map`/`unmap`/`protect`) are
+already exercised by `musl_hello` (mmap-heavy startup), so the
+freshness invariant gets test coverage even without a dedicated
+unit test.
+
+### Numbers
+
+No SparsePages benches in the suite today (the existing `elfs`
+bench is ContigArena-only — the runtime construction path differs
+between backends). The perf model is: every memory op that
+touches a recently-accessed page now skips a helper call
+(~20-30 host instructions → ~5-7). For memory-heavy workloads on
+SparsePages, the inline page-walk closes most of the gap to
+ContigArena's region cache; the residual difference is just the
+extra perm + straddle check per access (~2 instructions). A
+SparsePages bench surface lands in a future sub-step (M11).
+
+### Status
+
+- 109/109 upstream conformance × 3 engines via differential
+  runner: all green.
+- 55/55 risky-jit unit tests + 7/7 SparsePages-runtime tests
+  (3 JIT + 4 baseline) + 17/17 workspace test groups: green.
+- Clippy clean with `-D warnings`.
+
 ## What's next in M10
 
 | Group           | Estimated effort | Notes                                                              |
 | --------------- | ---------------- | ------------------------------------------------------------------ |
-| SparsePages inline page-walk (M10.6b) | high | Cache the active page snapshot in callee-saves; inline page-walk + helper-fallback on miss |
 | IR coverage     | low              | Extend `lower.rs` to cover M10.1-M10.5 ops so they get CSE/load-fwd |
 | Native FP (M10.3b) | high          | Replace dispatch with ASIMD scalar emission; profile-driven        |
 | Fence/Ecall paths | low            | Currently `Unsupported` (block-terminating); these *intentionally* round-trip to the runtime — question is whether to model them as proper Terminators |
 
-Recommended order: **M10.6b page-walk → IR coverage → Native FP
-(only if profile shows FP-bound workload)**.
-
-## Status
-
-- 109/109 upstream conformance × 3 engines via differential runner:
-  all green.
-- 55/55 risky-jit unit tests + 7/7 SparsePages tests (now including
-  3 JIT-engine smoke tests) + 17/17 workspace test groups: green.
-- Clippy clean with `-D warnings`.
+Recommended order: **IR coverage → Native FP (only if profile
+shows FP-bound workload)**.

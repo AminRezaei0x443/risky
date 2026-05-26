@@ -139,6 +139,18 @@ fn arena_data_ptr_off() -> u32 {
     core::mem::offset_of!(risky_memory::ContigArena, jit_fast_host_ptr) as u32
 }
 #[inline]
+fn sparse_page_num_off() -> u32 {
+    core::mem::offset_of!(risky_memory::SparsePages, jit_page_num) as u32
+}
+#[inline]
+fn sparse_page_host_off() -> u32 {
+    core::mem::offset_of!(risky_memory::SparsePages, jit_page_host) as u32
+}
+#[inline]
+fn sparse_page_perm_off() -> u32 {
+    core::mem::offset_of!(risky_memory::SparsePages, jit_page_perm) as u32
+}
+#[inline]
 fn arena_load_base_off() -> u32 {
     core::mem::offset_of!(risky_memory::ContigArena, jit_load_base) as u32
 }
@@ -194,6 +206,16 @@ const FAST_HOST_PTR_REG: Reg = Reg(28);
 const LOAD_BASE_REG: Reg = Reg(23);
 const LOAD_SIZE_REG: Reg = Reg(24);
 const LOAD_HOST_PTR_REG: Reg = Reg(25);
+
+/// M10.6b: SparsePages JIT page-walk cache. The prologue loads
+/// `arena.jit_page_{num,host,perm}` into these slots for any block
+/// that touches memory under the SparsePages backend. Inline
+/// load/store ops then probe the snapshot before falling to the
+/// helper — same layout as ContigArena's region cache, just
+/// different contents.
+const SPARSE_PAGE_NUM_REG: Reg = Reg(26);
+const SPARSE_PAGE_HOST_REG: Reg = Reg(27);
+const SPARSE_PAGE_PERM_REG: Reg = Reg(28);
 
 /// Per-block live-range register allocator (M8.2). Replaces the
 /// previous static-pinning scheme: each host slot can serve multiple
@@ -261,18 +283,16 @@ fn pin_for_ops(
     pack_lrs: bool,
 ) -> Pinning {
     let num_ops = instrs.len();
-    // For backends with an inline fast-path region cache, three of
-    // the six callee-saves are reserved for cache regs and excluded
-    // from pinning. For SparsePages (no inline fast path in M10.6),
-    // pinning gets the full slot list regardless of memory traffic.
-    let host_pool: Vec<Reg> = if !mem.use_inline_fastpath() {
-        PIN_HOSTS_FULL.to_vec()
-    } else {
-        match (mem.has_loads, mem.has_stores) {
-            (false, false) => PIN_HOSTS_FULL.to_vec(),
-            (true, false) => vec![Reg(26), Reg(27), Reg(28)],
-            (_, true) => vec![Reg(23), Reg(24), Reg(25)],
-        }
+    // For backends with an inline fast-path cache, three of the
+    // six callee-saves are reserved for cache regs and excluded
+    // from pinning. SparsePages always uses `x26-x28` for the
+    // page-walk cache; ContigArena uses `x23-x25` (loads-only) or
+    // `x26-x28` (any store).
+    let host_pool: Vec<Reg> = match (mem.backend, mem.has_loads, mem.has_stores) {
+        (_, false, false) => PIN_HOSTS_FULL.to_vec(),
+        (BackendKind::ContigArena, true, false) => vec![Reg(26), Reg(27), Reg(28)],
+        (BackendKind::ContigArena, _, true) => vec![Reg(23), Reg(24), Reg(25)],
+        (BackendKind::SparsePages, _, _) => vec![Reg(23), Reg(24), Reg(25)],
     };
 
     // Step 1: per-guest first_use, last_use, total_uses.
@@ -397,10 +417,16 @@ impl MemKind {
     }
 
     /// True iff the codegen should emit an inline fast-path probe
-    /// before falling through to the helper. M10.6 ships SparsePages
-    /// helper-only; only `ContigArena` opts in.
+    /// before falling through to the helper.
+    ///
+    /// - **ContigArena** uses an inline bounds check against the
+    ///   cached region (M7).
+    /// - **SparsePages** uses an inline page-walk against the
+    ///   cached page snapshot (M10.6b).
+    ///
+    /// Both opt in when the block has *any* memory op.
     fn use_inline_fastpath(self) -> bool {
-        matches!(self.backend, BackendKind::ContigArena)
+        self.any()
     }
 }
 
@@ -1140,29 +1166,37 @@ fn emit_normal_prologue(e: &mut Emit, pin: &Pinning, mem: MemKind) {
     // pinned reg's LR starts at op 0) but allows ranges that don't
     // span the full block to share a host slot.
     let _ = pin;
-    // Cache the arena's STORE-region info (RW span) when the block
-    // has any store op. Loads in the same block also use this region
-    // (the conservative single-region path). Used by emit_store_call's
-    // and emit_load_call's inline probes.
+    // Cache the arena's fast-path info for blocks with memory ops.
     //
-    // M10.6: SparsePages skips the region cache — the inline fast
-    // path doesn't apply because SparsePages' memory is page-table-
-    // scattered. Every memory op goes through the helper. M10.6b
-    // adds an inline page-walk fast path; until then, the prologue
-    // for SparsePages just sets up callee-saves and the cpu/arena
-    // pointers.
+    // - **ContigArena**: STORE-region info (RW span) when the block
+    //   has any store op; loads share it via the conservative
+    //   single-region path. Loads-only blocks cache the wider LOAD
+    //   region instead.
+    // - **SparsePages** (M10.6b): the last-accessed page snapshot —
+    //   page number, host pointer, perm bits. Same callee-save
+    //   slots (x26-x28) as ContigArena's STORE region, different
+    //   contents.
     if mem.use_inline_fastpath() {
-        if mem.has_stores {
-            e.ldr64(FAST_BASE_REG, ARENA_PTR, arena_fast_base_off());
-            e.ldr64(FAST_SIZE_REG, ARENA_PTR, arena_fast_size_off());
-            e.ldr64(FAST_HOST_PTR_REG, ARENA_PTR, arena_data_ptr_off());
-        } else if mem.has_loads {
-            // Loads-only block: cache the wider LOAD region (.rodata
-            // included) in x23/x24/x25 so even read-only-data loads hit
-            // the inline path. Pinning gets x26-x28 in this case.
-            e.ldr64(LOAD_BASE_REG, ARENA_PTR, arena_load_base_off());
-            e.ldr64(LOAD_SIZE_REG, ARENA_PTR, arena_load_size_off());
-            e.ldr64(LOAD_HOST_PTR_REG, ARENA_PTR, arena_load_host_ptr_off());
+        match mem.backend {
+            BackendKind::ContigArena => {
+                if mem.has_stores {
+                    e.ldr64(FAST_BASE_REG, ARENA_PTR, arena_fast_base_off());
+                    e.ldr64(FAST_SIZE_REG, ARENA_PTR, arena_fast_size_off());
+                    e.ldr64(FAST_HOST_PTR_REG, ARENA_PTR, arena_data_ptr_off());
+                } else if mem.has_loads {
+                    e.ldr64(LOAD_BASE_REG, ARENA_PTR, arena_load_base_off());
+                    e.ldr64(LOAD_SIZE_REG, ARENA_PTR, arena_load_size_off());
+                    e.ldr64(LOAD_HOST_PTR_REG, ARENA_PTR, arena_load_host_ptr_off());
+                }
+            }
+            BackendKind::SparsePages => {
+                e.ldr64(SPARSE_PAGE_NUM_REG, ARENA_PTR, sparse_page_num_off());
+                e.ldr64(SPARSE_PAGE_HOST_REG, ARENA_PTR, sparse_page_host_off());
+                // perm is a single byte; the byte-load zero-extends
+                // into the low 32 bits, upper bits zeroed. Only the
+                // low 3 bits matter for the tbz/tbnz checks.
+                e.ldrb(SPARSE_PAGE_PERM_REG, ARENA_PTR, sparse_page_perm_off());
+            }
         }
     }
 }
@@ -1866,49 +1900,19 @@ fn emit_load_call(
     emit_add_const(e, ADDR_REG, T_RS1, imm as u64);
 
     let helper_target = load_helper_addr(kind, mem.backend) as u64;
-    let inline_fp = mem.use_inline_fastpath();
-
-    let (to_slow, to_after) = if inline_fp {
-        // Pick which region cache to probe:
-        // - has_loads && !has_stores → LOAD region (wider, covers .rodata)
-        // - else → STORE/RW region (the M7 single-region path)
-        let (base_reg, size_reg, host_ptr_reg) = if mem.has_loads && !mem.has_stores {
-            (LOAD_BASE_REG, LOAD_SIZE_REG, LOAD_HOST_PTR_REG)
-        } else {
-            (FAST_BASE_REG, FAST_SIZE_REG, FAST_HOST_PTR_REG)
-        };
-        e.sub_reg(OFF_REG, ADDR_REG, base_reg);
-        e.cmp_reg(OFF_REG, size_reg);
-        let to_slow = e.pc();
-        e.b_cond(Cond::HS, 0); // patched once slow_path label is known
-
-        // Fast path: ldr T_RD, [host_ptr_reg, OFF_REG]
-        match kind {
-            LoadKind::I8  => e.ldrsb_rr(T_RD, host_ptr_reg, OFF_REG),
-            LoadKind::U8  => e.ldrb_rr(T_RD, host_ptr_reg, OFF_REG),
-            LoadKind::I16 => e.ldrsh_rr(T_RD, host_ptr_reg, OFF_REG),
-            LoadKind::U16 => e.ldrh_rr(T_RD, host_ptr_reg, OFF_REG),
-            LoadKind::I32 => e.ldrsw_rr(T_RD, host_ptr_reg, OFF_REG),
-            LoadKind::U32 => e.ldr32_rr(T_RD, host_ptr_reg, OFF_REG),
-            LoadKind::I64 => e.ldr64_rr(T_RD, host_ptr_reg, OFF_REG),
-        }
-        let to_after = e.pc();
-        e.b(0); // unconditional jump past slow path; patched below
-        (Some(to_slow), Some(to_after))
+    let (to_slow_sites, to_after_site) = if mem.use_inline_fastpath() {
+        emit_inline_load(e, mem, kind)
     } else {
-        (None, None)
+        (Vec::new(), None)
     };
 
-    // Slow path (the only path for backends without an inline FP):
-    // BLR helper. addr already in x2.
+    // Slow path: BLR helper. addr already in x2.
     let slow_label = e.pc();
-    e.mov_reg(Reg(0), CPU_BASE);   // x0 = cpu
-    e.mov_reg(Reg(1), ARENA_PTR);  // x1 = arena
-    e.mov_u64(Reg(3), pc);          // x3 = pc (for fault reporting)
+    e.mov_reg(Reg(0), CPU_BASE);
+    e.mov_reg(Reg(1), ARENA_PTR);
+    e.mov_u64(Reg(3), pc);
     emit_blr_const(e, helper_target);
     emit_fault_check(e, fault_branches);
-    // Helper returned the value in x0 zero-extended; apply the same
-    // extension the inline LDR variants do.
     match kind {
         LoadKind::I8  => emit_sxtb(e, T_RD, Reg(0)),
         LoadKind::I16 => emit_sxth(e, T_RD, Reg(0)),
@@ -1918,14 +1922,115 @@ fn emit_load_call(
         }
     }
 
-    // After label: store the loaded value into rd.
     let after_label = e.pc();
-    if let (Some(to_slow), Some(to_after)) = (to_slow, to_after) {
-        patch_b_cond(e, to_slow, slow_label, Cond::HS);
+    patch_inline_to_slow(e, &to_slow_sites, slow_label);
+    if let Some(to_after) = to_after_site {
         patch_b(e, to_after, after_label);
     }
     emit_store_xreg(e, pin, op_idx,rd, T_RD);
     EmitOutcome::Straight
+}
+
+/// Emit the inline fast-path probe for a load. Returns the list of
+/// branch sites that must be patched to the slow-path label, plus
+/// the unconditional `b` site jumping over the slow path.
+///
+/// **ContigArena** emits one bounds-check + the load.
+/// **SparsePages** (M10.6b) emits a page-num check, a perm bit
+/// check, an optional page-boundary check, and the load.
+fn emit_inline_load(e: &mut Emit, mem: MemKind, kind: LoadKind) -> (Vec<usize>, Option<usize>) {
+    let mut to_slow: Vec<usize> = Vec::new();
+    match mem.backend {
+        BackendKind::ContigArena => {
+            let (base_reg, size_reg, host_ptr_reg) = if mem.has_loads && !mem.has_stores {
+                (LOAD_BASE_REG, LOAD_SIZE_REG, LOAD_HOST_PTR_REG)
+            } else {
+                (FAST_BASE_REG, FAST_SIZE_REG, FAST_HOST_PTR_REG)
+            };
+            e.sub_reg(OFF_REG, ADDR_REG, base_reg);
+            e.cmp_reg(OFF_REG, size_reg);
+            to_slow.push(e.pc());
+            e.b_cond(Cond::HS, 0);
+            emit_inline_load_at(e, kind, host_ptr_reg);
+        }
+        BackendKind::SparsePages => {
+            // page_num = addr >> 12.
+            e.lsr_imm64(T_TMP, ADDR_REG, 12);
+            // Miss if page number doesn't match cached snapshot.
+            e.cmp_reg(T_TMP, SPARSE_PAGE_NUM_REG);
+            to_slow.push(e.pc());
+            e.b_cond(Cond::NE, 0);
+            // Permission miss: R bit (=0) clear → fault.
+            // tbz Wt, #0, slow.
+            to_slow.push(e.pc());
+            e.tbz(SPARSE_PAGE_PERM_REG, 0, 0);
+            // Compute offset = addr & 0xFFF into OFF_REG.
+            e.and_imm_lowbits(OFF_REG, ADDR_REG, 12);
+            // Page-bound check: cross-page if `offset > 0x1000 - N`.
+            // Skipped for N=1 (a 1-byte access never crosses).
+            let n_bytes: u16 = match kind {
+                LoadKind::I8 | LoadKind::U8 => 1,
+                LoadKind::I16 | LoadKind::U16 => 2,
+                LoadKind::I32 | LoadKind::U32 => 4,
+                LoadKind::I64 => 8,
+            };
+            if n_bytes > 1 {
+                e.cmp_imm(OFF_REG, 0x1000 - n_bytes);
+                to_slow.push(e.pc());
+                e.b_cond(Cond::HI, 0);
+            }
+            emit_inline_load_at(e, kind, SPARSE_PAGE_HOST_REG);
+        }
+    }
+    let to_after = e.pc();
+    e.b(0);
+    (to_slow, Some(to_after))
+}
+
+#[inline]
+fn emit_inline_load_at(e: &mut Emit, kind: LoadKind, base: Reg) {
+    match kind {
+        LoadKind::I8 => e.ldrsb_rr(T_RD, base, OFF_REG),
+        LoadKind::U8 => e.ldrb_rr(T_RD, base, OFF_REG),
+        LoadKind::I16 => e.ldrsh_rr(T_RD, base, OFF_REG),
+        LoadKind::U16 => e.ldrh_rr(T_RD, base, OFF_REG),
+        LoadKind::I32 => e.ldrsw_rr(T_RD, base, OFF_REG),
+        LoadKind::U32 => e.ldr32_rr(T_RD, base, OFF_REG),
+        LoadKind::I64 => e.ldr64_rr(T_RD, base, OFF_REG),
+    }
+}
+
+/// Patch every "to slow" branch site in `sites` to target `label`.
+/// `b.cond` and `tbz` share the inline check's failure-routing —
+/// each site is a placeholder for a different conditional branch
+/// kind, so we re-decode the placeholder word's class from the
+/// opcode bits and emit the right patched form.
+fn patch_inline_to_slow(e: &mut Emit, sites: &[usize], label: usize) {
+    for &site in sites {
+        let off = label as i32 - site as i32;
+        debug_assert!(off & 0x3 == 0);
+        // Read the placeholder word to discriminate the branch kind.
+        let placeholder = u32::from_le_bytes([
+            e.buf[site],
+            e.buf[site + 1],
+            e.buf[site + 2],
+            e.buf[site + 3],
+        ]);
+        // tbz/tbnz: top byte is 0x36 / 0x37 (sf:b5 = 0:0); for the
+        // 64-bit form (sf=1) it's 0xB6 / 0xB7. We only emit the
+        // 32-bit form (`Wt`) here so the byte is 0x36.
+        let high_byte = (placeholder >> 24) & 0xff;
+        let imm14_field = ((off >> 2) as u32) & 0x3fff;
+        let imm19_field = ((off >> 2) as u32) & 0x0007_ffff;
+        let patched = if high_byte == 0x36 || high_byte == 0x37 || high_byte == 0xb6 || high_byte == 0xb7 {
+            // TBZ/TBNZ: preserve top 1 + b40 (19:16) + Rt (4:0); replace imm14 (18:5).
+            (placeholder & 0xfff8_001f) | (imm14_field << 5)
+        } else {
+            // b.cond: opcode 0101_0100 .... cond (low 4 bits). Replace imm19 (23:5).
+            (placeholder & 0xff00_001f) | (imm19_field << 5)
+        };
+        e.patch(site, patched);
+    }
 }
 
 /// Look up the helper-call address for a load of `kind` on `backend`.
@@ -1977,40 +2082,78 @@ fn emit_store_call(
     emit_add_const(e, ADDR_REG, T_RS1, imm as u64);
 
     let helper_target = store_helper_addr(size, mem.backend) as u64;
-    let inline_fp = mem.use_inline_fastpath();
-
-    let (to_slow, to_after) = if inline_fp {
-        e.sub_reg(OFF_REG, ADDR_REG, FAST_BASE_REG);
-        e.cmp_reg(OFF_REG, FAST_SIZE_REG);
-        let to_slow = e.pc();
-        e.b_cond(Cond::HS, 0);
-        match size {
-            StoreSize::B => e.strb_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
-            StoreSize::H => e.strh_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
-            StoreSize::W => e.str32_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
-            StoreSize::D => e.str64_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
-        }
-        let to_after = e.pc();
-        e.b(0);
-        (Some(to_slow), Some(to_after))
+    let (to_slow_sites, to_after_site) = if mem.use_inline_fastpath() {
+        emit_inline_store(e, mem, size)
     } else {
-        (None, None)
+        (Vec::new(), None)
     };
 
     // Slow path: BLR helper. x2 (addr), x3 (val) already set.
     let slow_label = e.pc();
     e.mov_reg(Reg(0), CPU_BASE);
     e.mov_reg(Reg(1), ARENA_PTR);
-    e.mov_u64(Reg(4), pc); // x4 = pc
+    e.mov_u64(Reg(4), pc);
     emit_blr_const(e, helper_target);
     emit_fault_check(e, fault_branches);
 
     let after_label = e.pc();
-    if let (Some(to_slow), Some(to_after)) = (to_slow, to_after) {
-        patch_b_cond(e, to_slow, slow_label, Cond::HS);
+    patch_inline_to_slow(e, &to_slow_sites, slow_label);
+    if let Some(to_after) = to_after_site {
         patch_b(e, to_after, after_label);
     }
     EmitOutcome::Straight
+}
+
+/// Emit the inline fast-path probe for a store. Mirrors
+/// [`emit_inline_load`] but with the `W` perm bit (= 1) on the
+/// page-walk and `STR` instead of `LDR` at the fast tail.
+fn emit_inline_store(e: &mut Emit, mem: MemKind, size: StoreSize) -> (Vec<usize>, Option<usize>) {
+    let mut to_slow: Vec<usize> = Vec::new();
+    match mem.backend {
+        BackendKind::ContigArena => {
+            // Stores always probe the RW (store) region.
+            e.sub_reg(OFF_REG, ADDR_REG, FAST_BASE_REG);
+            e.cmp_reg(OFF_REG, FAST_SIZE_REG);
+            to_slow.push(e.pc());
+            e.b_cond(Cond::HS, 0);
+            emit_inline_store_at(e, size, FAST_HOST_PTR_REG);
+        }
+        BackendKind::SparsePages => {
+            e.lsr_imm64(T_TMP, ADDR_REG, 12);
+            e.cmp_reg(T_TMP, SPARSE_PAGE_NUM_REG);
+            to_slow.push(e.pc());
+            e.b_cond(Cond::NE, 0);
+            // W bit = 1. tbz Wt, #1, slow.
+            to_slow.push(e.pc());
+            e.tbz(SPARSE_PAGE_PERM_REG, 1, 0);
+            e.and_imm_lowbits(OFF_REG, ADDR_REG, 12);
+            let n_bytes: u16 = match size {
+                StoreSize::B => 1,
+                StoreSize::H => 2,
+                StoreSize::W => 4,
+                StoreSize::D => 8,
+            };
+            if n_bytes > 1 {
+                e.cmp_imm(OFF_REG, 0x1000 - n_bytes);
+                to_slow.push(e.pc());
+                e.b_cond(Cond::HI, 0);
+            }
+            emit_inline_store_at(e, size, SPARSE_PAGE_HOST_REG);
+        }
+    }
+    let to_after = e.pc();
+    e.b(0);
+    (to_slow, Some(to_after))
+}
+
+#[inline]
+fn emit_inline_store_at(e: &mut Emit, size: StoreSize, base: Reg) {
+    match size {
+        StoreSize::B => e.strb_rr(Reg(3), base, OFF_REG),
+        StoreSize::H => e.strh_rr(Reg(3), base, OFF_REG),
+        StoreSize::W => e.str32_rr(Reg(3), base, OFF_REG),
+        StoreSize::D => e.str64_rr(Reg(3), base, OFF_REG),
+    }
 }
 
 /// Emit a JALR / indirect-branch sequence with an inline probe of
@@ -2113,7 +2256,12 @@ fn emit_jalr_ic(
     e.patch(to_slow_miss, 0x54000000 | (imm19 << 5) | (Cond::NE as u32));
 }
 
-/// Patch a placeholder `b.cond` at `site` to target `label`.
+/// Patch a placeholder `b.cond` at `site` to target `label`. M10.6b
+/// migrated the inline-load/store sites to [`patch_inline_to_slow`]
+/// (which handles multiple cond-codes per probe), but this one-shot
+/// helper is still used by other emit paths (branch terminators,
+/// linking-exit budget check, JALR IC) — kept for them.
+#[allow(dead_code)]
 fn patch_b_cond(e: &mut Emit, site: usize, label: usize, cond: Cond) {
     let off = label as i32 - site as i32;
     debug_assert!(off & 0x3 == 0);
@@ -2920,17 +3068,13 @@ fn ir_allocate_hosts(block: &ir::Block, mem: MemKind) -> Option<(Vec<Reg>, Vec<R
         last_use[v.idx()] = term_op;
     }
 
-    // Pool selection mirrors `pin_for_ops`: with an inline fast
-    // path the region cache reserves 3 callee-saves; without it
-    // (SparsePages in M10.6), all 6 slots are pinning-available.
-    let host_pool: Vec<Reg> = if !mem.use_inline_fastpath() {
-        PIN_HOSTS_FULL.to_vec()
-    } else {
-        match (mem.has_loads, mem.has_stores) {
-            (false, false) => PIN_HOSTS_FULL.to_vec(),
-            (true, false) => vec![Reg(26), Reg(27), Reg(28)],
-            (_, true) => vec![Reg(23), Reg(24), Reg(25)],
-        }
+    // Pool selection mirrors `pin_for_ops` — see there for the
+    // backend-specific reservations.
+    let host_pool: Vec<Reg> = match (mem.backend, mem.has_loads, mem.has_stores) {
+        (_, false, false) => PIN_HOSTS_FULL.to_vec(),
+        (BackendKind::ContigArena, true, false) => vec![Reg(26), Reg(27), Reg(28)],
+        (BackendKind::ContigArena, _, true) => vec![Reg(23), Reg(24), Reg(25)],
+        (BackendKind::SparsePages, _, _) => vec![Reg(23), Reg(24), Reg(25)],
     };
 
     let mut slot_expire: Vec<Option<usize>> = vec![None; host_pool.len()];
@@ -3103,32 +3247,10 @@ fn emit_ir_load(
     emit_add_const(e, ADDR_REG, base_host, imm as u64);
 
     let helper_target = load_helper_addr(kind, mem.backend) as u64;
-    let inline_fp = mem.use_inline_fastpath();
-
-    let (to_slow, to_after) = if inline_fp {
-        let (region_base, region_size, region_host_ptr) = if mem.has_loads && !mem.has_stores {
-            (LOAD_BASE_REG, LOAD_SIZE_REG, LOAD_HOST_PTR_REG)
-        } else {
-            (FAST_BASE_REG, FAST_SIZE_REG, FAST_HOST_PTR_REG)
-        };
-        e.sub_reg(OFF_REG, ADDR_REG, region_base);
-        e.cmp_reg(OFF_REG, region_size);
-        let to_slow = e.pc();
-        e.b_cond(Cond::HS, 0);
-        match kind {
-            LoadKind::I8 => e.ldrsb_rr(T_RD, region_host_ptr, OFF_REG),
-            LoadKind::U8 => e.ldrb_rr(T_RD, region_host_ptr, OFF_REG),
-            LoadKind::I16 => e.ldrsh_rr(T_RD, region_host_ptr, OFF_REG),
-            LoadKind::U16 => e.ldrh_rr(T_RD, region_host_ptr, OFF_REG),
-            LoadKind::I32 => e.ldrsw_rr(T_RD, region_host_ptr, OFF_REG),
-            LoadKind::U32 => e.ldr32_rr(T_RD, region_host_ptr, OFF_REG),
-            LoadKind::I64 => e.ldr64_rr(T_RD, region_host_ptr, OFF_REG),
-        }
-        let to_after = e.pc();
-        e.b(0);
-        (Some(to_slow), Some(to_after))
+    let (to_slow_sites, to_after_site) = if mem.use_inline_fastpath() {
+        emit_inline_load(e, mem, kind)
     } else {
-        (None, None)
+        (Vec::new(), None)
     };
 
     let slow_label = e.pc();
@@ -3147,8 +3269,8 @@ fn emit_ir_load(
     }
 
     let after_label = e.pc();
-    if let (Some(to_slow), Some(to_after)) = (to_slow, to_after) {
-        patch_b_cond(e, to_slow, slow_label, Cond::HS);
+    patch_inline_to_slow(e, &to_slow_sites, slow_label);
+    if let Some(to_after) = to_after_site {
         patch_b(e, to_after, after_label);
     }
 
@@ -3176,24 +3298,10 @@ fn emit_ir_store(
     emit_add_const(e, ADDR_REG, base_host, imm as u64);
 
     let helper_target = store_helper_addr(size, mem.backend) as u64;
-    let inline_fp = mem.use_inline_fastpath();
-
-    let (to_slow, to_after) = if inline_fp {
-        e.sub_reg(OFF_REG, ADDR_REG, FAST_BASE_REG);
-        e.cmp_reg(OFF_REG, FAST_SIZE_REG);
-        let to_slow = e.pc();
-        e.b_cond(Cond::HS, 0);
-        match size {
-            StoreSize::B => e.strb_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
-            StoreSize::H => e.strh_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
-            StoreSize::W => e.str32_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
-            StoreSize::D => e.str64_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
-        }
-        let to_after = e.pc();
-        e.b(0);
-        (Some(to_slow), Some(to_after))
+    let (to_slow_sites, to_after_site) = if mem.use_inline_fastpath() {
+        emit_inline_store(e, mem, size)
     } else {
-        (None, None)
+        (Vec::new(), None)
     };
 
     let slow_label = e.pc();
@@ -3204,8 +3312,8 @@ fn emit_ir_store(
     emit_fault_check(e, fault_branches);
 
     let after_label = e.pc();
-    if let (Some(to_slow), Some(to_after)) = (to_slow, to_after) {
-        patch_b_cond(e, to_slow, slow_label, Cond::HS);
+    patch_inline_to_slow(e, &to_slow_sites, slow_label);
+    if let Some(to_after) = to_after_site {
         patch_b(e, to_after, after_label);
     }
 }
