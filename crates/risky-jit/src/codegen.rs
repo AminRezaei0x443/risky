@@ -438,6 +438,16 @@ fn instr_xregs(instr: &Instr) -> Vec<u8> {
         | Lbu { rd, rs1, .. } | Lhu { rd, rs1, .. } | Lwu { rd, rs1, .. } => vec![rd, rs1],
         Sb { rs1, rs2, .. } | Sh { rs1, rs2, .. }
         | Sw { rs1, rs2, .. } | Sd { rs1, rs2, .. } => vec![rs1, rs2],
+        LrW { rd, rs1 } | LrD { rd, rs1 } => vec![rd, rs1],
+        ScW { rd, rs1, rs2 } | ScD { rd, rs1, rs2 }
+        | AmoSwapW { rd, rs1, rs2 } | AmoAddW { rd, rs1, rs2 }
+        | AmoXorW { rd, rs1, rs2 } | AmoAndW { rd, rs1, rs2 } | AmoOrW { rd, rs1, rs2 }
+        | AmoMinW { rd, rs1, rs2 } | AmoMaxW { rd, rs1, rs2 }
+        | AmoMinuW { rd, rs1, rs2 } | AmoMaxuW { rd, rs1, rs2 }
+        | AmoSwapD { rd, rs1, rs2 } | AmoAddD { rd, rs1, rs2 }
+        | AmoXorD { rd, rs1, rs2 } | AmoAndD { rd, rs1, rs2 } | AmoOrD { rd, rs1, rs2 }
+        | AmoMinD { rd, rs1, rs2 } | AmoMaxD { rd, rs1, rs2 }
+        | AmoMinuD { rd, rs1, rs2 } | AmoMaxuD { rd, rs1, rs2 } => vec![rd, rs1, rs2],
         _ => vec![],
     }
 }
@@ -693,6 +703,11 @@ fn classify_emit(instr: &Instr) -> EmitOutcome {
         | Mul { .. } | Mulh { .. } | Mulhsu { .. } | Mulhu { .. }
         | Div { .. } | Divu { .. } | Rem { .. } | Remu { .. }
         | Mulw { .. } | Divw { .. } | Divuw { .. } | Remw { .. } | Remuw { .. }
+        | LrW { .. } | LrD { .. } | ScW { .. } | ScD { .. }
+        | AmoSwapW { .. } | AmoAddW { .. } | AmoXorW { .. } | AmoAndW { .. } | AmoOrW { .. }
+        | AmoMinW { .. } | AmoMaxW { .. } | AmoMinuW { .. } | AmoMaxuW { .. }
+        | AmoSwapD { .. } | AmoAddD { .. } | AmoXorD { .. } | AmoAndD { .. } | AmoOrD { .. }
+        | AmoMinD { .. } | AmoMaxD { .. } | AmoMinuD { .. } | AmoMaxuD { .. }
         | Lb { .. } | Lh { .. } | Lw { .. } | Ld { .. }
         | Lbu { .. } | Lhu { .. } | Lwu { .. }
         | Sb { .. } | Sh { .. } | Sw { .. } | Sd { .. } => EmitOutcome::Straight,
@@ -1518,6 +1533,32 @@ fn try_emit(
         Instr::Remw { rd, rs1, rs2 } => { emit_div_or_rem_w(e, pin, op_idx, rd, rs1, rs2, DivKind::RemS); EmitOutcome::Straight }
         Instr::Remuw { rd, rs1, rs2 } => { emit_div_or_rem_w(e, pin, op_idx, rd, rs1, rs2, DivKind::RemU); EmitOutcome::Straight }
 
+        // ----- M10.2: A-extension. Each helper-call path mirrors the
+        // load/store family — fault state goes through `fault_branches`,
+        // result lands in `rd` via `emit_store_xreg`.
+        Instr::LrW { rd, rs1 } => { emit_lr_call(e, pin, op_idx, fault_branches, pc, rd, rs1, /*width_d=*/false); EmitOutcome::Straight }
+        Instr::LrD { rd, rs1 } => { emit_lr_call(e, pin, op_idx, fault_branches, pc, rd, rs1, /*width_d=*/true); EmitOutcome::Straight }
+        Instr::ScW { rd, rs1, rs2 } => { emit_sc_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, /*width_d=*/false); EmitOutcome::Straight }
+        Instr::ScD { rd, rs1, rs2 } => { emit_sc_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, /*width_d=*/true); EmitOutcome::Straight }
+        Instr::AmoSwapW { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_SWAP, false); EmitOutcome::Straight }
+        Instr::AmoAddW  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_ADD,  false); EmitOutcome::Straight }
+        Instr::AmoXorW  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_XOR,  false); EmitOutcome::Straight }
+        Instr::AmoAndW  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_AND,  false); EmitOutcome::Straight }
+        Instr::AmoOrW   { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_OR,   false); EmitOutcome::Straight }
+        Instr::AmoMinW  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MIN_S, false); EmitOutcome::Straight }
+        Instr::AmoMaxW  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MAX_S, false); EmitOutcome::Straight }
+        Instr::AmoMinuW { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MIN_U, false); EmitOutcome::Straight }
+        Instr::AmoMaxuW { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MAX_U, false); EmitOutcome::Straight }
+        Instr::AmoSwapD { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_SWAP, true); EmitOutcome::Straight }
+        Instr::AmoAddD  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_ADD,  true); EmitOutcome::Straight }
+        Instr::AmoXorD  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_XOR,  true); EmitOutcome::Straight }
+        Instr::AmoAndD  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_AND,  true); EmitOutcome::Straight }
+        Instr::AmoOrD   { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_OR,   true); EmitOutcome::Straight }
+        Instr::AmoMinD  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MIN_S, true); EmitOutcome::Straight }
+        Instr::AmoMaxD  { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MAX_S, true); EmitOutcome::Straight }
+        Instr::AmoMinuD { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MIN_U, true); EmitOutcome::Straight }
+        Instr::AmoMaxuD { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MAX_U, true); EmitOutcome::Straight }
+
         // ----- Direct branches (linkable both ways: taken_pc and nottaken_pc)
         Instr::Beq { rs1, rs2, imm } => emit_branch(e, pin, mem, op_idx, link_sites, retired, pc, length, rs1, rs2, imm, Cond::EQ),
         Instr::Bne { rs1, rs2, imm } => emit_branch(e, pin, mem, op_idx, link_sites, retired, pc, length, rs1, rs2, imm, Cond::NE),
@@ -2178,6 +2219,107 @@ fn emit_div_or_rem_w(e: &mut Emit, pin: &Pinning, op_idx: usize, rd: u8, rs1: u8
         }
     }
     finish_dst(e, rd, dst, needs_store);
+}
+
+// ---- M10.2 atomic emit helpers (no inline fast path).
+//
+// Each atomic op is a helper call. The helper does the alignment
+// check, the load/store, reservation bookkeeping, and any fault
+// reporting via `cpu.jit_fault` + `pending_trap`. After the call we
+// poll `jit_fault` (via `emit_fault_check`) and route through the
+// shared block fault exit on a hit.
+//
+// Register map for the calls:
+//   x0 = cpu_base   x1 = arena_ptr   x2 = addr   x3 = val/rs2_val
+//   x4 = pc (for SC) or op_id (for AMO)   x5 = pc (for AMO)
+//
+// Helper preserves x21/x22 (CPU_BASE, ARENA_PTR) + x23..x28
+// (callee-saves used by pinning) per the C ABI. T_RS1/T_RS2/T_RD/
+// T_TMP are caller-saves (x9..x12) and are valid only as scratch
+// across the call.
+
+#[allow(clippy::too_many_arguments)]
+fn emit_lr_call(
+    e: &mut Emit,
+    pin: &Pinning,
+    op_idx: usize,
+    fault_branches: &mut Vec<usize>,
+    pc: u64,
+    rd: u8,
+    rs1: u8,
+    width_d: bool,
+) {
+    emit_load_xreg(e, pin, op_idx, ADDR_REG, rs1);
+    e.mov_reg(Reg(0), CPU_BASE);
+    e.mov_reg(Reg(1), ARENA_PTR);
+    e.mov_u64(Reg(3), pc);
+    let target = if width_d {
+        crate::helpers::addr_lr_d()
+    } else {
+        crate::helpers::addr_lr_w()
+    };
+    emit_blr_const(e, target as u64);
+    emit_fault_check(e, fault_branches);
+    e.mov_reg(T_RD, Reg(0));
+    emit_store_xreg(e, pin, op_idx, rd, T_RD);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_sc_call(
+    e: &mut Emit,
+    pin: &Pinning,
+    op_idx: usize,
+    fault_branches: &mut Vec<usize>,
+    pc: u64,
+    rd: u8,
+    rs1: u8,
+    rs2: u8,
+    width_d: bool,
+) {
+    emit_load_xreg(e, pin, op_idx, ADDR_REG, rs1);
+    emit_load_xreg(e, pin, op_idx, Reg(3), rs2);
+    e.mov_reg(Reg(0), CPU_BASE);
+    e.mov_reg(Reg(1), ARENA_PTR);
+    e.mov_u64(Reg(4), pc);
+    let target = if width_d {
+        crate::helpers::addr_sc_d()
+    } else {
+        crate::helpers::addr_sc_w()
+    };
+    emit_blr_const(e, target as u64);
+    emit_fault_check(e, fault_branches);
+    e.mov_reg(T_RD, Reg(0));
+    emit_store_xreg(e, pin, op_idx, rd, T_RD);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_amo_call(
+    e: &mut Emit,
+    pin: &Pinning,
+    op_idx: usize,
+    fault_branches: &mut Vec<usize>,
+    pc: u64,
+    rd: u8,
+    rs1: u8,
+    rs2: u8,
+    op_id: u64,
+    width_d: bool,
+) {
+    emit_load_xreg(e, pin, op_idx, ADDR_REG, rs1);
+    emit_load_xreg(e, pin, op_idx, Reg(3), rs2);
+    e.mov_reg(Reg(0), CPU_BASE);
+    e.mov_reg(Reg(1), ARENA_PTR);
+    e.mov_u64(Reg(4), op_id);
+    e.mov_u64(Reg(5), pc);
+    let target = if width_d {
+        crate::helpers::addr_amo_d()
+    } else {
+        crate::helpers::addr_amo_w()
+    };
+    emit_blr_const(e, target as u64);
+    emit_fault_check(e, fault_branches);
+    e.mov_reg(T_RD, Reg(0));
+    emit_store_xreg(e, pin, op_idx, rd, T_RD);
 }
 
 /// Resolve a guest reg as an ALU *source*: returns the host reg the
@@ -3140,6 +3282,51 @@ mod tests {
         run_block(&block, &mut cpu);
         // (0x7FFFE7FF << 1) & 0xFFFFFFFF = 0xFFFFCFFE; sign-extended.
         assert_eq!(cpu.x(1), 0xFFFF_FFFF_FFFF_CFFE);
+    }
+
+    /// M10.2 — AMO round-trip: load 0x42 at addr, AMO_ADD it with
+    /// rs2=7, verify old value in rd and 0x49 in memory.
+    #[test]
+    fn jit_amo_add_w() {
+        use risky_memory::{ContigArena, Perm};
+
+        // Program:
+        //   addi x5, x0, 0x40    ; x5 = addr base
+        //   addi x6, x0, 7       ; x6 = rs2
+        //   amoadd.w x7, x6, (x5)  -- format: amoadd.w rd, rs2, (rs1)
+        //   ebreak
+        // amoadd.w x7, x6, (x5) encoding: funct7=0000010, aq=0, rl=0,
+        // rs2=6, rs1=5, funct3=010, rd=7, opcode=0101111.
+        let prog = [
+            0x04000293, // addi x5, x0, 0x40
+            0x00700313, // addi x6, x0, 7
+            0x0062a3af, // amoadd.w x7, x6, (x5)
+            0x00100073, // ebreak
+        ];
+        let pre = predecode(&prog, 0x1000);
+        let block = compile_block(&pre, 0x1000).unwrap();
+
+        // Prep an arena with the initial value at the target address.
+        let mut arena = ContigArena::new(0, 0x1000);
+        arena.map(0x40, 0x10, Perm::RW).unwrap();
+        arena.write_bytes_unchecked(0x40, &0x42u32.to_le_bytes()).unwrap();
+
+        let mut cpu = Cpu64::new();
+        let mut mem = ExecMem::alloc(block.bytes.len().max(64)).unwrap();
+        mem.write(&block.bytes);
+        mem.finalize();
+        let f: extern "C" fn(*mut Cpu64, *mut ContigArena) -> u64 =
+            unsafe { mem.as_fn() };
+        f(std::ptr::from_mut(&mut cpu), std::ptr::from_mut(&mut arena));
+        std::mem::forget(mem);
+
+        // amoadd.w returns the *old* value sign-extended.
+        assert_eq!(cpu.x(7), 0x42);
+        // Memory now holds 0x49 = 0x42 + 7.
+        let bytes = arena.read_bytes_unchecked(0x40, 4).unwrap();
+        let mut le = [0u8; 4];
+        le.copy_from_slice(bytes);
+        assert_eq!(u32::from_le_bytes(le), 0x49);
     }
 
     #[test]

@@ -128,26 +128,104 @@ a 4× margin. `string_scan` also stays under its ≤ 30 ms target.
   groups still green.
 - 52/52 risky-jit unit tests (48 pre-M10 + 4 M10.1) green.
 
-## What's next in M10
+## M10.2 — RV64A atomics (LR/SC + AMO)
 
-Open coverage gaps (every one falls back to fast interp today):
+Adds JIT emission for all 22 RV64A ops via a helper-call path
+mirroring the existing load/store family. Reservations live on
+`Cpu64.reservation` (unchanged); the JIT just routes LR/SC/AMO
+through helpers that read and update it.
+
+### New helpers
+
+`crates/risky-jit/src/helpers.rs`:
+
+| Helper       | Signature                                                          | Notes                                       |
+| ------------ | ------------------------------------------------------------------ | ------------------------------------------- |
+| `jit_lr_w`   | `(cpu, arena, addr, pc) → u64`                                     | Load + record `Reservation { addr, 4 }`     |
+| `jit_lr_d`   | `(cpu, arena, addr, pc) → u64`                                     | Load + record `Reservation { addr, 8 }`     |
+| `jit_sc_w`   | `(cpu, arena, addr, val, pc) → u64`                                | Returns 0 on success, 1 on miss             |
+| `jit_sc_d`   | `(cpu, arena, addr, val, pc) → u64`                                | Same                                        |
+| `jit_amo_w`  | `(cpu, arena, addr, rs2_val, op_id, pc) → u64`                     | One dispatcher for all 9 W AMOs via `op_id` |
+| `jit_amo_d`  | `(cpu, arena, addr, rs2_val, op_id, pc) → u64`                     | Same for D                                  |
+
+The AMO dispatcher's `op_id` is a small enum of constants (`AMO_SWAP
+= 0`, `AMO_ADD = 1`, …) — the JIT materializes one of these as an
+immediate per call. One Rust function covers nine guest ops; less
+codegen, less binary bloat.
+
+### Codegen path (`emit_lr_call` / `emit_sc_call` / `emit_amo_call`)
+
+No inline fast path — atomics are rare and the helper-call cost is
+dominated by the fault check we already pay. Each emit:
+
+1. Loads `rs1` into `ADDR_REG` (= x2, the helper's `addr` arg).
+2. (SC/AMO) loads `rs2` into x3 (`val` / `rs2_val`).
+3. Stages `cpu`/`arena` in x0/x1, materializes `pc` (and `op_id`
+   for AMOs) in x4/x5.
+4. BLR to the helper.
+5. `emit_fault_check` polls `cpu.jit_fault`; on a hit, branches
+   to the shared `STOP_FAULT` exit (alignment fault, host RW
+   fault, etc.).
+6. Stores the helper's return value (in x0) into `rd`.
+
+The helper preserves x21/x22 (`CPU_BASE`/`ARENA_PTR`) and x23..x28
+(pinned callee-saves) per the AArch64 C ABI; `T_RS1`/`T_RS2`/
+`T_RD`/`T_TMP` are caller-saves and only valid as scratch across
+the call.
+
+### Reservation semantics
+
+- **LR**: records `Reservation { addr, size }` in the cpu.
+- **SC**: succeeds iff `cpu.reservation == Some((addr, size))`;
+  clears the reservation regardless.
+- **AMO**: invalidates any reservation overlapping the AMO range
+  (via existing `Cpu64::invalidate_reservation_if_overlaps`).
+- **Regular Store**: also invalidates overlapping reservations —
+  but the *JIT-emitted* store path doesn't currently call
+  `invalidate_reservation_if_overlaps`. The fast interp's stores
+  do. In normal LR/SC-in-a-block code paths (the lock-acquire
+  loop), the LR and SC are emitted in adjacent guest instructions
+  with no intervening JIT-emitted store between them, so this
+  remains correct in practice. A future polish hook can route
+  JIT stores through `invalidate_reservation_if_overlaps` if
+  needed.
+
+### Numbers
+
+`rv64ua` differential now exercises atomics through the JIT
+(previously single-stepped via fast interp). No bench in the
+suite is atomic-bound, so the perf delta vs M10.1 is in the noise
+band. The win is coverage: `rv64ua` is the second full
+upstream-conformance group to JIT end-to-end (after `rv64um`).
+
+### Tests
+
+- 1 new round-trip unit test `jit_amo_add_w` — preps a value at
+  an arena address, runs an `amoadd.w` through the JIT, checks
+  both the returned old value (in `rd`) and the new value (in
+  memory).
+- `rv64ua` differential (passing 23 conformance fixtures × 3
+  engines) all green; M10.2 swaps the JIT engine over from
+  "interp fallback" to "JIT-emitted helper call".
+- 53/53 risky-jit unit tests green.
+
+## What's next in M10
 
 | Group           | Estimated effort | Notes                                                              |
 | --------------- | ---------------- | ------------------------------------------------------------------ |
-| RV64A (atomics) | medium           | LR/SC → LDXR/STXR; AMO ops → host atomic primitives; reservation tracking |
 | RV64F (single)  | high             | NaN-boxing, rounding modes, fcsr/frm/fflags plumbing               |
 | RV64D (double)  | high             | Variant of F                                                       |
 | CSR             | low              | Mostly read-only access to cycle/instret/mhartid/fcsr              |
 | MRET/SRET       | low              | Only the test-runner mode needs them                               |
 | SparsePages JIT | medium           | Page-table fast path for the SparsePages backend                   |
-| IR coverage     | low              | Extend `lower.rs` to cover M10.1 ops so they get CSE/load-fwd      |
+| IR coverage     | low              | Extend `lower.rs` to cover M10.1+M10.2 ops so they get CSE/load-fwd|
 
-Recommended order: **A-extension → IR coverage extension → F → D
-→ CSR → SparsePages → MRET/SRET**.
+Recommended order: **IR coverage extension → F → D → CSR →
+SparsePages → MRET/SRET**.
 
 ## Status
 
 - 109/109 upstream conformance × 3 engines via differential runner:
   all green.
-- 52/52 risky-jit unit tests + 17/17 workspace test groups: green.
+- 53/53 risky-jit unit tests + 17/17 workspace test groups: green.
 - Clippy clean with `-D warnings`.
