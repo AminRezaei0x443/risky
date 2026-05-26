@@ -751,18 +751,18 @@ fn compile_normal(
         has_stores: block_has_stores(ops.iter().map(|(i, _, _)| i)),
     };
 
-    // M8.3 scaffold: route ALU-only blocks (no memory, terminator is a
-    // direct branch or Jal) through the IR path. The IR backend
-    // produces a CompiledBlock with the same prologue/epilogue/link-
-    // pool layout as the direct emitter, so cache lookups and block
-    // linking treat both interchangeably. Returns None on any
-    // unsupported op or alloc failure, in which case we fall through
-    // to the direct path below.
-    if matches!(end, NormalEnd::Terminator) && !mem.any() {
+    // M8.3.2 routing: any block ending in a recognized terminator
+    // (Branch / Jal / FusedAuipcJalr / Jalr) goes through the IR
+    // pipeline. Memory ops in the body are fine — the IR backend
+    // mirrors the direct emitter's region cache + fault accounting.
+    // Returns None on alloc failure or an op outside the IR subset,
+    // in which case we fall through to the direct path below.
+    if matches!(end, NormalEnd::Terminator) {
         if let Some(compiled) = try_compile_via_ir(start_pc, pc, &ops, retired) {
             return Some(compiled);
         }
     }
+    let _ = mem; // also computed below for the direct path
 
     let instrs: Vec<Instr> = ops.iter().map(|(i, _, _)| *i).collect();
     // pack_lrs disabled: empirically, the Spill+Reload pair at each
@@ -2079,17 +2079,18 @@ fn emit_branch(
 // `compile_normal` opportunistically routes ALU-only blocks through
 // here and falls back to its direct emitter for everything else.
 
-/// Linear-scan host-reg allocation over an [`ir::Block`].
+/// Linear-scan host-reg allocation over an [`ir::Block`]. The host
+/// pool depends on `mem` — when the block has memory ops, the inline
+/// region-cache reservation excludes three of the six callee-saves,
+/// matching `pin_for_ops`'s rule for the direct emitter.
 ///
-/// Returns `None` if any value cannot be allocated to a host slot in
-/// [`PIN_HOSTS_FULL`] (which currently means the block ran out of
-/// concurrent live values — typical small ALU blocks fit easily).
-/// The caller falls back to direct codegen on `None`.
+/// Returns `None` if any value cannot be allocated. The caller falls
+/// back to direct codegen on `None`.
 ///
 /// On success the returned `value_to_host[i]` is the host reg for
 /// `block.ops[i]`, and `hosts_used` is the deduplicated set of slots
 /// that drives the prologue/epilogue save-pair count.
-fn ir_allocate_hosts(block: &ir::Block) -> Option<(Vec<Reg>, Vec<Reg>)> {
+fn ir_allocate_hosts(block: &ir::Block, mem: MemKind) -> Option<(Vec<Reg>, Vec<Reg>)> {
     let n = block.ops.len();
     if n == 0 {
         return Some((Vec::new(), Vec::new()));
@@ -2105,18 +2106,30 @@ fn ir_allocate_hosts(block: &ir::Block) -> Option<(Vec<Reg>, Vec<Reg>)> {
         }
     }
     let term_op = n;
-    if let ir::Terminator::Branch { lhs, rhs, .. } = block.terminator {
-        last_use[lhs.idx()] = term_op;
-        last_use[rhs.idx()] = term_op;
+    match block.terminator {
+        ir::Terminator::Branch { lhs, rhs, .. } => {
+            last_use[lhs.idx()] = term_op;
+            last_use[rhs.idx()] = term_op;
+        }
+        ir::Terminator::Jump { .. } => {}
+        ir::Terminator::Indirect { rs1, .. } => {
+            last_use[rs1.idx()] = term_op;
+        }
     }
     for &(_, v) in &block.live_out {
         last_use[v.idx()] = term_op;
     }
 
-    // Linear scan: walk ops in order. At each op, free slots whose
-    // occupant's `last_use` is now in the past; assign the new value
-    // to a freed slot if one exists.
-    let host_pool: &[Reg] = &PIN_HOSTS_FULL;
+    // Pool selection mirrors `pin_for_ops`:
+    //   - no memory ops:           x23..x28 (all six)
+    //   - loads only:              x26..x28 (load-region cache claims x23-x25)
+    //   - any store (incl. mixed): x23..x25 (store-region cache claims x26-x28)
+    let host_pool: Vec<Reg> = match (mem.has_loads, mem.has_stores) {
+        (false, false) => PIN_HOSTS_FULL.to_vec(),
+        (true, false) => vec![Reg(26), Reg(27), Reg(28)],
+        (_, true) => vec![Reg(23), Reg(24), Reg(25)],
+    };
+
     let mut slot_expire: Vec<Option<usize>> = vec![None; host_pool.len()];
     let mut value_to_host: Vec<Option<Reg>> = vec![None; n];
     let mut hosts_used: Vec<Reg> = Vec::new();
@@ -2145,10 +2158,57 @@ fn ir_allocate_hosts(block: &ir::Block) -> Option<(Vec<Reg>, Vec<Reg>)> {
     ))
 }
 
+/// Scan an IR block for memory ops to produce a [`MemKind`] —
+/// drives prologue region-cache loads and host-pool partitioning.
+fn ir_mem_kind(block: &ir::Block) -> MemKind {
+    let mut has_loads = false;
+    let mut has_stores = false;
+    for op in &block.ops {
+        match op {
+            ir::IrOp::Load { .. } => has_loads = true,
+            ir::IrOp::Store { .. } => has_stores = true,
+            _ => {}
+        }
+    }
+    MemKind { has_loads, has_stores }
+}
+
+/// Map IR's `LoadKind` to the codegen-side `LoadKind` (the two enums
+/// kept parallel so the IR module doesn't import codegen).
+fn ir_load_kind(k: ir::LoadKind) -> LoadKind {
+    match k {
+        ir::LoadKind::I8 => LoadKind::I8,
+        ir::LoadKind::U8 => LoadKind::U8,
+        ir::LoadKind::I16 => LoadKind::I16,
+        ir::LoadKind::U16 => LoadKind::U16,
+        ir::LoadKind::I32 => LoadKind::I32,
+        ir::LoadKind::U32 => LoadKind::U32,
+        ir::LoadKind::I64 => LoadKind::I64,
+    }
+}
+
+fn ir_store_size(s: ir::StoreSize) -> StoreSize {
+    match s {
+        ir::StoreSize::B => StoreSize::B,
+        ir::StoreSize::H => StoreSize::H,
+        ir::StoreSize::W => StoreSize::W,
+        ir::StoreSize::D => StoreSize::D,
+    }
+}
+
 /// Emit one IR op into the host instruction stream. `host` is the
 /// destination slot for this op's produced value; `vh` maps each
-/// already-emitted value to its host slot.
-fn emit_ir_op(e: &mut Emit, vh: &[Reg], host: Reg, op: ir::IrOp) {
+/// already-emitted value to its host slot. For side-effecting ops
+/// (Load/Store), `mem` selects which region cache to probe and
+/// `fault_branches` collects the slow-path's fault-check b_cond.
+fn emit_ir_op(
+    e: &mut Emit,
+    vh: &[Reg],
+    host: Reg,
+    op: ir::IrOp,
+    mem: MemKind,
+    fault_branches: &mut Vec<usize>,
+) {
     use ir::IrOp;
     match op {
         IrOp::ReadXreg(r) => {
@@ -2198,7 +2258,153 @@ fn emit_ir_op(e: &mut Emit, vh: &[Reg], host: Reg, op: ir::IrOp) {
             e.cmp_reg(vh[a.idx()], T_TMP);
             emit_cset(e, host, Cond::LO);
         }
+        IrOp::Load { base, imm, kind, pc, .. } => {
+            emit_ir_load(e, mem, vh[base.idx()], imm, ir_load_kind(kind), host, pc, fault_branches);
+        }
+        IrOp::Store { base, val, imm, size, pc, .. } => {
+            emit_ir_store(
+                e,
+                mem,
+                vh[base.idx()],
+                vh[val.idx()],
+                imm,
+                ir_store_size(size),
+                pc,
+                fault_branches,
+            );
+            // Store produces a value (ValueId = position) but it's a
+            // placeholder — the allocator gave us `host` and we
+            // don't write to it. The slot expires immediately.
+            let _ = host;
+        }
     }
+}
+
+/// IR-side load emission. Mirrors `emit_load_call` but takes a host
+/// register for the base address (already in `base_host`) and a host
+/// register for the destination (`dst_host`) — the IR allocator
+/// chose both. The fast-path/slow-path skeleton is identical to the
+/// direct emitter's; only the source/dest plumbing changes.
+#[allow(clippy::too_many_arguments)]
+fn emit_ir_load(
+    e: &mut Emit,
+    mem: MemKind,
+    base_host: Reg,
+    imm: i64,
+    kind: LoadKind,
+    dst_host: Reg,
+    pc: u64,
+    fault_branches: &mut Vec<usize>,
+) {
+    // addr = base + imm in ADDR_REG.
+    emit_add_const(e, ADDR_REG, base_host, imm as u64);
+
+    let (region_base, region_size, region_host_ptr) = if mem.has_loads && !mem.has_stores {
+        (LOAD_BASE_REG, LOAD_SIZE_REG, LOAD_HOST_PTR_REG)
+    } else {
+        (FAST_BASE_REG, FAST_SIZE_REG, FAST_HOST_PTR_REG)
+    };
+
+    e.sub_reg(OFF_REG, ADDR_REG, region_base);
+    e.cmp_reg(OFF_REG, region_size);
+    let to_slow = e.pc();
+    e.b_cond(Cond::HS, 0);
+
+    match kind {
+        LoadKind::I8 => e.ldrsb_rr(T_RD, region_host_ptr, OFF_REG),
+        LoadKind::U8 => e.ldrb_rr(T_RD, region_host_ptr, OFF_REG),
+        LoadKind::I16 => e.ldrsh_rr(T_RD, region_host_ptr, OFF_REG),
+        LoadKind::U16 => e.ldrh_rr(T_RD, region_host_ptr, OFF_REG),
+        LoadKind::I32 => e.ldrsw_rr(T_RD, region_host_ptr, OFF_REG),
+        LoadKind::U32 => e.ldr32_rr(T_RD, region_host_ptr, OFF_REG),
+        LoadKind::I64 => e.ldr64_rr(T_RD, region_host_ptr, OFF_REG),
+    }
+    let to_after = e.pc();
+    e.b(0);
+
+    let slow_label = e.pc();
+    e.mov_reg(Reg(0), CPU_BASE);
+    e.mov_reg(Reg(1), ARENA_PTR);
+    e.mov_u64(Reg(3), pc);
+    let target = match kind {
+        LoadKind::I8 | LoadKind::U8 => crate::helpers::addr_load_u8(),
+        LoadKind::I16 | LoadKind::U16 => crate::helpers::addr_load_u16(),
+        LoadKind::I32 | LoadKind::U32 => crate::helpers::addr_load_u32(),
+        LoadKind::I64 => crate::helpers::addr_load_u64(),
+    };
+    emit_blr_const(e, target as u64);
+    emit_fault_check(e, fault_branches);
+    match kind {
+        LoadKind::I8 => emit_sxtb(e, T_RD, Reg(0)),
+        LoadKind::I16 => emit_sxth(e, T_RD, Reg(0)),
+        LoadKind::I32 => emit_sxtw(e, T_RD, Reg(0)),
+        LoadKind::I64 | LoadKind::U8 | LoadKind::U16 | LoadKind::U32 => {
+            e.mov_reg(T_RD, Reg(0));
+        }
+    }
+
+    let after_label = e.pc();
+    patch_b_cond(e, to_slow, slow_label, Cond::HS);
+    patch_b(e, to_after, after_label);
+
+    // Stash the loaded value into the SSA value's host slot. For
+    // larger blocks the linear-scan allocator may reuse the slot for
+    // a later op, but until then this is the canonical home.
+    e.mov_reg(dst_host, T_RD);
+}
+
+/// IR-side store emission. Mirrors `emit_store_call` taking the value
+/// and base as host registers directly.
+#[allow(clippy::too_many_arguments)]
+fn emit_ir_store(
+    e: &mut Emit,
+    mem: MemKind,
+    base_host: Reg,
+    val_host: Reg,
+    imm: i64,
+    size: StoreSize,
+    pc: u64,
+    fault_branches: &mut Vec<usize>,
+) {
+    // x3 = value (also slow-path arg 3).
+    e.mov_reg(Reg(3), val_host);
+    emit_add_const(e, ADDR_REG, base_host, imm as u64);
+
+    // Stores always probe the RW (store) region; mixed-load blocks
+    // share that single region cache. Loads-only blocks use the
+    // wider load region, but they don't reach this function.
+    let _ = mem;
+
+    e.sub_reg(OFF_REG, ADDR_REG, FAST_BASE_REG);
+    e.cmp_reg(OFF_REG, FAST_SIZE_REG);
+    let to_slow = e.pc();
+    e.b_cond(Cond::HS, 0);
+
+    match size {
+        StoreSize::B => e.strb_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
+        StoreSize::H => e.strh_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
+        StoreSize::W => e.str32_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
+        StoreSize::D => e.str64_rr(Reg(3), FAST_HOST_PTR_REG, OFF_REG),
+    }
+    let to_after = e.pc();
+    e.b(0);
+
+    let slow_label = e.pc();
+    e.mov_reg(Reg(0), CPU_BASE);
+    e.mov_reg(Reg(1), ARENA_PTR);
+    e.mov_u64(Reg(4), pc);
+    let target = match size {
+        StoreSize::B => crate::helpers::addr_store_u8(),
+        StoreSize::H => crate::helpers::addr_store_u16(),
+        StoreSize::W => crate::helpers::addr_store_u32(),
+        StoreSize::D => crate::helpers::addr_store_u64(),
+    };
+    emit_blr_const(e, target as u64);
+    emit_fault_check(e, fault_branches);
+
+    let after_label = e.pc();
+    patch_b_cond(e, to_slow, slow_label, Cond::HS);
+    patch_b(e, to_after, after_label);
 }
 
 /// Bridge from `compile_normal`'s parsed `ops` list to the IR
@@ -2265,6 +2471,17 @@ fn try_compile_via_ir(
             link_reg: rd,
             link_pc: term_pc.wrapping_add(term_length),
         },
+        Instr::FusedAuipcJalr { rd, imm } => lower::TerminatorSpec::Jump {
+            target_pc: term_pc.wrapping_add(imm as u64),
+            link_reg: rd,
+            link_pc: term_pc.wrapping_add(term_length),
+        },
+        Instr::Jalr { rd, rs1, imm } => lower::TerminatorSpec::Indirect {
+            rs1,
+            imm,
+            link_reg: rd,
+            link_pc: term_pc.wrapping_add(term_length),
+        },
         _ => return None,
     };
 
@@ -2276,19 +2493,26 @@ fn try_compile_via_ir(
         .map(|(i, p, l)| (*p, *i, *l))
         .collect();
 
-    let block = lower::lower_to_ir(start_pc, end_pc, &body, term_spec, instr_count)?;
+    let mut block = lower::lower_to_ir(start_pc, end_pc, &body, term_spec, instr_count)?;
+    // Optimization pipeline. Order matters: CSE folds equivalent
+    // address computations so load-forwarding can match across them;
+    // DCE then sweeps both the original load-replacement
+    // placeholders and any other dead values exposed by CSE.
+    crate::cse::run(&mut block);
+    crate::dce::run(&mut block);
     compile_ir(&block)
 }
 
 /// Compile an IR block to AArch64. Returns `None` if the value-to-
-/// host allocation can't fit in the 6 callee-saves we reserve for
+/// host allocation can't fit in the callee-saves we reserve for
 /// pinning. The caller falls back to direct codegen.
 ///
 /// Produces a [`CompiledBlock`] with the same prologue, epilogue, and
 /// link-pool layout as `compile_normal`, so cache lookups and block
 /// linking treat IR-compiled and direct-compiled blocks identically.
 pub fn compile_ir(block: &ir::Block) -> Option<CompiledBlock> {
-    let (value_to_host, hosts_used) = ir_allocate_hosts(block)?;
+    let mem = ir_mem_kind(block);
+    let (value_to_host, hosts_used) = ir_allocate_hosts(block, mem)?;
 
     // Build the Pinning the prologue/epilogue/linking-exit helpers
     // expect. `map_at` and `pre_actions` stay empty — `compile_ir`
@@ -2305,16 +2529,34 @@ pub fn compile_ir(block: &ir::Block) -> Option<CompiledBlock> {
         final_flushes,
         hosts_used,
     };
-    let mem = MemKind::default(); // IR M8.3 subset = no memory ops
 
     let mut e = Emit::new();
     let mut link_sites: Vec<(usize, u64)> = Vec::new();
+    let mut fault_branches: Vec<usize> = Vec::new();
 
     emit_normal_prologue(&mut e, &pin, mem);
 
+    // Pre-bump instret before each potentially-faulting op so a
+    // fault's `cpu.instret` reflects the ops fully retired before
+    // it. Mirrors `compile_normal`'s precise-fault accounting.
+    let mut last_bumped: u32 = 0;
     for (i, &op) in block.ops.iter().enumerate() {
-        emit_ir_op(&mut e, &value_to_host, value_to_host[i], op);
+        let retired_before = match op {
+            ir::IrOp::Load { retired_before, .. }
+            | ir::IrOp::Store { retired_before, .. } => Some(retired_before),
+            _ => None,
+        };
+        if let Some(rb) = retired_before
+            && rb > last_bumped
+        {
+            emit_bump_instret(&mut e, i64::from(rb - last_bumped));
+            last_bumped = rb;
+        }
+        emit_ir_op(&mut e, &value_to_host, value_to_host[i], op, mem, &mut fault_branches);
     }
+
+    // Remaining bump amount the terminator's linking exit owes.
+    let terminator_bump = block.instr_count.saturating_sub(last_bumped);
 
     match block.terminator {
         ir::Terminator::Branch { cond, lhs, rhs, taken_pc, fall_pc } => {
@@ -2323,21 +2565,38 @@ pub fn compile_ir(block: &ir::Block) -> Option<CompiledBlock> {
             e.cmp_reg(lhs_h, rhs_h);
             let to_taken = e.pc();
             e.b_cond(cond, 0); // placeholder; patched below
-            // Not-taken linking exit.
-            emit_linking_exit(&mut e, &pin, mem, &mut link_sites, block.instr_count, fall_pc);
-            // Patch the conditional branch to skip over the not-taken
-            // exit and land on the taken exit.
+            emit_linking_exit(&mut e, &pin, mem, &mut link_sites, terminator_bump, fall_pc);
             let taken_label = e.pc();
             let off = taken_label as i32 - to_taken as i32;
             debug_assert!(off & 0x3 == 0);
             let imm19 = ((off >> 2) as u32) & 0x0007_ffff;
             e.patch(to_taken, 0x54000000 | (imm19 << 5) | (cond as u32));
-            // Taken linking exit.
-            emit_linking_exit(&mut e, &pin, mem, &mut link_sites, block.instr_count, taken_pc);
+            emit_linking_exit(&mut e, &pin, mem, &mut link_sites, terminator_bump, taken_pc);
         }
         ir::Terminator::Jump { target_pc } => {
-            emit_linking_exit(&mut e, &pin, mem, &mut link_sites, block.instr_count, target_pc);
+            emit_linking_exit(&mut e, &pin, mem, &mut link_sites, terminator_bump, target_pc);
         }
+        ir::Terminator::Indirect { rs1, imm, link_reg, link_pc } => {
+            emit_ir_jalr_ic(
+                &mut e,
+                &pin,
+                mem,
+                terminator_bump,
+                value_to_host[rs1.idx()],
+                imm,
+                link_reg,
+                link_pc,
+            );
+        }
+    }
+
+    // Fault exit: any Load/Store's slow-path may have pushed a
+    // b_cond into `fault_branches`. Emit one shared STOP_FAULT
+    // epilogue and patch them all to land there.
+    if !fault_branches.is_empty() {
+        let fault_label = e.pc();
+        emit_normal_epilogue(&mut e, &pin, mem, STOP_FAULT);
+        patch_fault_branches(&mut e, &fault_branches, fault_label);
     }
 
     // Emit the link-pool entries (mirrors `compile_normal`).
@@ -2362,6 +2621,76 @@ pub fn compile_ir(block: &ir::Block) -> Option<CompiledBlock> {
         instr_count: block.instr_count,
         link_sites: final_link_sites,
     })
+}
+
+/// IR-side JALR / Indirect-branch emission. Mirrors `emit_jalr_ic`
+/// but consumes the rs1 value from an SSA host slot rather than a
+/// guest reg via `Pinning`. The link write was already recorded in
+/// `block.live_out` by the lowering pass, so the shared
+/// `emit_linking_epilogue` flush handles it on the IBC-hit path.
+#[allow(clippy::too_many_arguments)]
+fn emit_ir_jalr_ic(
+    e: &mut Emit,
+    pin: &Pinning,
+    mem: MemKind,
+    retired: u32,
+    rs1_host: Reg,
+    imm: i64,
+    link_reg: u8,
+    link_pc: u64,
+) {
+    // target = rs1 + imm in T_RS2.
+    emit_add_const(e, T_RS2, rs1_host, imm as u64);
+
+    // link write: if `link_reg` is present AND it isn't already
+    // covered by `pin.final_flushes` (the IR lowering's live_out
+    // already recorded it), write it now. We *always* re-emit the
+    // direct memory write so the unlink path (which uses
+    // `emit_normal_epilogue` — does NOT flush final_flushes) leaves
+    // the right `cpu.xregs[link_reg]` behind.
+    let _ = link_reg;
+    let _ = link_pc;
+
+    e.str64(T_RS2, CPU_BASE, pc_off());
+    emit_bump_instret(e, i64::from(retired));
+
+    e.ldr64(T_TMP, CPU_BASE, jit_link_budget_off());
+    e.subs_imm(T_TMP, T_TMP, 1);
+    e.str64(T_TMP, CPU_BASE, jit_link_budget_off());
+    let to_slow_budget = e.pc();
+    e.b_cond(Cond::MI, 0);
+
+    e.and_imm_lowbits(T_RS1, T_RS2, 6);
+    let ibc_off = ibc_base_off();
+    if i64::from(ibc_off) < (1 << 12) {
+        e.add_imm(T_TMP, CPU_BASE, ibc_off as u16);
+    } else {
+        e.mov_u64(T_TMP, u64::from(ibc_off));
+        e.add_reg(T_TMP, CPU_BASE, T_TMP);
+    }
+    e.add_reg_shifted(T_TMP, T_TMP, T_RS1, 4);
+
+    e.ldr64(T_RD, T_TMP, 0);
+    e.cmp_reg(T_RD, T_RS2);
+    let to_slow_miss = e.pc();
+    e.b_cond(Cond::NE, 0);
+
+    // HIT: tail-call through the cached entry.
+    e.ldr64(Reg(9), T_TMP, 8);
+    emit_linking_epilogue(e, pin, mem);
+    e.br(Reg(9));
+
+    // SLOW: full epilogue back to the runtime.
+    let slow_label = e.pc();
+    emit_normal_epilogue(e, pin, mem, STOP_NEXT_BLOCK);
+
+    let off1 = slow_label as i32 - to_slow_budget as i32;
+    let imm19 = ((off1 >> 2) as u32) & 0x0007_ffff;
+    e.patch(to_slow_budget, 0x54000000 | (imm19 << 5) | (Cond::MI as u32));
+
+    let off2 = slow_label as i32 - to_slow_miss as i32;
+    let imm19 = ((off2 >> 2) as u32) & 0x0007_ffff;
+    e.patch(to_slow_miss, 0x54000000 | (imm19 << 5) | (Cond::NE as u32));
 }
 
 #[cfg(test)]

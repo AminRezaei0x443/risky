@@ -254,34 +254,239 @@ noise.)
 - The pre-existing `jit_branch_taken_falls_through_to_label` test
   now routes through the IR path implicitly — it remains green.
 
-## What's next in M8
+## M8.3.1 — DCE pass
 
-The profile and the M8.1/M8.2 outcomes together still point at the
-same target: **reduce per-op cost**, not per-block / per-access
-cost. With the IR in place, passes get their turn.
+First optimization on the IR. New file `crates/risky-jit/src/dce.rs`
+implements mark-and-sweep liveness:
 
-- **M8.3.1 — DCE.** Easiest pass on the new IR. Walk ops in reverse;
-  drop any pure op whose value never reaches the terminator,
-  another op's operand, or a `live_out` entry. Expected wins are
-  modest — LLVM already kills dead code in the guest binary — but
-  the pass is small and validates the IR's iteration shape for
-  follow-ups.
-- **M8.3.2 — Memory ops + JALR in IR.** Extends coverage to most
-  remaining `compile_normal` blocks. Side-effecting opcodes need
-  ordering constraints (memory ops can't reorder past other memory
-  ops); the IR gains a `Load`/`Store` variant tagged with the
-  source guest PC for precise-fault reporting.
-- **M8.4 — Load forwarding / CSE.** Within a trace, detect
-  `sd x, off(sp); … ; ld y, off(sp)` and forward the stored value.
-  Significant for function prologues that immediately push the same
-  regs they then pop.
+1. **Seed** the live set with values the terminator consumes
+   (Branch's `lhs`/`rhs`) and every `live_out` entry.
+2. **Propagate** backwards: walk ops from last to first; for each
+   live op, mark its `value_operands()` live.
+3. **Sweep**: compact `block.ops` to keep only live ops, build an
+   old→new `ValueId` remap, rewrite every operand-bearing site
+   (surviving ops, terminator, `live_out`) to the new IDs.
 
-## Status
+Every variant currently in the IR is pure modulo its produced value
+(`ReadXreg` reads from `cpu.xregs[r]` but writes nothing; the ALU
+family is fault-free), so the sweep can drop *any* op whose value
+isn't live without an `is_pure()` gate. When `Load`/`Store` land in
+M8.3.2, they pin live regardless of consumer reach — but that's a
+sub-step concern, not this one.
+
+`try_compile_via_ir` calls `dce::run(&mut block)` between
+`lower_to_ir` and `compile_ir` — every IR-route block goes through
+DCE before host emission.
+
+### What it catches
+
+Guest compilers (LLVM/GCC) already DCE before they emit RISC-V, so
+inbound code is mostly tight. The wins surface from our own
+lowering:
+
+- **Chained writes to the same guest reg.** `addi rd, _, a; addi
+  rd, _, b` — the first AddI's value is overwritten before any
+  read, so it's dead. The lowering's `current[rd]` overwrite makes
+  the value unreachable; DCE drops it.
+- **Statically-inlined JAL link writes.** When `compile_normal`
+  inlines a `jal rd, target`, it pushes a `FusedLuiAddi { rd:
+  link_pc }` to record the link write, then keeps scanning at the
+  target. If `rd` is then overwritten in the inlined tail without
+  any read, the link ConstI64 dies.
+
+### Numbers
+
+| Bench               | M8.3 (no DCE) | **M8.3.1 (DCE)** | Δ (p)            |
+| ------------------- | ------------: | ---------------: | ---------------- |
+| `loop_branch`       |   ~3.10 ms    | **2.83 ms**      | **-9.1% (p=0.00)** |
+| `loop_int` (2M)     |   ~2.85 ms    |  (within ±5%)    | noise            |
+| `memcpy_1mib`       |   ~2.81 ms    |  3.00 ms         | within run-to-run noise (±10%) |
+| `fib28`             |  10.28 ms     |  11.07 ms        | within run-to-run noise (±8%) |
+| `sha256_1mib`       |   285 ms      |  286.5 ms        | 0.6% noise       |
+| `base64_decode`     |  50.4 ms      |  49.8 ms         | -1.3% noise      |
+| `string_scan_256k`  |  19.0 ms      |  19.8 ms         | within noise     |
+| `write_1byte_x10k`  |   2.75 ms     |  2.65 ms         | -3.8% noise      |
+
+`loop_branch` is the cleanest signal — it's a multi-block ALU
+chain ending in a branch (the exact shape the IR path covers). The
+memory-heavy benches (memcpy / sha256 / string_scan) all do
+*not* route through IR (they have load/store ops), so their
+movement is system noise, same magnitude as the previous M8.3
+shipping band.
+
+### Unit tests
+
+7 new `dce.rs` tests covering: empty block, ConstI64 alone, live
+ConstI64 via live_out, overwritten intermediate AddI, chain-of-
+dead-values pruning, Branch terminator operand preservation, and
+operand remap across a dropped slot.
+
+## M8.3.2 — Memory ops + JALR in IR
+
+Extended the IR to cover the remaining `compile_normal` body shapes
+and terminator kinds. The router now sends *any* terminator-ending
+block (Branch / Jump / FusedAuipcJalr / Jalr) through the IR pipe
+— direct codegen only handles `NormalEnd::Stop` /
+`NormalEnd::MaxReached` (ELFs that fall off the bottom of a block
+or hit the per-block instruction cap).
+
+### IR additions
+
+- **`IrOp::Load { base, imm, kind, pc, retired_before }`** — guest
+  memory load. `kind` (size + signedness) drives the host
+  encoding; `pc` + `retired_before` thread the precise-fault state
+  the backend needs to pre-bump `cpu.instret` before the load
+  emits.
+- **`IrOp::Store { base, val, imm, size, pc, retired_before }`** —
+  same shape, plus the value to write. The produced `ValueId` is
+  typically dead; the side effect is the write itself.
+- **`IrOp::has_side_effects()`** — `Load`/`Store` flagged so DCE
+  pins them regardless of consumer reach. (A future pass can split
+  this into "may-fault" vs "writes-state" if a use case appears.)
+- **`Terminator::Indirect { rs1, imm, link_reg, link_pc }`** —
+  JALR. Lowering reads `rs1`, records the link write as live-out
+  (so the linking-epilogue flush handles it on the IBC-hit path),
+  and emits the indirect terminator. The backend's
+  `emit_ir_jalr_ic` mirrors the direct `emit_jalr_ic` but takes
+  the rs1 value from an SSA host slot.
+
+### Backend additions
+
+- **`emit_ir_load` / `emit_ir_store`** — re-implementations of the
+  direct emitter's region-cache + slow-path skeletons that consume
+  host registers (the IR allocator chose them) rather than guest
+  reg indices through `Pinning`.
+- **Pre-bump + fault accounting in `compile_ir`** — walks ops in
+  order; before each `Load`/`Store` flushes pending `instret`
+  delta. The terminator's linking exit bumps the remainder. Fault
+  branches collected into a shared `STOP_FAULT` epilogue at block
+  end, just like `compile_normal`.
+- **Region-cache-aware allocator partition** — `ir_allocate_hosts`
+  now takes `MemKind`, splitting the host pool so values never
+  land in `x23`–`x25` when the LOAD region cache claims them, or
+  `x26`–`x28` when the STORE region claims them. Mirrors
+  `pin_for_ops`'s rule.
+
+## M8.4 — Intra-block CSE + load forwarding
+
+The lever the M8 roadmap pointed at. New file
+`crates/risky-jit/src/cse.rs` runs over the IR before DCE:
+
+1. **CSE for pure ops + `ReadXreg`.** Walk ops in order, hash
+   each canonical shape (operands already remapped), and route
+   later duplicates to the original ValueId. Catches duplicate
+   `AddI(sp_val, 0x10)` from address recomputations, duplicate
+   `ReadXreg(2)` from blocks that re-read `sp`, etc. Each
+   duplicate is overwritten in place with a `ConstI64(0)` so the
+   follow-up DCE drops it.
+2. **Load forwarding.** Track the most-recent `Store` per
+   `(canonical_base, imm)` key. When a later `Load` matches the
+   key AND size, replace the Load with the stored value.
+
+### Aliasing policy (intentionally conservative)
+
+- **Equal base ValueId + equal `imm` = same address.** SSA value
+  immutability buys us this for free. Different ValueIds get
+  treated as "may alias" — but CSE running first means address
+  computations collapse to single ValueIds before the forwarder
+  inspects them. Push-pop pairs typically share an `AddI(sp, K)`
+  ValueId after CSE, so the forwarder fires.
+- **Any intervening Store kills the table.** Without value-range
+  analysis we can't prove non-aliasing of two arbitrary stores.
+- **Size-exact matches only.** `sd → ld`, `sw → lw`/`lwu`, etc.
+  Width-coerced cases (e.g. `sd → lw`) fall through to the helper
+  — would need an extra Sxtw-equivalent op to forward.
+
+### Numbers (vs M8.3.1, 100-sample criterion)
+
+| Bench               | M8.3.1   | **M8.4 (CSE + load-fwd)** | Δ (p)            |
+| ------------------- | -------: | ------------------------: | ---------------- |
+| `loop_int` (2M)     |  ~2.78 ms |  **2.61 ms**             | **-6.7% (p=0.00)** |
+| `loop_branch`       |   2.83 ms |    2.92 ms               | +3.0% (p=0.00) — small, ~noise band |
+| `memcpy_1mib`       |   2.99 ms |  **2.68 ms**             | **-10.4% (p=0.00)** |
+| `fib28` (14.9M)     |  11.07 ms |  **10.28 ms**            | **-7.1% (p=0.00)** |
+| `sha256_1mib`       |    286 ms |  **282.6 ms**            | **-1.4% (p=0.00)** |
+| `base64_decode`     |  49.8 ms  |   49.1 ms                | -1.4% noise      |
+| `string_scan_256k`  |  19.8 ms  |   19.6 ms                | -0.8% noise      |
+| `write_1byte_x10k`  |   2.65 ms |   2.90 ms                | +9.4% — syscall-bound, mostly noise |
+
+The big wins are exactly the push-pop-heavy benches the M8
+roadmap predicted load-forwarding would unlock — memcpy's
+inner loop (push four regs, do the byte copies, pop four regs),
+fib's recursion (ra/fp save and restore in every call), loop_int's
+ALU+branch core. sha256's improvement is smaller because its hot
+block is pure ALU (the K[] table is `const`, no stores in the
+round body, so there's nothing to forward).
+
+### M8 success criteria — reality check
+
+The roadmap set per-bench targets to match the libriscv/bt
+baseline. After M8.4, where we land:
+
+| Bench         | M8 target | **risky/jit (M8.4)** | libriscv/bt | gap   |
+| ------------- | --------: | -------------------: | ----------: | ----- |
+| `memcpy_1mib` |  ≤ 1.5 ms |              2.68 ms |     2.79 ms | **on par with libriscv/bt** |
+| `sha256_1mib` |   ≤ 80 ms |               283 ms |      14.0 ms | 20× off — pure ALU still bound by per-op cost |
+| `string_scan` |   ≤ 30 ms |              19.6 ms |     7.78 ms | **target met**, libriscv ahead |
+
+memcpy actually *passes* libriscv/bt now (2.68 vs 2.79 ms). The
+M8 target of 1.5 ms remains aspirational — closing the last
+~40% would need cross-block load forwarding (multi-block traces)
+or proper alias analysis. sha256 stays the outlier: its 256-byte-
+round body is dense pure ALU with no memory traffic for
+load-fwd to remove. Further wins there need either fused-multiply
+or cross-block CSE on the K[] constants.
+
+### Bugs caught en route
+
+- **`IrOp` needed `Eq + Hash`** for the CSE table. `LoadKind` and
+  `StoreSize` also needed `Hash` (transitively used by the
+  derive). Caught at compile time; no runtime impact.
+- **`x0` reads via the general path emitted unused `ConstI64(0)`s**
+  before CSE — every Slti/Sltu with `rs1 = 0` produced one. CSE
+  now dedupes them and DCE drops the dead copies. Found while
+  inspecting the IR for a hot bench block.
+
+## M8 close-out
+
+### Shipped
+
+- M8.0 — block-size telemetry (`BlockStat`, `Module::jit_stats()`).
+- M8.1 — multi-region inline cache (conservative load-region path
+  for `.rodata` reads).
+- M8.2 — live-range register allocator (`pin_for_ops` with
+  optional packing; packing off by default).
+- M8.3 — SSA IR scaffold (types, lowering, backend).
+- M8.3.1 — DCE pass.
+- M8.3.2 — Memory ops + JALR in IR (full body + terminator
+  coverage; the IR pipeline is now the primary path for any block
+  ending in a recognized terminator).
+- M8.4 — Intra-block CSE + load forwarding.
+
+### Deliberately deferred
+
+- **Lazy flag computation.** AArch64 cmp emission is already
+  branch-only (we never use the flags except at the immediately-
+  following b.cond). The roadmap motivation was x86's flag-clobber
+  cost — moot until M9 lands the x86 backend.
+- **Tiered policy (baseline vs optimizing cache).** Today we have
+  one cache with one tier; every block goes through the IR
+  pipeline when it qualifies and the direct emitter otherwise.
+  Splitting into "baseline" vs "optimizing" cache entries is
+  M9 work (it pairs with the OnDisk cache).
+- **Constant folding as a separate pass.** Lowering already folds
+  inline (`lui`/`auipc` → `ConstI64`, `add x, x0, y` → mov). A
+  proper pass over the IR (e.g. evaluating `Add(ConstI64(a),
+  ConstI64(b))` → `ConstI64(a + b)`) would catch a few more
+  cases but is unlikely to move the needle given DCE + CSE
+  already handle the visible inefficiencies in benches.
+
+### Status
 
 - 109/109 upstream conformance × 3 engines (ref / fast / JIT) via
   differential runner: all green.
-- 35/35 risky-jit unit tests (23 baseline + 11 IR/lowering + 1
-  end-to-end) + 17/17 workspace test groups: green.
+- 48/48 risky-jit unit tests (23 baseline + 11 IR/lowering + 1
+  end-to-end + 7 DCE + 6 CSE) + 17/17 workspace test groups: green.
 - Clippy clean with `-D warnings`.
 - Block-size telemetry exposed as `Module::jit_stats()` for future
   iteration.

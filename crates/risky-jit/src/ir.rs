@@ -17,6 +17,29 @@
 
 use crate::aarch64::Cond;
 
+/// Load size + signedness, matching the RV64I `Lb/Lh/Lw/Ld/Lbu/Lhu/Lwu`
+/// shape. Mirrored in the codegen-side `LoadKind` (kept separate so the
+/// IR can stand alone if its backend gets factored out).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum LoadKind {
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    I64,
+}
+
+/// Store size, matching `Sb/Sh/Sw/Sd`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum StoreSize {
+    B,
+    H,
+    W,
+    D,
+}
+
 /// A single SSA-form value, identified by its position in
 /// [`Block::ops`]. `ValueId(N)` refers to `block.ops[N]`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -33,7 +56,11 @@ impl ValueId {
 /// via its `ValueId` (= its index in [`Block::ops`]). Side-effecting
 /// ops (currently only `ReadXreg`) cannot be dropped by DCE; pure ops
 /// can.
-#[derive(Copy, Clone, Debug)]
+///
+/// `Hash + Eq` derived for the CSE pass's hash table — two ops hash
+/// the same iff their discriminant + operand `ValueId`s + immediates
+/// match, which is exactly the SSA-value equivalence we want.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum IrOp {
     /// Read `cpu.xregs[r]` into an SSA value. The lowering pass emits
     /// one `ReadXreg(r)` the first time guest reg `r` is read in the
@@ -67,14 +94,48 @@ pub enum IrOp {
     SltU(ValueId, ValueId),
     SltIS(ValueId, i64),
     SltIU(ValueId, i64),
+
+    /// Guest memory load. `base + imm` is the effective guest address;
+    /// `kind` picks size + signedness. `pc` is the guest PC of the
+    /// originating instruction (used for precise-fault reporting via
+    /// `cpu.pending_trap`). `retired_before` is the count of guest
+    /// instructions fully retired *before* this load — the backend
+    /// pre-bumps `cpu.instret` up to that count so a fault reports
+    /// the correct retired figure.
+    Load {
+        base: ValueId,
+        imm: i64,
+        kind: LoadKind,
+        pc: u64,
+        retired_before: u32,
+    },
+
+    /// Guest memory store. Same shape as `Load` plus the value to
+    /// write. Stores are side-effecting (see [`Self::has_side_effects`])
+    /// so DCE pins them live regardless of consumer reach. They still
+    /// produce a `ValueId` (uniformity makes the allocator simpler) —
+    /// that value just dies at its own def.
+    Store {
+        base: ValueId,
+        val: ValueId,
+        imm: i64,
+        size: StoreSize,
+        pc: u64,
+        retired_before: u32,
+    },
 }
 
 impl IrOp {
-    /// True iff this op can be eliminated when nothing reads its value.
-    /// `ReadXreg` is technically a pure load from architectural state,
-    /// but flagging it impure keeps the M8.3 DCE simple — we only drop
-    /// arithmetic that nothing consumes. A later pass can hoist
-    /// `ReadXreg`s and DCE unused ones too.
+    /// True iff this op is observably side-effect-free *beyond* its
+    /// produced value. DCE may drop pure ops with no consumer; impure
+    /// ops are pinned live regardless (a `Store` writes guest memory;
+    /// a `Load` may fault; a `ReadXreg` is technically pure but kept
+    /// out of "purely droppable" to keep the M8.3 DCE simple).
+    ///
+    /// Note: a future pass may want to distinguish `ReadXreg`
+    /// (DCE-able, no fault) from `Load` (potential fault) and
+    /// `Store` (observable state change). For M8.3.1 onward, we only
+    /// need a yes/no flag.
     #[must_use]
     pub fn is_pure(self) -> bool {
         matches!(
@@ -94,6 +155,16 @@ impl IrOp {
                 | IrOp::SltIS(_, _)
                 | IrOp::SltIU(_, _)
         )
+    }
+
+    /// True iff this op writes guest-visible state OR may trap. DCE
+    /// must keep these regardless of whether their value has a
+    /// consumer (e.g. a `Store rd, off(rs1)`'s "value" is unused, but
+    /// the write must still happen). Load is included because a
+    /// fault is observable through `cpu.pending_trap`.
+    #[must_use]
+    pub fn has_side_effects(self) -> bool {
+        matches!(self, IrOp::Load { .. } | IrOp::Store { .. })
     }
 
     /// Iterate this op's value operands. Used by liveness analysis and
@@ -120,6 +191,13 @@ impl IrOp {
             | IrOp::SltIU(a, _) => {
                 out[0] = Some(a);
             }
+            IrOp::Load { base, .. } => {
+                out[0] = Some(base);
+            }
+            IrOp::Store { base, val, .. } => {
+                out[0] = Some(base);
+                out[1] = Some(val);
+            }
         }
         out.into_iter().flatten()
     }
@@ -142,6 +220,17 @@ pub enum Terminator {
     /// Unconditional jump to a constant target (Jal with rd = x0, or
     /// Jal-with-link where the link write is recorded as a live-out).
     Jump { target_pc: u64 },
+    /// Indirect jump (JALR) — target is `(rs1_val + imm) & ~1`,
+    /// resolved at run time. The backend probes the per-CPU IBC for
+    /// `target_pc`; on miss, returns to the runtime which resolves +
+    /// refills the bucket. `link_pc` is written to `cpu.xregs[link_reg]`
+    /// before the exit when `link_reg != 0`.
+    Indirect {
+        rs1: ValueId,
+        imm: i64,
+        link_reg: u8,
+        link_pc: u64,
+    },
 }
 
 /// One block of IR: a sequence of ops, the set of guest x-registers

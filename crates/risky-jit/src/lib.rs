@@ -14,6 +14,10 @@ pub mod codegen;
 pub mod execmem;
 pub mod helpers;
 #[cfg(target_arch = "aarch64")]
+pub mod cse;
+#[cfg(target_arch = "aarch64")]
+pub mod dce;
+#[cfg(target_arch = "aarch64")]
 pub mod ir;
 #[cfg(target_arch = "aarch64")]
 pub mod lower;

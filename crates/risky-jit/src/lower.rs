@@ -20,7 +20,7 @@
 //! M8.3 sub-steps.
 
 use crate::aarch64::Cond;
-use crate::ir::{Block, IrOp, Terminator, ValueId};
+use crate::ir::{Block, IrOp, LoadKind, StoreSize, Terminator, ValueId};
 use risky_core::decode::Instr;
 
 /// Caller's parsed view of the block's terminator. The lowering pass
@@ -36,11 +36,20 @@ pub enum TerminatorSpec {
         taken_pc: u64,
         fall_pc: u64,
     },
-    /// Direct unconditional jump (Jal). `link_reg = 0` means no link
-    /// write (the assembler form `j label`); any other value is `ra`,
-    /// `t1`, etc. and gets `link_pc` written into it as live-out.
+    /// Direct unconditional jump (Jal or FusedAuipcJalr). `link_reg
+    /// = 0` means no link write; any other value gets `link_pc`
+    /// recorded as live-out.
     Jump {
         target_pc: u64,
+        link_reg: u8,
+        link_pc: u64,
+    },
+    /// Indirect jump (JALR) — target known only at run time. The
+    /// backend probes the per-cpu IBC; on hit, tail-calls; on miss,
+    /// returns to the runtime.
+    Indirect {
+        rs1: u8,
+        imm: i64,
         link_reg: u8,
         link_pc: u64,
     },
@@ -125,15 +134,23 @@ pub fn lower_to_ir(
 ) -> Option<Block> {
     let mut lr = Lowering::new(start_pc, end_pc, instr_count);
 
+    // `retired_before` tracks the count of guest instructions that
+    // have fully retired before each op — used by the backend to
+    // pre-bump cpu.instret so a faulting Load/Store reports a precise
+    // retired figure.
+    let mut retired_so_far: u32 = 0;
     for &(pc, instr, length) in body {
-        if !lower_instr(&mut lr, pc, length, instr) {
+        if !lower_instr(&mut lr, pc, length, instr, retired_so_far) {
             return None;
         }
+        let delta: u32 = if length == 8 { 2 } else { 1 };
+        retired_so_far = retired_so_far.saturating_add(delta);
     }
 
     // Materialize the terminator. For Branch this just records the
-    // SSA reads of rs1/rs2; for Jump-with-link it appends the link
-    // write before the terminator.
+    // SSA reads of rs1/rs2; for Jump-with-link and Indirect we also
+    // append the link write before the terminator (so the live_out
+    // flush in the epilogue handles it — see `emit_ir_jalr_ic`).
     let terminator = match term {
         TerminatorSpec::Branch { cond, rs1, rs2, taken_pc, fall_pc } => {
             let lhs = lr.read_reg(rs1);
@@ -147,6 +164,14 @@ pub fn lower_to_ir(
             }
             Terminator::Jump { target_pc }
         }
+        TerminatorSpec::Indirect { rs1, imm, link_reg, link_pc } => {
+            let rs1_val = lr.read_reg(rs1);
+            if link_reg != 0 && link_reg < 32 {
+                let v = lr.block.push(IrOp::ConstI64(link_pc as i64));
+                lr.write_reg(link_reg, v);
+            }
+            Terminator::Indirect { rs1: rs1_val, imm, link_reg, link_pc }
+        }
     };
     lr.block.terminator = terminator;
 
@@ -156,7 +181,13 @@ pub fn lower_to_ir(
 /// Lower one body instruction. Returns `false` if `instr` is outside
 /// the IR subset, in which case the caller aborts and falls back to
 /// direct codegen.
-fn lower_instr(lr: &mut Lowering, pc: u64, length: u64, instr: Instr) -> bool {
+fn lower_instr(
+    lr: &mut Lowering,
+    pc: u64,
+    length: u64,
+    instr: Instr,
+    retired_before: u32,
+) -> bool {
     let _ = length;
     match instr {
         // ---- Constant materialization (Lui/Auipc + their fusions).
@@ -250,10 +281,71 @@ fn lower_instr(lr: &mut Lowering, pc: u64, length: u64, instr: Instr) -> bool {
             lr.write_reg(rd, v);
         }
 
+        // ---- Memory loads. Each guest load lowers to one IrOp::Load
+        // whose `pc` + `retired_before` thread precise-fault state to
+        // the backend (it pre-bumps cpu.instret before emitting the
+        // potentially-faulting load).
+        Instr::Lb { rd, rs1, imm } => lower_load(lr, pc, retired_before, rd, rs1, imm, LoadKind::I8),
+        Instr::Lh { rd, rs1, imm } => lower_load(lr, pc, retired_before, rd, rs1, imm, LoadKind::I16),
+        Instr::Lw { rd, rs1, imm } => lower_load(lr, pc, retired_before, rd, rs1, imm, LoadKind::I32),
+        Instr::Ld { rd, rs1, imm } => lower_load(lr, pc, retired_before, rd, rs1, imm, LoadKind::I64),
+        Instr::Lbu { rd, rs1, imm } => lower_load(lr, pc, retired_before, rd, rs1, imm, LoadKind::U8),
+        Instr::Lhu { rd, rs1, imm } => lower_load(lr, pc, retired_before, rd, rs1, imm, LoadKind::U16),
+        Instr::Lwu { rd, rs1, imm } => lower_load(lr, pc, retired_before, rd, rs1, imm, LoadKind::U32),
+
+        // ---- Memory stores. Push an IrOp::Store; its produced
+        // ValueId is typically dead (the store's effect is the write
+        // itself), pinned live by DCE via `has_side_effects`.
+        Instr::Sb { rs1, rs2, imm } => lower_store(lr, pc, retired_before, rs1, rs2, imm, StoreSize::B),
+        Instr::Sh { rs1, rs2, imm } => lower_store(lr, pc, retired_before, rs1, rs2, imm, StoreSize::H),
+        Instr::Sw { rs1, rs2, imm } => lower_store(lr, pc, retired_before, rs1, rs2, imm, StoreSize::W),
+        Instr::Sd { rs1, rs2, imm } => lower_store(lr, pc, retired_before, rs1, rs2, imm, StoreSize::D),
+
         // Outside the M8.3 subset — bail.
         _ => return false,
     }
     true
+}
+
+fn lower_load(
+    lr: &mut Lowering,
+    pc: u64,
+    retired_before: u32,
+    rd: u8,
+    rs1: u8,
+    imm: i64,
+    kind: LoadKind,
+) {
+    let base = lr.read_reg(rs1);
+    let v = lr.block.push(IrOp::Load {
+        base,
+        imm,
+        kind,
+        pc,
+        retired_before,
+    });
+    lr.write_reg(rd, v);
+}
+
+fn lower_store(
+    lr: &mut Lowering,
+    pc: u64,
+    retired_before: u32,
+    rs1: u8,
+    rs2: u8,
+    imm: i64,
+    size: StoreSize,
+) {
+    let base = lr.read_reg(rs1);
+    let val = lr.read_reg(rs2);
+    lr.block.push(IrOp::Store {
+        base,
+        val,
+        imm,
+        size,
+        pc,
+        retired_before,
+    });
 }
 
 #[cfg(test)]
