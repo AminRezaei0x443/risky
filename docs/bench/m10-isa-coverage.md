@@ -327,22 +327,80 @@ via `Predecoded` and JIT through the canonical path.)
   round-trip assertion. Encoding test fixtures by hand remains
   hazardous.
 
+## M10.5 — CSR + MRET/SRET + WFI in JIT
+
+Same interp-dispatch trick as M10.3 for the CSR ops (which read
+and mutate `cpu.csrs` / `cpu.fcsr` and may write `rd`); per-op
+tiny helpers for MRET/SRET (which only set `cpu.pc` from
+`mepc`/`sepc`); compile-to-nothing for WFI (single-hart no-op).
+
+### Helpers (in `helpers.rs`)
+
+| Helper          | Signature                                              | Notes                                                |
+| --------------- | ------------------------------------------------------ | ---------------------------------------------------- |
+| `jit_csr_step`  | `(cpu, arena, op_id, regs, csr, pc) → u64`             | Dispatches Csrrw/Csrrs/Csrrc/Csrrwi/Csrrsi/Csrrci via interp's `step_with_instr` |
+| `jit_mret`      | `(cpu) → u64`                                          | `cpu.pc = cpu.read_csr(0x341 /* mepc */)`            |
+| `jit_sret`      | `(cpu) → u64`                                          | `cpu.pc = cpu.read_csr(0x141 /* sepc */)`            |
+
+New op-tag constants: `COP_CSRRW`, `COP_CSRRS`, `COP_CSRRC`,
+`COP_CSRRWI`, `COP_CSRRSI`, `COP_CSRRCI` (stable, emitted into the
+JIT byte stream).
+
+### Codegen
+
+- **`emit_csr_call`** — flushes `rs1`'s pinned host (for reg-form
+  CSRs), stages dispatch args, BLR to `jit_csr_step`, reloads
+  `rd`'s pinned host on return. Mirrors `emit_fp_call` in shape.
+- **`emit_xret`** — terminator path for MRET/SRET. BLR to the
+  per-op helper (sets `cpu.pc`), bump instret, then run
+  `emit_normal_epilogue(STOP_NEXT_BLOCK)` so the runtime dispatches
+  the new PC through normal block lookup.
+- **WFI** — no helper, no asm. The outer loop's `retired += delta`
+  still counts the op, so instret stays correct.
+
+### Numbers
+
+`rv64ui` (which contains CSR + MRET tests) and `musl_hello` (uses
+`csrr` to read instret/cycle) now exercise these paths through the
+JIT. No bench in the suite is CSR-bound, so the perf delta is
+within noise.
+
+### Tests
+
+- 1 new round-trip unit test `jit_csr_round_trip`: writes `0x15`
+  to CSR `0x7c0` via `csrrwi`, reads it back into `x1` via
+  `csrrs`, asserts `x1 == 0x15`. Tests both the immediate and
+  register CSR variants plus the dispatch path.
+- `rv64ui` (which includes `csr` and `ma_data` sub-tests using
+  CSR ops) still green via JIT.
+- 55/55 risky-jit unit tests.
+
+### Coverage tally update
+
+After M10.5, the JIT directly emits code for **every standard
+RV64GC op**: I-base, M-ext, A-ext, F, D, Zicsr, plus the
+privileged returns (Mret/Sret/Wfi). 0 of `classify_emit`'s
+straight-or-terminator branches remain as "Unsupported" for
+RV64GC instructions. The only remaining `EmitOutcome::Unsupported`
+fallbacks are for unhandled-by-design ops (`Ecall`, `Ebreak`,
+`Fence`, `FenceI`) which all need to round-trip to the runtime
+anyway (system calls, debugger, fence semantics).
+
 ## What's next in M10
 
 | Group           | Estimated effort | Notes                                                              |
 | --------------- | ---------------- | ------------------------------------------------------------------ |
-| CSR             | low              | Mostly read-only access to cycle/instret/mhartid/fcsr              |
-| MRET/SRET       | low              | Only the test-runner mode needs them                               |
 | SparsePages JIT | medium           | Page-table fast path for the SparsePages backend                   |
-| IR coverage     | low              | Extend `lower.rs` to cover M10.1+M10.2 ops so they get CSE/load-fwd|
+| IR coverage     | low              | Extend `lower.rs` to cover M10.1-M10.5 ops so they get CSE/load-fwd |
 | Native FP (M10.3b) | high          | Replace dispatch with ASIMD scalar emission; profile-driven        |
+| Fence/Ecall paths | low            | Currently `Unsupported` (block-terminating); these *intentionally* round-trip to the runtime, so the question is just whether we want to model them as proper Terminators instead of fall-out-the-bottom |
 
-Recommended order: **CSR → SparsePages → MRET/SRET → IR
-coverage → Native FP (only if profile shows FP-bound workload)**.
+Recommended order: **SparsePages → IR coverage → Native FP
+(only if profile shows FP-bound workload)**.
 
 ## Status
 
 - 109/109 upstream conformance × 3 engines via differential runner:
   all green.
-- 54/54 risky-jit unit tests + 17/17 workspace test groups: green.
+- 55/55 risky-jit unit tests + 17/17 workspace test groups: green.
 - Clippy clean with `-D warnings`.

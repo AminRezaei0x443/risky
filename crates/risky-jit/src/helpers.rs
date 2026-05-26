@@ -652,6 +652,86 @@ pub fn pack_regs(rd: u8, rs1: u8, rs2: u8, rs3: u8) -> u32 {
     (u32::from(rd) << 24) | (u32::from(rs1) << 16) | (u32::from(rs2) << 8) | u32::from(rs3)
 }
 
+// ---- M10.5 CSR + privileged-system dispatch.
+//
+// Same interp-delegation trick as the FP dispatcher: a single
+// helper rebuilds the canonical `Instr` from a tag + packed
+// operands and runs it through `step_with_instr`. The CSR variants
+// share one helper; MRET/SRET get tiny per-op helpers because
+// they're terminators whose semantics are just "set cpu.pc =
+// cpu.read_csr(mepc-or-sepc)" — no need to drag the full interp
+// dispatch in for that.
+//
+// Wfi is a single-hart no-op and emits nothing — the JIT codegen
+// arm just returns `Straight` without calling any helper.
+
+// CSR op tags.
+pub const COP_CSRRW: u32 = 0x80;
+pub const COP_CSRRS: u32 = 0x81;
+pub const COP_CSRRC: u32 = 0x82;
+pub const COP_CSRRWI: u32 = 0x83;
+pub const COP_CSRRSI: u32 = 0x84;
+pub const COP_CSRRCI: u32 = 0x85;
+
+/// Rebuild a CSR `Instr` from its tag + packed operands.
+fn rebuild_csr_instr(op_id: u32, regs: u32, csr: u16) -> Instr {
+    let (rd, rs1_or_uimm, _, _) = unpack_regs(regs);
+    match op_id {
+        COP_CSRRW => Instr::Csrrw { rd, rs1: rs1_or_uimm, csr },
+        COP_CSRRS => Instr::Csrrs { rd, rs1: rs1_or_uimm, csr },
+        COP_CSRRC => Instr::Csrrc { rd, rs1: rs1_or_uimm, csr },
+        COP_CSRRWI => Instr::Csrrwi { rd, uimm: rs1_or_uimm, csr },
+        COP_CSRRSI => Instr::Csrrsi { rd, uimm: rs1_or_uimm, csr },
+        COP_CSRRCI => Instr::Csrrci { rd, uimm: rs1_or_uimm, csr },
+        _ => Instr::Illegal,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_csr_step(
+    cpu: *mut Cpu64,
+    arena: *mut ContigArena,
+    op_id: u32,
+    regs: u32,
+    csr: u32,
+    pc: u64,
+) -> u64 {
+    let cpu_ref = unsafe { &mut *cpu };
+    let arena_ref = unsafe { &mut *arena };
+    let saved_pc = cpu_ref.pc;
+    let saved_instret = cpu_ref.instret;
+    let instr = rebuild_csr_instr(op_id, regs, csr as u16);
+    let outcome = step_with_instr(cpu_ref, arena_ref, pc, instr, 4);
+    cpu_ref.pc = saved_pc;
+    cpu_ref.instret = saved_instret;
+    if let StepOutcome::Trapped(trap) = outcome {
+        cpu_ref.jit_fault = 1;
+        cpu_ref.pending_trap = Some(trap);
+    }
+    0
+}
+
+/// MRET: cpu.pc = cpu.read_csr(0x341 = mepc). No restore of pc —
+/// the whole point is to change it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_mret(cpu: *mut Cpu64) -> u64 {
+    let cpu_ref = unsafe { &mut *cpu };
+    cpu_ref.pc = cpu_ref.read_csr(0x341);
+    0
+}
+
+/// SRET: cpu.pc = cpu.read_csr(0x141 = sepc).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_sret(cpu: *mut Cpu64) -> u64 {
+    let cpu_ref = unsafe { &mut *cpu };
+    cpu_ref.pc = cpu_ref.read_csr(0x141);
+    0
+}
+
+pub fn addr_csr_step() -> usize { jit_csr_step as usize }
+pub fn addr_mret() -> usize { jit_mret as usize }
+pub fn addr_sret() -> usize { jit_sret as usize }
+
 // Suppress dead-code warning when the JIT codegen module isn't built
 // (non-aarch64 hosts).
 #[allow(dead_code)]
@@ -665,5 +745,6 @@ fn _force_keep() {
         addr_sc_w as usize, addr_sc_d as usize,
         addr_amo_w as usize, addr_amo_d as usize,
         addr_fp_step as usize,
+        addr_csr_step as usize, addr_mret as usize, addr_sret as usize,
     );
 }

@@ -460,6 +460,9 @@ fn instr_xregs(instr: &Instr) -> Vec<u8> {
         FcvtSW { rs1, .. } | FcvtSWu { rs1, .. } | FcvtSL { rs1, .. } | FcvtSLu { rs1, .. }
         | FcvtDW { rs1, .. } | FcvtDWu { rs1, .. } | FcvtDL { rs1, .. } | FcvtDLu { rs1, .. }
         | FmvWX { rs1, .. } | FmvDX { rs1, .. } => vec![rs1],
+        // CSR register-form: read rs1, write rd. Imm-form: write rd only.
+        Csrrw { rd, rs1, .. } | Csrrs { rd, rs1, .. } | Csrrc { rd, rs1, .. } => vec![rd, rs1],
+        Csrrwi { rd, .. } | Csrrsi { rd, .. } | Csrrci { rd, .. } => vec![rd],
         _ => vec![],
     }
 }
@@ -740,9 +743,13 @@ fn classify_emit(instr: &Instr) -> EmitOutcome {
         | FeqD { .. } | FltD { .. } | FleD { .. } | FclassD { .. }
         | Lb { .. } | Lh { .. } | Lw { .. } | Ld { .. }
         | Lbu { .. } | Lhu { .. } | Lwu { .. }
-        | Sb { .. } | Sh { .. } | Sw { .. } | Sd { .. } => EmitOutcome::Straight,
+        | Sb { .. } | Sh { .. } | Sw { .. } | Sd { .. }
+        | Csrrw { .. } | Csrrs { .. } | Csrrc { .. }
+        | Csrrwi { .. } | Csrrsi { .. } | Csrrci { .. }
+        | Wfi => EmitOutcome::Straight,
         Beq { .. } | Bne { .. } | Blt { .. } | Bge { .. } | Bltu { .. } | Bgeu { .. }
-        | Jal { .. } | Jalr { .. } | FusedAuipcJalr { .. } => EmitOutcome::Terminator,
+        | Jal { .. } | Jalr { .. } | FusedAuipcJalr { .. }
+        | Mret | Sret => EmitOutcome::Terminator,
         _ => EmitOutcome::Unsupported,
     }
 }
@@ -1659,6 +1666,24 @@ fn try_emit(
         Instr::FleD { rd, rs1, rs2 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FLE_D, rd, rs1, rs2, 0, 0, 0, rd, false); EmitOutcome::Straight }
         Instr::FclassD { rd, rs1 } => { emit_fp_call(e, pin, op_idx, fault_branches, pc, crate::helpers::FOP_FCLASS_D, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
 
+        // ----- M10.5 CSR + privileged-system. Reg-form CSRs read
+        // rs1; all CSR ops write rd. MRET/SRET are terminators that
+        // hand pc back to the runtime via STOP_NEXT_BLOCK.
+        Instr::Csrrw { rd, rs1, csr } => { emit_csr_call(e, pin, op_idx, pc, crate::helpers::COP_CSRRW, rd, rs1, csr, rs1); EmitOutcome::Straight }
+        Instr::Csrrs { rd, rs1, csr } => { emit_csr_call(e, pin, op_idx, pc, crate::helpers::COP_CSRRS, rd, rs1, csr, rs1); EmitOutcome::Straight }
+        Instr::Csrrc { rd, rs1, csr } => { emit_csr_call(e, pin, op_idx, pc, crate::helpers::COP_CSRRC, rd, rs1, csr, rs1); EmitOutcome::Straight }
+        Instr::Csrrwi { rd, uimm, csr } => { emit_csr_call(e, pin, op_idx, pc, crate::helpers::COP_CSRRWI, rd, uimm, csr, 0); EmitOutcome::Straight }
+        Instr::Csrrsi { rd, uimm, csr } => { emit_csr_call(e, pin, op_idx, pc, crate::helpers::COP_CSRRSI, rd, uimm, csr, 0); EmitOutcome::Straight }
+        Instr::Csrrci { rd, uimm, csr } => { emit_csr_call(e, pin, op_idx, pc, crate::helpers::COP_CSRRCI, rd, uimm, csr, 0); EmitOutcome::Straight }
+
+        // Wfi is a single-hart no-op — no helper, no host emission
+        // (`retired` is bumped by the outer loop regardless).
+        Instr::Wfi => EmitOutcome::Straight,
+
+        // Privileged returns: terminate the block, hand new pc back.
+        Instr::Mret => { emit_xret(e, pin, mem, retired, /*is_mret=*/true); EmitOutcome::Terminator }
+        Instr::Sret => { emit_xret(e, pin, mem, retired, /*is_mret=*/false); EmitOutcome::Terminator }
+
         // ----- Direct branches (linkable both ways: taken_pc and nottaken_pc)
         Instr::Beq { rs1, rs2, imm } => emit_branch(e, pin, mem, op_idx, link_sites, retired, pc, length, rs1, rs2, imm, Cond::EQ),
         Instr::Bne { rs1, rs2, imm } => emit_branch(e, pin, mem, op_idx, link_sites, retired, pc, length, rs1, rs2, imm, Cond::NE),
@@ -2474,6 +2499,61 @@ fn emit_fp_call(
             e.ldr64(host, CPU_BASE, xreg_off(write_xreg));
         }
     }
+}
+
+// ---- M10.5 CSR + privileged-system emit helpers.
+
+/// Emit a CSR op via the `jit_csr_step` dispatcher. Mirrors
+/// `emit_fp_call` but uses the CSR helper and threads `csr` as a
+/// separate arg. The register-form CSRs read `rs1` as an x-reg and
+/// write `rd`; the immediate forms only write `rd`.
+#[allow(clippy::too_many_arguments)]
+fn emit_csr_call(
+    e: &mut Emit,
+    pin: &Pinning,
+    op_idx: usize,
+    pc: u64,
+    op_id: u32,
+    rd: u8,
+    rs1_or_uimm: u8,
+    csr: u16,
+    read_xreg: u8,
+) {
+    if read_xreg != 0 {
+        if let Some(host) = pin.host_for(op_idx, read_xreg) {
+            e.str64(host, CPU_BASE, xreg_off(read_xreg));
+        }
+    }
+    let regs = crate::helpers::pack_regs(rd, rs1_or_uimm, 0, 0);
+    e.mov_reg(Reg(0), CPU_BASE);
+    e.mov_reg(Reg(1), ARENA_PTR);
+    e.mov_u64(Reg(2), u64::from(op_id));
+    e.mov_u64(Reg(3), u64::from(regs));
+    e.mov_u64(Reg(4), u64::from(csr));
+    e.mov_u64(Reg(5), pc);
+    emit_blr_const(e, crate::helpers::addr_csr_step() as u64);
+    if rd != 0 {
+        if let Some(host) = pin.host_for(op_idx, rd) {
+            e.ldr64(host, CPU_BASE, xreg_off(rd));
+        }
+    }
+}
+
+/// Emit an MRET/SRET terminator. The helper sets `cpu.pc` from the
+/// appropriate trap-PC CSR; the JIT then bumps instret, runs the
+/// standard normal-block epilogue (flushes pinned regs, restores
+/// callee-saves), and returns `STOP_NEXT_BLOCK` so the runtime
+/// dispatches the new pc through normal lookup.
+fn emit_xret(e: &mut Emit, pin: &Pinning, mem: MemKind, retired: u32, is_mret: bool) {
+    e.mov_reg(Reg(0), CPU_BASE);
+    let target = if is_mret {
+        crate::helpers::addr_mret()
+    } else {
+        crate::helpers::addr_sret()
+    };
+    emit_blr_const(e, target as u64);
+    emit_bump_instret(e, i64::from(retired));
+    emit_normal_epilogue(e, pin, mem, STOP_NEXT_BLOCK);
 }
 
 /// Resolve a guest reg as an ALU *source*: returns the host reg the
@@ -3526,6 +3606,33 @@ mod tests {
         le.copy_from_slice(bytes);
         let result = f32::from_bits(u32::from_le_bytes(le));
         assert_eq!(result, 3.75);
+    }
+
+    /// M10.5 — CSR read / write round-trip via the JIT.
+    /// `csrrwi` writes an immediate, then `csrrs x0` reads back the
+    /// stored value into a regular x-reg through the CSR helper.
+    #[test]
+    fn jit_csr_round_trip() {
+        // CSR 0x7c0 is in the "custom" range — our cpu's BTreeMap
+        // accept-and-store path handles it, which is what we want
+        // to verify (vs the special-cased CSRs like fcsr).
+        // Encoding for `csrrwi x0, 0x7c0, 0x15` (write the imm):
+        //   csr=0x7c0, uimm=0x15, funct3=101 (csrrwi), rd=x0, opcode=0x73
+        //   0x7c0 << 20 | 0x15 << 15 | 0b101 << 12 | 0 << 7 | 0x73
+        //   = 0x7c000000 | 0x000a8000 | 0x00005000 | 0 | 0x73 = 0x7c0ad073
+        // Encoding for `csrrs x1, 0x7c0, x0` (read into x1):
+        //   csr=0x7c0, rs1=0, funct3=010, rd=1, opcode=0x73
+        //   = 0x7c000000 | 0 | 0x00002000 | 0x00000080 | 0x73 = 0x7c0020f3
+        let prog = [
+            0x7c0ad073, // csrrwi x0, 0x7c0, 0x15
+            0x7c0020f3, // csrrs  x1, 0x7c0, x0   (rd=x1, rs1=x0 → read-only)
+            0x00100073, // ebreak
+        ];
+        let pre = predecode(&prog, 0x1000);
+        let block = compile_block(&pre, 0x1000).unwrap();
+        let mut cpu = Cpu64::new();
+        run_block(&block, &mut cpu);
+        assert_eq!(cpu.x(1), 0x15);
     }
 
     #[test]
