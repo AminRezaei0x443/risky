@@ -36,6 +36,9 @@ pub enum Cond {
     LS = 0b1001,
     MI = 0b0100,
     PL = 0b0101,
+    /// VS = overflow / NaN-unordered. After `FCMP`, set iff either
+    /// operand was NaN (the IEEE 754 "unordered" relation).
+    VS = 0b0110,
     GE = 0b1010,
     LT = 0b1011,
     GT = 0b1100,
@@ -658,6 +661,48 @@ impl Emit {
     pub fn strb_imm(&mut self, rt: Reg, rn: Reg, off_bytes: u32) {
         debug_assert!(off_bytes <= 4095);
         self.raw(0x3900_0000 | (off_bytes << 10) | (rn.idx() << 5) | rt.idx());
+    }
+
+    // ---- M10.3c GPR ↔ FP moves (FMOV) and FP compare / select.
+
+    /// `FMOV Sd, Wn` — copy GPR low 32 into S register.
+    pub fn fmov_w_to_s(&mut self, sd: Reg, wn: Reg) {
+        self.raw(0x1e27_0000 | (wn.idx() << 5) | sd.idx());
+    }
+    /// `FMOV Dd, Xn` — copy 64-bit GPR into D register.
+    pub fn fmov_x_to_d(&mut self, dd: Reg, xn: Reg) {
+        self.raw(0x9e67_0000 | (xn.idx() << 5) | dd.idx());
+    }
+
+    /// `FCMP Sn, Sm` — single-precision compare, sets NZCV. NaN
+    /// inputs set V (unordered).
+    pub fn fcmp_s(&mut self, sn: Reg, sm: Reg) {
+        self.raw(0x1e20_2000 | (sm.idx() << 16) | (sn.idx() << 5));
+    }
+    /// `FCMP Dn, Dm` — double-precision compare.
+    pub fn fcmp_d(&mut self, dn: Reg, dm: Reg) {
+        self.raw(0x1e60_2000 | (dm.idx() << 16) | (dn.idx() << 5));
+    }
+
+    /// `FCSEL Sd, Sn, Sm, cond` — `Sd = if cond then Sn else Sm`.
+    pub fn fcsel_s(&mut self, sd: Reg, sn: Reg, sm: Reg, cond: Cond) {
+        self.raw(
+            0x1e20_0c00
+                | (sm.idx() << 16)
+                | ((cond as u32) << 12)
+                | (sn.idx() << 5)
+                | sd.idx(),
+        );
+    }
+    /// `FCSEL Dd, Dn, Dm, cond`.
+    pub fn fcsel_d(&mut self, dd: Reg, dn: Reg, dm: Reg, cond: Cond) {
+        self.raw(
+            0x1e60_0c00
+                | (dm.idx() << 16)
+                | ((cond as u32) << 12)
+                | (dn.idx() << 5)
+                | dd.idx(),
+        );
     }
 }
 

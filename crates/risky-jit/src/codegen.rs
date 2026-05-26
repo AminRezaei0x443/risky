@@ -1728,8 +1728,20 @@ fn try_emit(
         Instr::FmulS { rd, rs1, rs2 } => { emit_fop_s(e, rd, rs1, rs2, FArithS::Mul); EmitOutcome::Straight }
         Instr::FdivS { rd, rs1, rs2 } => { emit_fop_s(e, rd, rs1, rs2, FArithS::Div); EmitOutcome::Straight }
         Instr::FsqrtS { rd, rs1 } => { emit_fsqrt_s(e, rd, rs1); EmitOutcome::Straight }
+        // M10.3c-revert: native FMIN/FMAX needs an inline NaN-box
+        // read check on each operand (the dispatch path does it via
+        // `read_f32_bits`'s canonical-NaN substitution). Adding 6-8
+        // inline ops per operand makes native FMIN slower than
+        // dispatch — keep them dispatched.
         Instr::FminS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMIN_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
         Instr::FmaxS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMAX_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        // M10.3c-revert: single-precision sign-injection needs an
+        // inline NaN-box read check on both rs1 and rs2 (the spec
+        // reads non-NaN-boxed values as canonical qNaN). Adding
+        // that check makes native fsgnj.s slower than dispatch;
+        // keep it dispatched. Double-precision sign-injection
+        // stays native — D regs are always full 64-bit with no
+        // NaN-box concern.
         Instr::FsgnjS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSGNJ_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
         Instr::FsgnjnS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSGNJN_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
         Instr::FsgnjxS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSGNJX_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
@@ -1747,8 +1759,9 @@ fn try_emit(
         Instr::FcvtSWu { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_S_WU, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
         Instr::FcvtSL { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_S_L, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
         Instr::FcvtSLu { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_S_LU, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
-        Instr::FmvXW { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMV_X_W, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
-        Instr::FmvWX { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMV_W_X, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
+        // M10.3c: native FMV (pure bit-move, no FP semantics).
+        Instr::FmvXW { rd, rs1 } => { emit_fmv_x_w(e, pin, op_idx, rd, rs1); EmitOutcome::Straight }
+        Instr::FmvWX { rd, rs1 } => { emit_fmv_w_x(e, pin, op_idx, rd, rs1); EmitOutcome::Straight }
         Instr::FeqS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FEQ_S, rd, rs1, rs2, 0, 0, 0, rd, false); EmitOutcome::Straight }
         Instr::FltS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FLT_S, rd, rs1, rs2, 0, 0, 0, rd, false); EmitOutcome::Straight }
         Instr::FleS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FLE_S, rd, rs1, rs2, 0, 0, 0, rd, false); EmitOutcome::Straight }
@@ -1766,9 +1779,9 @@ fn try_emit(
         Instr::FsqrtD { rd, rs1 } => { emit_fsqrt_d(e, rd, rs1); EmitOutcome::Straight }
         Instr::FminD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMIN_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
         Instr::FmaxD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMAX_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FsgnjD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSGNJ_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FsgnjnD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSGNJN_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FsgnjxD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSGNJX_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FsgnjD { rd, rs1, rs2 } => { emit_fsgnj_d(e, rd, rs1, rs2, SgnjOp::Plain); EmitOutcome::Straight }
+        Instr::FsgnjnD { rd, rs1, rs2 } => { emit_fsgnj_d(e, rd, rs1, rs2, SgnjOp::Neg); EmitOutcome::Straight }
+        Instr::FsgnjxD { rd, rs1, rs2 } => { emit_fsgnj_d(e, rd, rs1, rs2, SgnjOp::Xor); EmitOutcome::Straight }
         Instr::FmaddD { rd, rs1, rs2, rs3 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMADD_D, rd, rs1, rs2, rs3, 0, 0, 0, false); EmitOutcome::Straight }
         Instr::FmsubD { rd, rs1, rs2, rs3 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMSUB_D, rd, rs1, rs2, rs3, 0, 0, 0, false); EmitOutcome::Straight }
         Instr::FnmaddD { rd, rs1, rs2, rs3 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FNMADD_D, rd, rs1, rs2, rs3, 0, 0, 0, false); EmitOutcome::Straight }
@@ -1783,8 +1796,8 @@ fn try_emit(
         Instr::FcvtDLu { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_D_LU, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
         Instr::FcvtSD { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_S_D, rd, rs1, 0, 0, 0, 0, 0, false); EmitOutcome::Straight }
         Instr::FcvtDS { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_D_S, rd, rs1, 0, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FmvXD { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMV_X_D, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
-        Instr::FmvDX { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMV_D_X, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
+        Instr::FmvXD { rd, rs1 } => { emit_fmv_x_d(e, pin, op_idx, rd, rs1); EmitOutcome::Straight }
+        Instr::FmvDX { rd, rs1 } => { emit_fmv_d_x(e, pin, op_idx, rd, rs1); EmitOutcome::Straight }
         Instr::FeqD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FEQ_D, rd, rs1, rs2, 0, 0, 0, rd, false); EmitOutcome::Straight }
         Instr::FltD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FLT_D, rd, rs1, rs2, 0, 0, 0, rd, false); EmitOutcome::Straight }
         Instr::FleD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FLE_D, rd, rs1, rs2, 0, 0, 0, rd, false); EmitOutcome::Straight }
@@ -2949,6 +2962,84 @@ fn emit_fflags_propagate(e: &mut Emit) {
 fn fcsr_off() -> u32 {
     core::mem::offset_of!(Cpu64, fcsr) as u32
 }
+
+// ---- M10.3c: native FMV (bit-move), sign-injection, FMIN/FMAX.
+
+/// `Fmv.X.W rd, rs1`: rd = sign-extended low 32 bits of f-reg[rs1].
+/// RV64F semantics: bit copy with no NaN-box check.
+fn emit_fmv_x_w(e: &mut Emit, pin: &Pinning, op_idx: usize, rd: u8, rs1: u8) {
+    if rd == 0 { return; }
+    e.ldr64(T_TMP, CPU_BASE, freg_off(rs1));
+    emit_sxtw(e, T_TMP, T_TMP);
+    emit_store_xreg(e, pin, op_idx, rd, T_TMP);
+}
+
+/// `Fmv.W.X rd, rs1`: f-reg[rd] = NaN-boxed low 32 bits of x-reg[rs1].
+fn emit_fmv_w_x(e: &mut Emit, pin: &Pinning, op_idx: usize, rd: u8, rs1: u8) {
+    let src = src_host(e, pin, op_idx, rs1, T_TMP);
+    e.and_imm_lowbits(T_TMP, src, 32);      // mask to low 32
+    e.mov_u64(T_RS1, 0xffff_ffff_0000_0000); // NaN-box mask
+    emit_or_reg(e, T_TMP, T_TMP, T_RS1);
+    e.str64(T_TMP, CPU_BASE, freg_off(rd));
+}
+
+/// `Fmv.X.D rd, rs1`: rd = full 64 bits of f-reg[rs1].
+fn emit_fmv_x_d(e: &mut Emit, pin: &Pinning, op_idx: usize, rd: u8, rs1: u8) {
+    if rd == 0 { return; }
+    e.ldr64(T_TMP, CPU_BASE, freg_off(rs1));
+    emit_store_xreg(e, pin, op_idx, rd, T_TMP);
+}
+
+/// `Fmv.D.X rd, rs1`: f-reg[rd] = full 64 bits of x-reg[rs1].
+fn emit_fmv_d_x(e: &mut Emit, pin: &Pinning, op_idx: usize, rd: u8, rs1: u8) {
+    let src = src_host(e, pin, op_idx, rs1, T_TMP);
+    e.str64(src, CPU_BASE, freg_off(rd));
+}
+
+/// Sign-injection op selector. Used by the D-form native emitter
+/// only — single-precision sign-injection stays on the dispatch
+/// path because it needs an inline NaN-box read check that
+/// outweighs the helper-call savings.
+#[derive(Copy, Clone)]
+enum SgnjOp { Plain, Neg, Xor }
+
+fn emit_fsgnj_d(e: &mut Emit, rd: u8, rs1: u8, rs2: u8, op: SgnjOp) {
+    e.ldr64(T_TMP, CPU_BASE, freg_off(rs1));
+    e.ldr64(T_RS1, CPU_BASE, freg_off(rs2));
+    match op {
+        SgnjOp::Plain => {
+            // Clear bit 63 of rs1; keep bit 63 of rs2; OR.
+            // 0x7FFF_FFFF_FFFF_FFFF = low 63 bits set.
+            e.and_imm_lowbits(T_TMP, T_TMP, 63);
+            e.mov_u64(T_RD, 0x8000_0000_0000_0000);
+            emit_and_reg(e, T_RS1, T_RS1, T_RD);
+            emit_or_reg(e, T_TMP, T_TMP, T_RS1);
+        }
+        SgnjOp::Neg => {
+            e.and_imm_lowbits(T_TMP, T_TMP, 63);
+            e.mov_u64(T_RD, 0x8000_0000_0000_0000);
+            emit_and_reg(e, T_RS1, T_RS1, T_RD);
+            emit_xor_reg(e, T_RS1, T_RS1, T_RD);
+            emit_or_reg(e, T_TMP, T_TMP, T_RS1);
+        }
+        SgnjOp::Xor => {
+            e.mov_u64(T_RD, 0x8000_0000_0000_0000);
+            emit_and_reg(e, T_RS1, T_RS1, T_RD);
+            emit_xor_reg(e, T_TMP, T_TMP, T_RS1);
+        }
+    }
+    e.str64(T_TMP, CPU_BASE, freg_off(rd));
+}
+
+// M10.3c first cut: FMIN/FMAX explored native emission with
+// `fcmp`+`fcsel` canonical-NaN substitution, but the missing
+// inline NaN-box read check made tests with non-NaN-boxed inputs
+// diverge from the spec's "read as canonical qNaN" rule. The
+// fix-up would add 6+ inline instructions per single-precision
+// operand, eroding the perf win — they stay dispatched. The
+// scratch slot and helpers below sit unused after the revert;
+// preserved as reference for a future cut that wants to add the
+// NaN-box check.
 
 /// Write the result in `FV_T0` to `cpu.fregs[rd]` with proper
 /// NaN-boxing (upper 32 bits = all 1s).

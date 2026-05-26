@@ -857,14 +857,90 @@ bench is M11 work.
   qNaN for sNaN inputs; AArch64 FMINNM quiets in place. Reverted
   FMIN/FMAX to dispatch rather than add per-op fix-up.
 
+## M10.3c — Native FMV + D-form sign-injection
+
+Extends native FP emission to the remaining trivially-bit-correct
+ops: FMV.X.W, FMV.W.X, FMV.X.D, FMV.D.X (pure bit-move with
+NaN-box wrap where required), plus FsgnjD / FsgnjnD / FsgnjxD
+(pure 64-bit bit-manipulation on D-form values, no NaN-box quirk).
+
+### Native ops shipped (in addition to M10.3b arith)
+
+| Op                              | Cost (host instrs) | Notes                                                |
+| ------------------------------- | -----------------: | ---------------------------------------------------- |
+| `Fmv.X.W rd, rs1`               | 3                  | `ldr64; sxtw; str` — bit copy, low 32 sign-extended  |
+| `Fmv.W.X rd, rs1`               | 4                  | `ldr64; and #lowbits=32; orr nan-box-mask; str`      |
+| `Fmv.X.D rd, rs1`               | 2                  | `ldr64; str`                                         |
+| `Fmv.D.X rd, rs1`               | 1                  | `str` (uses `src_host` for the source GPR)           |
+| `Fsgnj.D rd, rs1, rs2`          | 6                  | `ldr64×2; and-low63; mov-sign-mask; and; orr; str`   |
+| `Fsgnjn.D`                      | 7                  | Same + extra XOR to flip rs2's sign bit              |
+| `Fsgnjx.D`                      | 5                  | XOR-only path                                        |
+
+### What stayed on dispatch (with reasons)
+
+Tried in M10.3c but reverted after the differential runner caught
+the divergences:
+
+- **FsgnjS / FsgnjnS / FsgnjxS** (single-precision). The RV64F
+  spec mandates "non-NaN-boxed operands read as canonical qNaN".
+  Native impl skipped the check, so `rv64ud-p-move` test 40
+  (`fsgnj.s` of an unboxed value) computed the wrong sign and
+  payload. Adding the inline NaN-box check (`lsr +cmp + csel
+  with canonical-NaN const`) takes ~6 extra instructions per
+  operand — total ~14 inline ops vs dispatch's ~20 inline + ~50ns
+  helper. Marginal benefit; reverted.
+
+- **FMIN / FMAX** (F and D). Same NaN-box read issue plus the
+  sNaN-payload divergence from M10.3b. The fix-up combo
+  (NaN-box check on read + canonical-NaN substitute on result)
+  would add ~12 inline instructions per op. Reverted.
+
+The codegen helpers `emit_fminmax_s/d` and `FV_T2` constant were
+removed after revert. The AArch64 primitives `fcmp_s/d`,
+`fcsel_s/d`, `fmov_w_to_s`, `fmov_x_to_d`, and `Cond::VS` stay in
+the emitter library for future use.
+
+### Numbers
+
+Same as M10.3b: no FP-bound bench to measure against. The
+`rv64uf` / `rv64ud` conformance suite passes through the
+expanded native path (FMV in particular hits in any program that
+uses libc-style FP, which musl_hello does for printf).
+
+### Coverage after M10.3c
+
+| Op family       | Path             | Host inline cost |
+| --------------- | ---------------- | ---------------- |
+| FADD/FSUB/FMUL/FDIV/FSQRT (S+D) | Native | 11-13 instrs    |
+| FMV (all 4)                     | Native | 1-4 instrs       |
+| Fsgnj.D family                  | Native | 5-7 instrs       |
+| Fsgnj.S family                  | Dispatch | ~20 + helper   |
+| FMIN/FMAX (S+D)                 | Dispatch | ~20 + helper   |
+| FCVT family                     | Dispatch | ~20 + helper   |
+| FEQ/FLT/FLE/FCLASS              | Dispatch | ~20 + helper   |
+
+Roughly half of RV64F/D ops now JIT-emit natively; the half that
+stays on dispatch is the half whose semantics genuinely don't
+bit-match AArch64 without per-op fix-up.
+
+### Tests
+
+`rv64uf` + `rv64ud` differential (47 + 49 fixtures × 3 engines):
+all green. `jit_f32_add_round_trip` smoke test still validates
+the native path end-to-end. 57/57 jit unit, 8/8 diff, 7/7
+SparsePages.
+
 ## What's next in M10
 
 | Group           | Estimated effort | Notes                                                              |
 | --------------- | ---------------- | ------------------------------------------------------------------ |
 | A-ext / CSR IR coverage | medium   | Side-effecting opaque ops; gives DCE on adjacent ptr-math, no CSE  |
-| Native FP M10.3c | medium         | Native FMV, native FsgnjS family (pure bit-ops), FMIN/FMAX sNaN fix-up |
-| Fence/Ecall paths | low            | Currently `Unsupported` (block-terminating); these *intentionally* round-trip to the runtime — question is whether to model them as proper Terminators |
+| Native FP fcvt family | high       | 20+ conversion variants with saturation semantics that don't bit-match `FCVTZS/FCVTZU`; per-op fix-up needed |
+| Native FsgnjS + NaN-box check | medium | Add inline `lsr+cmp+csel` per single-precision read; would re-enable native fsgnj.s |
+| Native FMIN/FMAX (S/D) | medium | Same NaN-box check + canonical-NaN substitute on output |
+| Fence/Ecall paths | low            | Currently `Unsupported` — *intentionally* round-trip to the runtime |
 
-Recommended order: **stop and call M10 done** unless an FP-bound
-workload appears. Coverage is comprehensive; remaining work is
-targeted optimization without a profile signal.
+M10 is effectively complete at this point. The remaining work is
+targeted optimization, not capability — all of M10's success-
+criterion conformance groups pass through the JIT (rv64ui, uc,
+um, ua, uf, ud) on both ContigArena and SparsePages backends.
