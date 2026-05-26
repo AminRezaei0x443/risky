@@ -334,6 +334,201 @@ impl Emit {
                 | rd.idx(),
         );
     }
+
+    // ---- Shifts (M10.1)
+    //
+    // RISC-V's RV64I shift family lowers directly to AArch64's UBFM/
+    // SBFM aliases (for immediate forms) and LSLV/LSRV/ASRV (register
+    // forms). The 32-bit W variants use the same encodings with sf=0
+    // and a follow-up SXTW (RV64 sign-extends W-op results to 64 bits;
+    // AArch64 zero-extends).
+
+    /// `LSL Xd, Xn, #shamt` — left shift by immediate (1..=63).
+    /// Encoded as `UBFM Xd, Xn, #(-shamt & 0x3f), #(63 - shamt)`.
+    pub fn lsl_imm64(&mut self, rd: Reg, rn: Reg, shamt: u8) {
+        debug_assert!(shamt < 64);
+        let immr: u32 = (64u32 - u32::from(shamt)) & 0x3f;
+        let imms: u32 = 63u32 - u32::from(shamt);
+        // UBFM 64-bit (sf=1, N=1): 0xd340_0000 base.
+        self.raw(0xd340_0000 | (immr << 16) | (imms << 10) | (rn.idx() << 5) | rd.idx());
+    }
+
+    /// `LSR Xd, Xn, #shamt` — logical right shift (1..=63).
+    /// Encoded as `UBFM Xd, Xn, #shamt, #63`.
+    pub fn lsr_imm64(&mut self, rd: Reg, rn: Reg, shamt: u8) {
+        debug_assert!(shamt < 64);
+        let immr: u32 = u32::from(shamt);
+        let imms: u32 = 63;
+        self.raw(0xd340_0000 | (immr << 16) | (imms << 10) | (rn.idx() << 5) | rd.idx());
+    }
+
+    /// `ASR Xd, Xn, #shamt` — arithmetic right shift (1..=63).
+    /// Encoded as `SBFM Xd, Xn, #shamt, #63`.
+    pub fn asr_imm64(&mut self, rd: Reg, rn: Reg, shamt: u8) {
+        debug_assert!(shamt < 64);
+        let immr: u32 = u32::from(shamt);
+        let imms: u32 = 63;
+        // SBFM 64-bit (sf=1, N=1): 0x9340_0000 base.
+        self.raw(0x9340_0000 | (immr << 16) | (imms << 10) | (rn.idx() << 5) | rd.idx());
+    }
+
+    /// `LSL Wd, Wn, #shamt` (1..=31) — W form. Encoded as
+    /// `UBFM Wd, Wn, #(-shamt & 0x1f), #(31 - shamt)`.
+    pub fn lsl_imm32(&mut self, rd: Reg, rn: Reg, shamt: u8) {
+        debug_assert!(shamt < 32);
+        let immr: u32 = (32u32 - u32::from(shamt)) & 0x1f;
+        let imms: u32 = 31u32 - u32::from(shamt);
+        // UBFM 32-bit (sf=0, N=0): 0x5300_0000 base.
+        self.raw(0x5300_0000 | (immr << 16) | (imms << 10) | (rn.idx() << 5) | rd.idx());
+    }
+
+    /// `LSR Wd, Wn, #shamt` (1..=31).
+    pub fn lsr_imm32(&mut self, rd: Reg, rn: Reg, shamt: u8) {
+        debug_assert!(shamt < 32);
+        let immr: u32 = u32::from(shamt);
+        let imms: u32 = 31;
+        self.raw(0x5300_0000 | (immr << 16) | (imms << 10) | (rn.idx() << 5) | rd.idx());
+    }
+
+    /// `ASR Wd, Wn, #shamt` (1..=31). Encoded as `SBFM Wd, Wn, #shamt, #31`.
+    pub fn asr_imm32(&mut self, rd: Reg, rn: Reg, shamt: u8) {
+        debug_assert!(shamt < 32);
+        let immr: u32 = u32::from(shamt);
+        let imms: u32 = 31;
+        // SBFM 32-bit (sf=0, N=0): 0x1300_0000 base.
+        self.raw(0x1300_0000 | (immr << 16) | (imms << 10) | (rn.idx() << 5) | rd.idx());
+    }
+
+    /// `LSLV Xd, Xn, Xm` — variable left shift (Xm's low 6 bits).
+    pub fn lslv64(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.raw(0x9ac0_2000 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
+    }
+    /// `LSRV Xd, Xn, Xm` — variable logical right shift.
+    pub fn lsrv64(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.raw(0x9ac0_2400 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
+    }
+    /// `ASRV Xd, Xn, Xm` — variable arithmetic right shift.
+    pub fn asrv64(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.raw(0x9ac0_2800 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
+    }
+    /// `LSLV Wd, Wn, Wm` — W form (shift amount = Wm[4:0]).
+    pub fn lslv32(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.raw(0x1ac0_2000 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
+    }
+    pub fn lsrv32(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.raw(0x1ac0_2400 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
+    }
+    pub fn asrv32(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.raw(0x1ac0_2800 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
+    }
+
+    /// `SXTW Xd, Wn` — sign-extend 32→64. Used after every W-op to
+    /// match RV64 sign-extending W-op semantics (AArch64 W-ops zero
+    /// the upper 32 bits by default).
+    pub fn sxtw(&mut self, rd: Reg, rn: Reg) {
+        // SBFM Xd, Xn, #0, #31  →  N=1, immr=0, imms=31.
+        self.raw(0x9340_0000 | (31u32 << 10) | (rn.idx() << 5) | rd.idx());
+    }
+
+    // ---- Mul / Div / Rem (M-extension)
+
+    /// `MADD Xd, Xn, Xm, Xa` — Xd = Xa + Xn*Xm (low 64 bits).
+    /// Aliased as `MUL` when Xa = XZR.
+    pub fn madd64(&mut self, rd: Reg, rn: Reg, rm: Reg, ra: Reg) {
+        self.raw(
+            0x9b00_0000
+                | (rm.idx() << 16)
+                | (ra.idx() << 10)
+                | (rn.idx() << 5)
+                | rd.idx(),
+        );
+    }
+    /// `MUL Xd, Xn, Xm` — convenience over `madd64` with ra = XZR.
+    pub fn mul64(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.madd64(rd, rn, rm, XZR);
+    }
+    /// `MSUB Xd, Xn, Xm, Xa` — Xd = Xa - Xn*Xm.
+    pub fn msub64(&mut self, rd: Reg, rn: Reg, rm: Reg, ra: Reg) {
+        self.raw(
+            0x9b00_8000
+                | (rm.idx() << 16)
+                | (ra.idx() << 10)
+                | (rn.idx() << 5)
+                | rd.idx(),
+        );
+    }
+    /// `SMULH Xd, Xn, Xm` — high 64 bits of signed 64×64 product.
+    pub fn smulh(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.raw(0x9b40_7c00 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
+    }
+    /// `UMULH Xd, Xn, Xm` — high 64 bits of unsigned product.
+    pub fn umulh(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.raw(0x9bc0_7c00 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
+    }
+    /// `SDIV Xd, Xn, Xm` — signed divide (AArch64 returns 0 on
+    /// divide-by-zero; caller must CSEL to the RV64-spec `-1`).
+    pub fn sdiv64(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.raw(0x9ac0_0c00 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
+    }
+    /// `UDIV Xd, Xn, Xm` — unsigned divide (same divide-by-zero
+    /// fixup needed as `sdiv64`).
+    pub fn udiv64(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.raw(0x9ac0_0800 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
+    }
+
+    /// `MADD Wd, Wn, Wm, Wa` — 32-bit form.
+    pub fn madd32(&mut self, rd: Reg, rn: Reg, rm: Reg, ra: Reg) {
+        self.raw(
+            0x1b00_0000
+                | (rm.idx() << 16)
+                | (ra.idx() << 10)
+                | (rn.idx() << 5)
+                | rd.idx(),
+        );
+    }
+    pub fn mul32(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.madd32(rd, rn, rm, XZR);
+    }
+    pub fn msub32(&mut self, rd: Reg, rn: Reg, rm: Reg, ra: Reg) {
+        self.raw(
+            0x1b00_8000
+                | (rm.idx() << 16)
+                | (ra.idx() << 10)
+                | (rn.idx() << 5)
+                | rd.idx(),
+        );
+    }
+    pub fn sdiv32(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.raw(0x1ac0_0c00 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
+    }
+    pub fn udiv32(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.raw(0x1ac0_0800 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
+    }
+
+    /// `CSEL Xd, Xn, Xm, cond` — `Xd = if cond then Xn else Xm`.
+    pub fn csel64(&mut self, rd: Reg, rn: Reg, rm: Reg, cond: Cond) {
+        self.raw(
+            0x9a80_0000
+                | (rm.idx() << 16)
+                | ((cond as u32) << 12)
+                | (rn.idx() << 5)
+                | rd.idx(),
+        );
+    }
+
+    /// `CSINV Xd, Xn, Xm, cond` — `Xd = if cond then Xn else ~Xm`.
+    /// Used to materialize the RV64 divide-by-zero return value
+    /// (`-1`) without a separate `mov_u64`: `csinv dst, quot, XZR,
+    /// NE` reads `~XZR = -1` on the zero path.
+    pub fn csinv64(&mut self, rd: Reg, rn: Reg, rm: Reg, cond: Cond) {
+        self.raw(
+            0xda80_0000
+                | (rm.idx() << 16)
+                | ((cond as u32) << 12)
+                | (rn.idx() << 5)
+                | rd.idx(),
+        );
+    }
 }
 
 #[cfg(test)]

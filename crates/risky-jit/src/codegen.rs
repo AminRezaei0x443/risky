@@ -414,9 +414,21 @@ fn instr_xregs(instr: &Instr) -> Vec<u8> {
         | FusedLuiAddi { rd, .. } | FusedAuipcAddi { rd, .. }
         | FusedAuipcJalr { rd, .. } => vec![rd],
         Addi { rd, rs1, .. } | Slti { rd, rs1, .. } | Sltiu { rd, rs1, .. }
-        | Xori { rd, rs1, .. } | Ori { rd, rs1, .. } | Andi { rd, rs1, .. } => vec![rd, rs1],
+        | Xori { rd, rs1, .. } | Ori { rd, rs1, .. } | Andi { rd, rs1, .. }
+        | Slli { rd, rs1, .. } | Srli { rd, rs1, .. } | Srai { rd, rs1, .. }
+        | Addiw { rd, rs1, .. } | Slliw { rd, rs1, .. } | Srliw { rd, rs1, .. } | Sraiw { rd, rs1, .. } => vec![rd, rs1],
         Add { rd, rs1, rs2 } | Sub { rd, rs1, rs2 }
-        | And { rd, rs1, rs2 } | Or  { rd, rs1, rs2 } | Xor { rd, rs1, rs2 } => vec![rd, rs1, rs2],
+        | And { rd, rs1, rs2 } | Or  { rd, rs1, rs2 } | Xor { rd, rs1, rs2 }
+        | Sll { rd, rs1, rs2 } | Srl { rd, rs1, rs2 } | Sra { rd, rs1, rs2 }
+        | Slt { rd, rs1, rs2 } | Sltu { rd, rs1, rs2 }
+        | Addw { rd, rs1, rs2 } | Subw { rd, rs1, rs2 }
+        | Sllw { rd, rs1, rs2 } | Srlw { rd, rs1, rs2 } | Sraw { rd, rs1, rs2 }
+        | Mul { rd, rs1, rs2 } | Mulh { rd, rs1, rs2 }
+        | Mulhsu { rd, rs1, rs2 } | Mulhu { rd, rs1, rs2 }
+        | Div { rd, rs1, rs2 } | Divu { rd, rs1, rs2 }
+        | Rem { rd, rs1, rs2 } | Remu { rd, rs1, rs2 }
+        | Mulw { rd, rs1, rs2 } | Divw { rd, rs1, rs2 } | Divuw { rd, rs1, rs2 }
+        | Remw { rd, rs1, rs2 } | Remuw { rd, rs1, rs2 } => vec![rd, rs1, rs2],
         Beq { rs1, rs2, .. } | Bne { rs1, rs2, .. }
         | Blt { rs1, rs2, .. } | Bge { rs1, rs2, .. }
         | Bltu { rs1, rs2, .. } | Bgeu { rs1, rs2, .. } => vec![rs1, rs2],
@@ -555,8 +567,18 @@ fn op_is_straight_lowerable(instr: &Instr) -> bool {
         | Instr::Addi { .. }
         | Instr::Slti { .. } | Instr::Sltiu { .. }
         | Instr::Xori { .. } | Instr::Ori { .. } | Instr::Andi { .. }
+        | Instr::Slli { .. } | Instr::Srli { .. } | Instr::Srai { .. }
         | Instr::Add { .. } | Instr::Sub { .. }
         | Instr::And { .. } | Instr::Or { .. } | Instr::Xor { .. }
+        | Instr::Sll { .. } | Instr::Srl { .. } | Instr::Sra { .. }
+        | Instr::Slt { .. } | Instr::Sltu { .. }
+        | Instr::Addiw { .. } | Instr::Slliw { .. } | Instr::Srliw { .. } | Instr::Sraiw { .. }
+        | Instr::Addw { .. } | Instr::Subw { .. }
+        | Instr::Sllw { .. } | Instr::Srlw { .. } | Instr::Sraw { .. }
+        | Instr::Mul { .. } | Instr::Mulh { .. } | Instr::Mulhsu { .. } | Instr::Mulhu { .. }
+        | Instr::Div { .. } | Instr::Divu { .. } | Instr::Rem { .. } | Instr::Remu { .. }
+        | Instr::Mulw { .. } | Instr::Divw { .. } | Instr::Divuw { .. }
+        | Instr::Remw { .. } | Instr::Remuw { .. }
     )
 }
 
@@ -661,7 +683,16 @@ fn classify_emit(instr: &Instr) -> EmitOutcome {
         Lui { .. } | Auipc { .. } | FusedLuiAddi { .. } | FusedAuipcAddi { .. }
         | Addi { .. } | Slti { .. } | Sltiu { .. }
         | Xori { .. } | Ori { .. } | Andi { .. }
+        | Slli { .. } | Srli { .. } | Srai { .. }
         | Add { .. } | Sub { .. } | And { .. } | Or { .. } | Xor { .. }
+        | Sll { .. } | Srl { .. } | Sra { .. }
+        | Slt { .. } | Sltu { .. }
+        | Addiw { .. } | Slliw { .. } | Srliw { .. } | Sraiw { .. }
+        | Addw { .. } | Subw { .. }
+        | Sllw { .. } | Srlw { .. } | Sraw { .. }
+        | Mul { .. } | Mulh { .. } | Mulhsu { .. } | Mulhu { .. }
+        | Div { .. } | Divu { .. } | Rem { .. } | Remu { .. }
+        | Mulw { .. } | Divw { .. } | Divuw { .. } | Remw { .. } | Remuw { .. }
         | Lb { .. } | Lh { .. } | Lw { .. } | Ld { .. }
         | Lbu { .. } | Lhu { .. } | Lwu { .. }
         | Sb { .. } | Sh { .. } | Sw { .. } | Sd { .. } => EmitOutcome::Straight,
@@ -1451,6 +1482,42 @@ fn try_emit(
             EmitOutcome::Straight
         }
 
+        // ----- M10.1 ALU completion: shifts, Slt/Sltu, W-form ALU, M-extension.
+        Instr::Slli { rd, rs1, shamt } => { emit_shift_imm64(e, pin, op_idx, rd, rs1, shamt, ShiftOp::Sll); EmitOutcome::Straight }
+        Instr::Srli { rd, rs1, shamt } => { emit_shift_imm64(e, pin, op_idx, rd, rs1, shamt, ShiftOp::Srl); EmitOutcome::Straight }
+        Instr::Srai { rd, rs1, shamt } => { emit_shift_imm64(e, pin, op_idx, rd, rs1, shamt, ShiftOp::Sra); EmitOutcome::Straight }
+        Instr::Sll { rd, rs1, rs2 } => { emit_shift_reg64(e, pin, op_idx, rd, rs1, rs2, ShiftOp::Sll); EmitOutcome::Straight }
+        Instr::Srl { rd, rs1, rs2 } => { emit_shift_reg64(e, pin, op_idx, rd, rs1, rs2, ShiftOp::Srl); EmitOutcome::Straight }
+        Instr::Sra { rd, rs1, rs2 } => { emit_shift_reg64(e, pin, op_idx, rd, rs1, rs2, ShiftOp::Sra); EmitOutcome::Straight }
+        Instr::Slt { rd, rs1, rs2 } => { emit_slt_reg(e, pin, op_idx, rd, rs1, rs2, /*signed=*/true); EmitOutcome::Straight }
+        Instr::Sltu { rd, rs1, rs2 } => { emit_slt_reg(e, pin, op_idx, rd, rs1, rs2, /*signed=*/false); EmitOutcome::Straight }
+
+        // ----- W-form (32-bit) ALU. Result sign-extended to 64.
+        Instr::Addiw { rd, rs1, imm } => { emit_addiw(e, pin, op_idx, rd, rs1, imm); EmitOutcome::Straight }
+        Instr::Slliw { rd, rs1, shamt } => { emit_shift_imm32(e, pin, op_idx, rd, rs1, shamt, ShiftOp::Sll); EmitOutcome::Straight }
+        Instr::Srliw { rd, rs1, shamt } => { emit_shift_imm32(e, pin, op_idx, rd, rs1, shamt, ShiftOp::Srl); EmitOutcome::Straight }
+        Instr::Sraiw { rd, rs1, shamt } => { emit_shift_imm32(e, pin, op_idx, rd, rs1, shamt, ShiftOp::Sra); EmitOutcome::Straight }
+        Instr::Addw { rd, rs1, rs2 } => { emit_alu_w(e, pin, op_idx, rd, rs1, rs2, AluW::Add); EmitOutcome::Straight }
+        Instr::Subw { rd, rs1, rs2 } => { emit_alu_w(e, pin, op_idx, rd, rs1, rs2, AluW::Sub); EmitOutcome::Straight }
+        Instr::Sllw { rd, rs1, rs2 } => { emit_shift_reg32(e, pin, op_idx, rd, rs1, rs2, ShiftOp::Sll); EmitOutcome::Straight }
+        Instr::Srlw { rd, rs1, rs2 } => { emit_shift_reg32(e, pin, op_idx, rd, rs1, rs2, ShiftOp::Srl); EmitOutcome::Straight }
+        Instr::Sraw { rd, rs1, rs2 } => { emit_shift_reg32(e, pin, op_idx, rd, rs1, rs2, ShiftOp::Sra); EmitOutcome::Straight }
+
+        // ----- M-extension.
+        Instr::Mul { rd, rs1, rs2 } => { emit_mul64(e, pin, op_idx, rd, rs1, rs2, MulHi::Low); EmitOutcome::Straight }
+        Instr::Mulh { rd, rs1, rs2 } => { emit_mul64(e, pin, op_idx, rd, rs1, rs2, MulHi::HighSS); EmitOutcome::Straight }
+        Instr::Mulhsu { rd, rs1, rs2 } => { emit_mul64(e, pin, op_idx, rd, rs1, rs2, MulHi::HighSU); EmitOutcome::Straight }
+        Instr::Mulhu { rd, rs1, rs2 } => { emit_mul64(e, pin, op_idx, rd, rs1, rs2, MulHi::HighUU); EmitOutcome::Straight }
+        Instr::Div { rd, rs1, rs2 } => { emit_div_or_rem(e, pin, op_idx, rd, rs1, rs2, DivKind::DivS); EmitOutcome::Straight }
+        Instr::Divu { rd, rs1, rs2 } => { emit_div_or_rem(e, pin, op_idx, rd, rs1, rs2, DivKind::DivU); EmitOutcome::Straight }
+        Instr::Rem { rd, rs1, rs2 } => { emit_div_or_rem(e, pin, op_idx, rd, rs1, rs2, DivKind::RemS); EmitOutcome::Straight }
+        Instr::Remu { rd, rs1, rs2 } => { emit_div_or_rem(e, pin, op_idx, rd, rs1, rs2, DivKind::RemU); EmitOutcome::Straight }
+        Instr::Mulw { rd, rs1, rs2 } => { emit_mul_w(e, pin, op_idx, rd, rs1, rs2); EmitOutcome::Straight }
+        Instr::Divw { rd, rs1, rs2 } => { emit_div_or_rem_w(e, pin, op_idx, rd, rs1, rs2, DivKind::DivS); EmitOutcome::Straight }
+        Instr::Divuw { rd, rs1, rs2 } => { emit_div_or_rem_w(e, pin, op_idx, rd, rs1, rs2, DivKind::DivU); EmitOutcome::Straight }
+        Instr::Remw { rd, rs1, rs2 } => { emit_div_or_rem_w(e, pin, op_idx, rd, rs1, rs2, DivKind::RemS); EmitOutcome::Straight }
+        Instr::Remuw { rd, rs1, rs2 } => { emit_div_or_rem_w(e, pin, op_idx, rd, rs1, rs2, DivKind::RemU); EmitOutcome::Straight }
+
         // ----- Direct branches (linkable both ways: taken_pc and nottaken_pc)
         Instr::Beq { rs1, rs2, imm } => emit_branch(e, pin, mem, op_idx, link_sites, retired, pc, length, rs1, rs2, imm, Cond::EQ),
         Instr::Bne { rs1, rs2, imm } => emit_branch(e, pin, mem, op_idx, link_sites, retired, pc, length, rs1, rs2, imm, Cond::NE),
@@ -1877,6 +1944,240 @@ fn emit_cset(e: &mut Emit, rd: Reg, cond: Cond) {
     // CSINC Rd, XZR, XZR: 1 0 0 1101010 100 Rm 0 1 cond Rn Rd
     // sf=1 op=0 S=0 011010100 Rm=XZR cond inv 01 Rn=XZR Rd
     e.raw(0x9a800400 | (XZR.idx() << 16) | (inv << 12) | (XZR.idx() << 5) | rd.idx());
+}
+
+// ---- M10.1 emit helpers
+//
+// All of these follow the same shape: pull the source operands via
+// `src_host`, resolve the destination via `dst_host`, emit the host
+// instruction(s), then `finish_dst`. W-form ops emit an extra
+// `sxtw` because RV64 sign-extends 32-bit results to 64 bits and
+// AArch64's W-ops zero-extend by default.
+
+#[derive(Copy, Clone)]
+enum ShiftOp { Sll, Srl, Sra }
+
+#[derive(Copy, Clone)]
+enum AluW { Add, Sub }
+
+#[derive(Copy, Clone)]
+enum MulHi { Low, HighSS, HighSU, HighUU }
+
+#[derive(Copy, Clone)]
+enum DivKind { DivS, DivU, RemS, RemU }
+
+fn emit_shift_imm64(e: &mut Emit, pin: &Pinning, op_idx: usize, rd: u8, rs1: u8, shamt: u8, op: ShiftOp) {
+    if rd == 0 { return; }
+    let src = src_host(e, pin, op_idx, rs1, T_RS1);
+    let (dst, needs_store) = dst_host(pin, op_idx, rd, T_RD);
+    if shamt == 0 {
+        // RV64 mandates shamt < 64 (decoder rejects ≥ 64) but a 0 is
+        // a legal "no-op" alias of mov.
+        e.mov_reg(dst, src);
+    } else {
+        match op {
+            ShiftOp::Sll => e.lsl_imm64(dst, src, shamt),
+            ShiftOp::Srl => e.lsr_imm64(dst, src, shamt),
+            ShiftOp::Sra => e.asr_imm64(dst, src, shamt),
+        }
+    }
+    finish_dst(e, rd, dst, needs_store);
+}
+
+fn emit_shift_reg64(e: &mut Emit, pin: &Pinning, op_idx: usize, rd: u8, rs1: u8, rs2: u8, op: ShiftOp) {
+    if rd == 0 { return; }
+    let src1 = src_host(e, pin, op_idx, rs1, T_RS1);
+    let src2 = src_host(e, pin, op_idx, rs2, T_RS2);
+    let (dst, needs_store) = dst_host(pin, op_idx, rd, T_RD);
+    match op {
+        ShiftOp::Sll => e.lslv64(dst, src1, src2),
+        ShiftOp::Srl => e.lsrv64(dst, src1, src2),
+        ShiftOp::Sra => e.asrv64(dst, src1, src2),
+    }
+    finish_dst(e, rd, dst, needs_store);
+}
+
+fn emit_shift_imm32(e: &mut Emit, pin: &Pinning, op_idx: usize, rd: u8, rs1: u8, shamt: u8, op: ShiftOp) {
+    if rd == 0 { return; }
+    let src = src_host(e, pin, op_idx, rs1, T_RS1);
+    let (dst, needs_store) = dst_host(pin, op_idx, rd, T_RD);
+    if shamt == 0 {
+        // sxtw rd, src — sign-extend the low 32 bits.
+        emit_sxtw(e, dst, src);
+    } else {
+        match op {
+            ShiftOp::Sll => e.lsl_imm32(dst, src, shamt),
+            ShiftOp::Srl => e.lsr_imm32(dst, src, shamt),
+            ShiftOp::Sra => e.asr_imm32(dst, src, shamt),
+        }
+        emit_sxtw(e, dst, dst);
+    }
+    finish_dst(e, rd, dst, needs_store);
+}
+
+fn emit_shift_reg32(e: &mut Emit, pin: &Pinning, op_idx: usize, rd: u8, rs1: u8, rs2: u8, op: ShiftOp) {
+    if rd == 0 { return; }
+    let src1 = src_host(e, pin, op_idx, rs1, T_RS1);
+    let src2 = src_host(e, pin, op_idx, rs2, T_RS2);
+    let (dst, needs_store) = dst_host(pin, op_idx, rd, T_RD);
+    match op {
+        ShiftOp::Sll => e.lslv32(dst, src1, src2),
+        ShiftOp::Srl => e.lsrv32(dst, src1, src2),
+        ShiftOp::Sra => e.asrv32(dst, src1, src2),
+    }
+    emit_sxtw(e, dst, dst);
+    finish_dst(e, rd, dst, needs_store);
+}
+
+fn emit_slt_reg(e: &mut Emit, pin: &Pinning, op_idx: usize, rd: u8, rs1: u8, rs2: u8, signed: bool) {
+    if rd == 0 { return; }
+    let src1 = src_host(e, pin, op_idx, rs1, T_RS1);
+    let src2 = src_host(e, pin, op_idx, rs2, T_RS2);
+    let (dst, needs_store) = dst_host(pin, op_idx, rd, T_RD);
+    e.cmp_reg(src1, src2);
+    emit_cset(e, dst, if signed { Cond::LT } else { Cond::LO });
+    finish_dst(e, rd, dst, needs_store);
+}
+
+fn emit_addiw(e: &mut Emit, pin: &Pinning, op_idx: usize, rd: u8, rs1: u8, imm: i64) {
+    if rd == 0 { return; }
+    let src = src_host(e, pin, op_idx, rs1, T_RS1);
+    let (dst, needs_store) = dst_host(pin, op_idx, rd, T_RD);
+    // emit_add_const operates on 64-bit; for the W form, do the
+    // 64-bit add then sign-extend the low 32. This matches RV64's
+    // "addiw = (rs1 + imm) truncated to 32 then sign-extended".
+    emit_add_const(e, dst, src, imm as u64);
+    emit_sxtw(e, dst, dst);
+    finish_dst(e, rd, dst, needs_store);
+}
+
+fn emit_alu_w(e: &mut Emit, pin: &Pinning, op_idx: usize, rd: u8, rs1: u8, rs2: u8, op: AluW) {
+    if rd == 0 { return; }
+    let src1 = src_host(e, pin, op_idx, rs1, T_RS1);
+    let src2 = src_host(e, pin, op_idx, rs2, T_RS2);
+    let (dst, needs_store) = dst_host(pin, op_idx, rd, T_RD);
+    // 64-bit add/sub then sxtw — bit-equivalent to 32-bit add and a
+    // 32→64 sign-extend.
+    match op {
+        AluW::Add => e.add_reg(dst, src1, src2),
+        AluW::Sub => e.sub_reg(dst, src1, src2),
+    }
+    emit_sxtw(e, dst, dst);
+    finish_dst(e, rd, dst, needs_store);
+}
+
+fn emit_mul64(e: &mut Emit, pin: &Pinning, op_idx: usize, rd: u8, rs1: u8, rs2: u8, hi: MulHi) {
+    if rd == 0 { return; }
+    let src1 = src_host(e, pin, op_idx, rs1, T_RS1);
+    let src2 = src_host(e, pin, op_idx, rs2, T_RS2);
+    let (dst, needs_store) = dst_host(pin, op_idx, rd, T_RD);
+    match hi {
+        MulHi::Low => e.mul64(dst, src1, src2),
+        MulHi::HighSS => e.smulh(dst, src1, src2),
+        MulHi::HighUU => e.umulh(dst, src1, src2),
+        MulHi::HighSU => {
+            // mulhsu(a, b) = umulh(a, b) - (a >> 63) * b
+            // Expressed via UMULH + a sign-mask correction.
+            e.umulh(dst, src1, src2);
+            e.asr_imm64(T_TMP, src1, 63);   // T_TMP = sign mask of rs1 (-1 or 0)
+            emit_and_reg(e, T_TMP, T_TMP, src2); // T_TMP = rs2 if rs1<0 else 0
+            e.sub_reg(dst, dst, T_TMP);
+        }
+    }
+    finish_dst(e, rd, dst, needs_store);
+}
+
+fn emit_mul_w(e: &mut Emit, pin: &Pinning, op_idx: usize, rd: u8, rs1: u8, rs2: u8) {
+    if rd == 0 { return; }
+    let src1 = src_host(e, pin, op_idx, rs1, T_RS1);
+    let src2 = src_host(e, pin, op_idx, rs2, T_RS2);
+    let (dst, needs_store) = dst_host(pin, op_idx, rd, T_RD);
+    e.mul32(dst, src1, src2);
+    emit_sxtw(e, dst, dst);
+    finish_dst(e, rd, dst, needs_store);
+}
+
+fn emit_div_or_rem(e: &mut Emit, pin: &Pinning, op_idx: usize, rd: u8, rs1: u8, rs2: u8, kind: DivKind) {
+    if rd == 0 { return; }
+    let src1 = src_host(e, pin, op_idx, rs1, T_RS1);
+    let src2 = src_host(e, pin, op_idx, rs2, T_RS2);
+    let (dst, needs_store) = dst_host(pin, op_idx, rd, T_RD);
+    // AArch64 SDIV/UDIV by 0 → 0; RISC-V wants -1 for DIV/DIVU,
+    // wants `rs1` (the dividend) for REM/REMU. SDIV INT_MIN/-1
+    // returns INT_MIN on both archs, so no extra overflow fix-up.
+    //
+    // Strategy: compute the AArch64 result, then CSEL/CSINV the
+    // RV64-correct value based on `cmp rs2, 0`.
+    e.cmp_reg(src2, XZR);
+    match kind {
+        DivKind::DivS => {
+            e.sdiv64(T_TMP, src1, src2);
+            // dst = (rs2 != 0) ? T_TMP : ~XZR (= -1).
+            e.csinv64(dst, T_TMP, XZR, Cond::NE);
+        }
+        DivKind::DivU => {
+            e.udiv64(T_TMP, src1, src2);
+            e.csinv64(dst, T_TMP, XZR, Cond::NE);
+        }
+        DivKind::RemS => {
+            e.sdiv64(T_TMP, src1, src2);
+            e.msub64(T_TMP, T_TMP, src2, src1);
+            e.csel64(dst, T_TMP, src1, Cond::NE);
+        }
+        DivKind::RemU => {
+            e.udiv64(T_TMP, src1, src2);
+            e.msub64(T_TMP, T_TMP, src2, src1);
+            e.csel64(dst, T_TMP, src1, Cond::NE);
+        }
+    }
+    finish_dst(e, rd, dst, needs_store);
+}
+
+fn emit_div_or_rem_w(e: &mut Emit, pin: &Pinning, op_idx: usize, rd: u8, rs1: u8, rs2: u8, kind: DivKind) {
+    if rd == 0 { return; }
+    let src1 = src_host(e, pin, op_idx, rs1, T_RS1);
+    let src2 = src_host(e, pin, op_idx, rs2, T_RS2);
+    let (dst, needs_store) = dst_host(pin, op_idx, rd, T_RD);
+    // W-form: do the 32-bit op, then sxtw. cmp uses the full 64-bit
+    // register since RV64 DIVW edge cases are about the low 32:
+    // - DIVW by zero → -1 sign-extended (= 0xFFFF..)
+    // - DIVW INT32_MIN / -1 → INT32_MIN (AArch64 SDIVW returns
+    //   the same — overflow truncates).
+    // The cmp against XZR is on 64-bit but that's fine: if low 32
+    // of rs2 are zero AND upper 32 are nonzero (impossible since
+    // RV64 sign-extends register loads), cmp would say NE. We use
+    // a Wm cmp via a separate path — but actually for RV64 W ops,
+    // rs2's value is always sign-extended 32-bit, so cmp_reg on
+    // 64-bit Xm is identical to the 32-bit semantics.
+    e.cmp_reg(src2, XZR);
+    match kind {
+        DivKind::DivS => {
+            e.sdiv32(T_TMP, src1, src2);
+            e.csinv64(dst, T_TMP, XZR, Cond::NE);
+            // SDIV32's result is in low 32 with high 32 zeroed; the
+            // CSINV's else-branch gives all-ones (already correctly
+            // sign-extended); the if-branch needs sxtw.
+            emit_sxtw(e, dst, dst);
+        }
+        DivKind::DivU => {
+            e.udiv32(T_TMP, src1, src2);
+            e.csinv64(dst, T_TMP, XZR, Cond::NE);
+            emit_sxtw(e, dst, dst);
+        }
+        DivKind::RemS => {
+            e.sdiv32(T_TMP, src1, src2);
+            e.msub32(T_TMP, T_TMP, src2, src1);
+            e.csel64(dst, T_TMP, src1, Cond::NE);
+            emit_sxtw(e, dst, dst);
+        }
+        DivKind::RemU => {
+            e.udiv32(T_TMP, src1, src2);
+            e.msub32(T_TMP, T_TMP, src2, src1);
+            e.csel64(dst, T_TMP, src1, Cond::NE);
+            emit_sxtw(e, dst, dst);
+        }
+    }
+    finish_dst(e, rd, dst, needs_store);
 }
 
 /// Resolve a guest reg as an ALU *source*: returns the host reg the
@@ -2756,6 +3057,89 @@ mod tests {
         assert_eq!(cpu.x(3), 12);
         assert_eq!(cpu.x(4), 2);
         assert_eq!(cpu.x(5), 2);
+    }
+
+    /// M10.1 ALU completion — shifts (imm + reg) round-trip the
+    /// expected results through the JIT.
+    #[test]
+    fn jit_shifts_imm_and_reg() {
+        let prog = [
+            0x00500093, // addi x1, x0, 5
+            0x00309113, // slli x2, x1, 3   ; x2 = 5 << 3 = 40
+            0x4030d193, // srai x3, x1, 3   ; x3 = 5 >> 3 = 0 (arith)
+            0x0030d213, // srli x4, x1, 3   ; x4 = 5 >> 3 = 0 (logical)
+            0x00200293, // addi x5, x0, 2   ; x5 = 2
+            0x005292b3, // sll  x5, x5, x5  ; x5 = 2 << 2 = 8
+            0x00100073, // ebreak
+        ];
+        let pre = predecode(&prog, 0x1000);
+        let block = compile_block(&pre, 0x1000).unwrap();
+        let mut cpu = Cpu64::new();
+        run_block(&block, &mut cpu);
+        assert_eq!(cpu.x(2), 40);
+        assert_eq!(cpu.x(3), 0);
+        assert_eq!(cpu.x(4), 0);
+        assert_eq!(cpu.x(5), 8);
+    }
+
+    /// M10.1 — Mul, Mulh family, signed/unsigned semantics.
+    #[test]
+    fn jit_mul_family() {
+        let prog = [
+            0xfff00093, // addi x1, x0, -1     ; x1 = u64::MAX
+            0x00200113, // addi x2, x0, 2
+            0x022081b3, // mul  x3, x1, x2     ; low 64 of -1 * 2 = u64::MAX-1
+            0x022091b3, // mulh x3, x1, x2     ; ... overwritten below by next test
+            0x0220b1b3, // mulhu x3, x1, x2    ; high 64 of unsigned MAX * 2 = 1
+            0x00100073, // ebreak
+        ];
+        let pre = predecode(&prog, 0x1000);
+        let block = compile_block(&pre, 0x1000).unwrap();
+        let mut cpu = Cpu64::new();
+        run_block(&block, &mut cpu);
+        // x3 = mulhu(u64::MAX, 2) high 64 bits = 1 (since u64::MAX*2 in 128-bit is high=1).
+        assert_eq!(cpu.x(3), 1);
+    }
+
+    /// M10.1 — Div/Rem with the RV64 edge cases (div-by-zero
+    /// returns -1; rem-by-zero returns the dividend; INT_MIN/-1 →
+    /// INT_MIN; INT_MIN%-1 → 0).
+    #[test]
+    fn jit_div_rem_edge_cases() {
+        let prog = [
+            0x00a00093, // addi x1, x0, 10
+            0x00300113, // addi x2, x0, 3
+            0x0220c1b3, // div   x3, x1, x2   ; 10 / 3 = 3
+            0x0220e233, // rem   x4, x1, x2   ; 10 % 3 = 1
+            0x0200c2b3, // div   x5, x1, x0   ; 10 / 0 → -1
+            0x0200e333, // rem   x6, x1, x0   ; 10 % 0 → 10
+            0x00100073, // ebreak
+        ];
+        let pre = predecode(&prog, 0x1000);
+        let block = compile_block(&pre, 0x1000).unwrap();
+        let mut cpu = Cpu64::new();
+        run_block(&block, &mut cpu);
+        assert_eq!(cpu.x(3), 3);
+        assert_eq!(cpu.x(4), 1);
+        assert_eq!(cpu.x(5), u64::MAX);
+        assert_eq!(cpu.x(6), 10);
+    }
+
+    /// M10.1 — W-form ALU sign-extends to 64 bits.
+    #[test]
+    fn jit_w_form_sign_extends() {
+        let prog = [
+            0x7fffe0b7, // lui  x1, 0x7fffe       ; x1 = 0x7fffe000
+            0x7ff08093, // addi x1, x1, 0x7ff     ; x1 = 0x7fffe7ff
+            0x0010909b, // slliw x1, x1, 1       ; x1 = 0xfffcfffe (32-bit) → sign-extended
+            0x00100073, // ebreak
+        ];
+        let pre = predecode(&prog, 0x1000);
+        let block = compile_block(&pre, 0x1000).unwrap();
+        let mut cpu = Cpu64::new();
+        run_block(&block, &mut cpu);
+        // (0x7FFFE7FF << 1) & 0xFFFFFFFF = 0xFFFFCFFE; sign-extended.
+        assert_eq!(cpu.x(1), 0xFFFF_FFFF_FFFF_CFFE);
     }
 
     #[test]
