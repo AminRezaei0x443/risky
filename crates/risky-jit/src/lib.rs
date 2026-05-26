@@ -13,6 +13,10 @@ pub mod aarch64;
 pub mod codegen;
 pub mod execmem;
 pub mod helpers;
+#[cfg(target_arch = "aarch64")]
+pub mod ir;
+#[cfg(target_arch = "aarch64")]
+pub mod lower;
 
 pub use execmem::{ExecError, ExecMem};
 

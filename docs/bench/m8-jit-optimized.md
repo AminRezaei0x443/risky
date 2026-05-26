@@ -164,27 +164,124 @@ and `final_flushes` are now in place for SSA work.
   and never fired. Fix: hoist *all* `Reload` actions out of the
   per-iter body. Spills don't apply (packing is off in this path).
 
+## M8.3 — SSA IR scaffold (ALU subset, no passes)
+
+Landed the foundational SSA IR refactor as a *parallel path* in
+`compile_normal`: blocks with no memory ops and a Branch/Jal
+terminator route through `lower::lower_to_ir` → `compile_ir`;
+everything else (memory ops, JALR, fused jumps, unsupported ops,
+fall-out-the-bottom-of-the-block) keeps using the direct emitter.
+This sub-step is **passes-free** — IR is built and lowered with no
+DCE, CSE, or load-forwarding. The win is structural, not numeric:
+future passes (M8.3.1 DCE, M8.4 load-fwd, etc.) operate on the IR.
+
+### Shape
+
+Three new files / additions:
+
+- `crates/risky-jit/src/ir.rs` — `ValueId(u16)`, `IrOp` (ReadXreg /
+  ConstI64 / pure ALU: Add / Sub / And / Or / Xor / AddI / AndI /
+  OrI / XorI / SltS / SltU / SltIS / SltIU), `Terminator` (Branch /
+  Jump), `Block`. Each value's ID is its index in `block.ops`; no
+  separate value table, no phi nodes (basic blocks are linear). The
+  `value_operands` iterator on `IrOp` and the `is_pure` predicate
+  shape the future DCE pass.
+- `crates/risky-jit/src/lower.rs` — `lower_to_ir(body, term)`. Reads
+  the per-guest-reg `current` SSA-value map; first reference inserts
+  a `ReadXreg`, writes overwrite the map. Inline constant folding:
+  `lui`/`auipc`/`FusedLuiAddi`/`FusedAuipcAddi` collapse to a
+  single `ConstI64`; `add x_, x0, x_` drops to a mov; `addi x_, x0,
+  imm` folds to `ConstI64`. Live-out tracks *written* regs only —
+  unchanged reads don't pessimistically flush. Returns `None` on
+  any op outside the ALU subset.
+- `crates/risky-jit/src/codegen.rs` — `compile_ir(block)` and
+  `try_compile_via_ir(start_pc, end_pc, ops, retired)`. The IR
+  backend runs a linear-scan over `ValueId`s into `PIN_HOSTS_FULL`
+  (six callee-saves); each slot can serve consecutive non-
+  overlapping live ranges. Prologue/epilogue/linking-exit machinery
+  is shared with `compile_normal` via a synthesized `Pinning`
+  carrying only `hosts_used` (for `save_pairs`) and `final_flushes`
+  (for `emit_linking_epilogue`). Returns `None` if a value can't be
+  allocated; caller falls back.
+
+### What this buys today
+
+Bench parity is the success criterion, not perf delta — and the
+numbers confirm it. On Apple Silicon at 100-sample criterion runs
+M8.3 sits within the run-to-run noise band of M8.2:
+
+| Bench               | M8.2     | **M8.3 (IR scaffold)** | run-to-run noise |
+| ------------------- | -------: | ---------------------: | ---------------- |
+| `loop_int` (2M)     |  2.78 ms |  ~2.85 ms              | ±5%              |
+| `loop_branch`       |  2.94 ms |  ~3.20 ms              | ±10%             |
+| `memcpy_1mib`       |  2.78 ms |  ~2.81 ms              | ±10%             |
+| `fib28` (14.9M)     | 10.85 ms |  10.28 ms              | ±8%              |
+| `sha256_1mib`       |  281 ms  |  285 ms                | ±2%              |
+| `base64_decode`     | 49.67 ms |  50.4 ms               | ±1%              |
+| `string_scan_256k`  | 18.32 ms |  19.0 ms               | ±5%              |
+
+Two back-to-back runs flipped `memcpy` from +10% to −8% and
+`string_scan` from +8% to −4% — confirming the spread is
+environmental, not from the IR path. (Notably, `memcpy`, `sha256`,
+and `string_scan` all have memory ops in their hot blocks and *do
+not* route through IR; their numbers can only move via system
+noise.)
+
+### Coverage
+
+- IR routes blocks that are ALU-only (no Lb/Lh/Lw/Ld/Lbu/Lhu/Lwu,
+  no Sb/Sh/Sw/Sd) AND end in a direct branch (Beq/Bne/Blt/Bge/
+  Bltu/Bgeu) or direct jump (Jal).
+- Out of scope this sub-step: memory ops, JALR, FusedAuipcJalr,
+  self-loop blocks (compile_self_loop is unchanged), shifts (Sll/
+  Srl/Sra/Slli/Srli/Srai — also out of `compile_normal`'s direct
+  path today), multiply/divide, atomic/CSR/FP ops.
+- A `try_compile_via_ir` return of `None` lands silently on the
+  direct emitter — no fallback cost beyond the parse of the
+  trailing op.
+
+### Unit tests
+
+- 11 new IR-side tests covering `ir.rs` (ValueId round-trip, purity
+  flags, operand enumeration, push monotonicity) and `lower.rs`
+  (single ReadXreg per multi-use reg, FusedLuiAddi → ConstI64,
+  x0-write drop, `add x, x0, y` mov-fold, unsupported-op rejection,
+  branch operand reads, Jal-with-link live-out).
+- 1 end-to-end `ir_pipeline_alu_branch` test directly invokes
+  `lower_to_ir` + `compile_ir` on a handcrafted (`addi`, `addi`,
+  `add`, `bne`) sequence and asserts xreg + pc + instret state
+  after run.
+- The pre-existing `jit_branch_taken_falls_through_to_label` test
+  now routes through the IR path implicitly — it remains green.
+
 ## What's next in M8
 
 The profile and the M8.1/M8.2 outcomes together still point at the
 same target: **reduce per-op cost**, not per-block / per-access
-cost. Packing is the right idea in principle but the price of a
-memory-traffic transition makes it a loss in straight asm.
+cost. With the IR in place, passes get their turn.
 
-- **M8.3 — SSA IR + DCE.** Foundational refactor. With SSA, a
-  packed transition becomes a copy-fold rename instead of two memory
-  ops — at which point M8.2's `pack_lrs = true` becomes the natural
-  default. Also enables M8.4.
-- **M8.4 — Load forwarding / CSE.** Within a trace (multi-block
-  recorded path) detect `sd x, off(sp); … ; ld y, off(sp)` and
-  forward the stored value. Significant for function prologues that
-  immediately push the same regs they then pop.
+- **M8.3.1 — DCE.** Easiest pass on the new IR. Walk ops in reverse;
+  drop any pure op whose value never reaches the terminator,
+  another op's operand, or a `live_out` entry. Expected wins are
+  modest — LLVM already kills dead code in the guest binary — but
+  the pass is small and validates the IR's iteration shape for
+  follow-ups.
+- **M8.3.2 — Memory ops + JALR in IR.** Extends coverage to most
+  remaining `compile_normal` blocks. Side-effecting opcodes need
+  ordering constraints (memory ops can't reorder past other memory
+  ops); the IR gains a `Load`/`Store` variant tagged with the
+  source guest PC for precise-fault reporting.
+- **M8.4 — Load forwarding / CSE.** Within a trace, detect
+  `sd x, off(sp); … ; ld y, off(sp)` and forward the stored value.
+  Significant for function prologues that immediately push the same
+  regs they then pop.
 
 ## Status
 
 - 109/109 upstream conformance × 3 engines (ref / fast / JIT) via
   differential runner: all green.
-- 23/23 risky-jit unit tests + 17/17 workspace test groups: green.
+- 35/35 risky-jit unit tests (23 baseline + 11 IR/lowering + 1
+  end-to-end) + 17/17 workspace test groups: green.
 - Clippy clean with `-D warnings`.
 - Block-size telemetry exposed as `Module::jit_stats()` for future
   iteration.

@@ -38,6 +38,8 @@
 //! interpreter step then can re-enter the JIT for the next block.
 
 use crate::aarch64::{Cond, Emit, Reg, XZR};
+use crate::ir;
+use crate::lower;
 use risky_core::Cpu64;
 use risky_core::decode::Instr;
 
@@ -326,8 +328,8 @@ fn pin_for_ops(
     let mut allocs_by_start = allocs.clone();
     allocs_by_start.sort_by_key(|a| a.2);
     for &(guest, host, start, end, slot) in &allocs_by_start {
-        for op_idx in start..=end {
-            map_at[op_idx][guest as usize] = Some(host);
+        for slice in map_at.iter_mut().take(end + 1).skip(start) {
+            slice[guest as usize] = Some(host);
         }
         if let Some(prev_guest) = slot_prev_guest[slot] {
             pre_actions[start].push(PreAction::Spill(host, prev_guest));
@@ -748,6 +750,20 @@ fn compile_normal(
         has_loads: block_has_loads(ops.iter().map(|(i, _, _)| i)),
         has_stores: block_has_stores(ops.iter().map(|(i, _, _)| i)),
     };
+
+    // M8.3 scaffold: route ALU-only blocks (no memory, terminator is a
+    // direct branch or Jal) through the IR path. The IR backend
+    // produces a CompiledBlock with the same prologue/epilogue/link-
+    // pool layout as the direct emitter, so cache lookups and block
+    // linking treat both interchangeably. Returns None on any
+    // unsupported op or alloc failure, in which case we fall through
+    // to the direct path below.
+    if matches!(end, NormalEnd::Terminator) && !mem.any() {
+        if let Some(compiled) = try_compile_via_ir(start_pc, pc, &ops, retired) {
+            return Some(compiled);
+        }
+    }
+
     let instrs: Vec<Instr> = ops.iter().map(|(i, _, _)| *i).collect();
     // pack_lrs disabled: empirically, the Spill+Reload pair at each
     // packed LR boundary costs more than the savings on typical short
@@ -2050,6 +2066,304 @@ fn emit_branch(
 // (CSEL the resulting cpu.pc between taken/nottaken). Block linking
 // replaced that with two separate exits, so CSEL is no longer needed.
 
+// ---- M8.3 IR backend
+//
+// `compile_ir` is the second of two codegen entry points (the first
+// being `compile_normal`/`compile_self_loop`). Both share the
+// prologue, epilogue, and linking-exit machinery; they differ in how
+// they decide what each host slot holds. `compile_normal` allocates
+// host slots per *guest reg*; `compile_ir` allocates per *SSA value*.
+//
+// Currently `compile_ir` only handles the M8.3 ALU subset (no memory
+// ops, no JALR). Coverage expands in follow-up sub-steps; for now
+// `compile_normal` opportunistically routes ALU-only blocks through
+// here and falls back to its direct emitter for everything else.
+
+/// Linear-scan host-reg allocation over an [`ir::Block`].
+///
+/// Returns `None` if any value cannot be allocated to a host slot in
+/// [`PIN_HOSTS_FULL`] (which currently means the block ran out of
+/// concurrent live values — typical small ALU blocks fit easily).
+/// The caller falls back to direct codegen on `None`.
+///
+/// On success the returned `value_to_host[i]` is the host reg for
+/// `block.ops[i]`, and `hosts_used` is the deduplicated set of slots
+/// that drives the prologue/epilogue save-pair count.
+fn ir_allocate_hosts(block: &ir::Block) -> Option<(Vec<Reg>, Vec<Reg>)> {
+    let n = block.ops.len();
+    if n == 0 {
+        return Some((Vec::new(), Vec::new()));
+    }
+
+    // Liveness: last_use[v] = the op_idx (or `n` for terminator/
+    // live-out) at which value `v` is last consumed. Default: dies at
+    // its own def, so a dead value still occupies its slot for one op.
+    let mut last_use: Vec<usize> = (0..n).collect();
+    for (i, op) in block.ops.iter().enumerate() {
+        for operand in op.value_operands() {
+            last_use[operand.idx()] = i;
+        }
+    }
+    let term_op = n;
+    if let ir::Terminator::Branch { lhs, rhs, .. } = block.terminator {
+        last_use[lhs.idx()] = term_op;
+        last_use[rhs.idx()] = term_op;
+    }
+    for &(_, v) in &block.live_out {
+        last_use[v.idx()] = term_op;
+    }
+
+    // Linear scan: walk ops in order. At each op, free slots whose
+    // occupant's `last_use` is now in the past; assign the new value
+    // to a freed slot if one exists.
+    let host_pool: &[Reg] = &PIN_HOSTS_FULL;
+    let mut slot_expire: Vec<Option<usize>> = vec![None; host_pool.len()];
+    let mut value_to_host: Vec<Option<Reg>> = vec![None; n];
+    let mut hosts_used: Vec<Reg> = Vec::new();
+
+    for i in 0..n {
+        for s in &mut slot_expire {
+            if let Some(last) = *s {
+                if last < i {
+                    *s = None;
+                }
+            }
+        }
+        let slot = slot_expire.iter().position(Option::is_none)?;
+        slot_expire[slot] = Some(last_use[i]);
+        let host = host_pool[slot];
+        value_to_host[i] = Some(host);
+        if !hosts_used.contains(&host) {
+            hosts_used.push(host);
+        }
+    }
+    hosts_used.sort_by_key(|r: &Reg| r.idx());
+
+    Some((
+        value_to_host.into_iter().map(Option::unwrap).collect(),
+        hosts_used,
+    ))
+}
+
+/// Emit one IR op into the host instruction stream. `host` is the
+/// destination slot for this op's produced value; `vh` maps each
+/// already-emitted value to its host slot.
+fn emit_ir_op(e: &mut Emit, vh: &[Reg], host: Reg, op: ir::IrOp) {
+    use ir::IrOp;
+    match op {
+        IrOp::ReadXreg(r) => {
+            e.ldr64(host, CPU_BASE, xreg_off(r));
+        }
+        IrOp::ConstI64(c) => {
+            e.mov_u64(host, c as u64);
+        }
+        IrOp::Add(a, b) => e.add_reg(host, vh[a.idx()], vh[b.idx()]),
+        IrOp::Sub(a, b) => e.sub_reg(host, vh[a.idx()], vh[b.idx()]),
+        IrOp::And(a, b) => emit_and_reg(e, host, vh[a.idx()], vh[b.idx()]),
+        IrOp::Or(a, b) => emit_or_reg(e, host, vh[a.idx()], vh[b.idx()]),
+        IrOp::Xor(a, b) => emit_xor_reg(e, host, vh[a.idx()], vh[b.idx()]),
+        IrOp::AddI(a, imm) => emit_add_const(e, host, vh[a.idx()], imm as u64),
+        IrOp::AndI(a, imm) => match imm as u64 {
+            0xff => emit_uxtb(e, host, vh[a.idx()]),
+            0xffff => emit_uxth(e, host, vh[a.idx()]),
+            0xffff_ffff => emit_uxtw(e, host, vh[a.idx()]),
+            _ => {
+                e.mov_u64(T_TMP, imm as u64);
+                emit_and_reg(e, host, vh[a.idx()], T_TMP);
+            }
+        },
+        IrOp::OrI(a, imm) => {
+            e.mov_u64(T_TMP, imm as u64);
+            emit_or_reg(e, host, vh[a.idx()], T_TMP);
+        }
+        IrOp::XorI(a, imm) => {
+            e.mov_u64(T_TMP, imm as u64);
+            emit_xor_reg(e, host, vh[a.idx()], T_TMP);
+        }
+        IrOp::SltS(a, b) => {
+            e.cmp_reg(vh[a.idx()], vh[b.idx()]);
+            emit_cset(e, host, Cond::LT);
+        }
+        IrOp::SltU(a, b) => {
+            e.cmp_reg(vh[a.idx()], vh[b.idx()]);
+            emit_cset(e, host, Cond::LO);
+        }
+        IrOp::SltIS(a, imm) => {
+            e.mov_u64(T_TMP, imm as u64);
+            e.cmp_reg(vh[a.idx()], T_TMP);
+            emit_cset(e, host, Cond::LT);
+        }
+        IrOp::SltIU(a, imm) => {
+            e.mov_u64(T_TMP, imm as u64);
+            e.cmp_reg(vh[a.idx()], T_TMP);
+            emit_cset(e, host, Cond::LO);
+        }
+    }
+}
+
+/// Bridge from `compile_normal`'s parsed `ops` list to the IR
+/// pipeline. Parses the trailing op as a [`lower::TerminatorSpec`],
+/// hands the body to [`crate::lower::lower_to_ir`], and routes the
+/// resulting block through [`compile_ir`]. Returns `None` on anything
+/// outside the IR's current ALU subset — caller falls back.
+fn try_compile_via_ir(
+    start_pc: u64,
+    end_pc: u64,
+    ops: &[(Instr, u64, u64)],
+    instr_count: u32,
+) -> Option<CompiledBlock> {
+    let (term_instr, term_pc, term_length) = *ops.last()?;
+
+    // Translate the terminator op into a TerminatorSpec. Anything
+    // we don't recognize (JALR, FusedAuipcJalr, Lui-with-trailing-
+    // op, etc.) bails out — those still go through direct codegen.
+    let term_spec = match term_instr {
+        Instr::Beq { rs1, rs2, imm } => lower::TerminatorSpec::Branch {
+            cond: Cond::EQ,
+            rs1,
+            rs2,
+            taken_pc: term_pc.wrapping_add(imm as u64),
+            fall_pc: term_pc.wrapping_add(term_length),
+        },
+        Instr::Bne { rs1, rs2, imm } => lower::TerminatorSpec::Branch {
+            cond: Cond::NE,
+            rs1,
+            rs2,
+            taken_pc: term_pc.wrapping_add(imm as u64),
+            fall_pc: term_pc.wrapping_add(term_length),
+        },
+        Instr::Blt { rs1, rs2, imm } => lower::TerminatorSpec::Branch {
+            cond: Cond::LT,
+            rs1,
+            rs2,
+            taken_pc: term_pc.wrapping_add(imm as u64),
+            fall_pc: term_pc.wrapping_add(term_length),
+        },
+        Instr::Bge { rs1, rs2, imm } => lower::TerminatorSpec::Branch {
+            cond: Cond::GE,
+            rs1,
+            rs2,
+            taken_pc: term_pc.wrapping_add(imm as u64),
+            fall_pc: term_pc.wrapping_add(term_length),
+        },
+        Instr::Bltu { rs1, rs2, imm } => lower::TerminatorSpec::Branch {
+            cond: Cond::LO,
+            rs1,
+            rs2,
+            taken_pc: term_pc.wrapping_add(imm as u64),
+            fall_pc: term_pc.wrapping_add(term_length),
+        },
+        Instr::Bgeu { rs1, rs2, imm } => lower::TerminatorSpec::Branch {
+            cond: Cond::HS,
+            rs1,
+            rs2,
+            taken_pc: term_pc.wrapping_add(imm as u64),
+            fall_pc: term_pc.wrapping_add(term_length),
+        },
+        Instr::Jal { rd, imm } => lower::TerminatorSpec::Jump {
+            target_pc: term_pc.wrapping_add(imm as u64),
+            link_reg: rd,
+            link_pc: term_pc.wrapping_add(term_length),
+        },
+        _ => return None,
+    };
+
+    // The body is everything before the terminator. Convert the local
+    // `(Instr, pc, length)` ordering to the lowering's
+    // `(pc, Instr, length)` shape.
+    let body: Vec<(u64, Instr, u64)> = ops[..ops.len() - 1]
+        .iter()
+        .map(|(i, p, l)| (*p, *i, *l))
+        .collect();
+
+    let block = lower::lower_to_ir(start_pc, end_pc, &body, term_spec, instr_count)?;
+    compile_ir(&block)
+}
+
+/// Compile an IR block to AArch64. Returns `None` if the value-to-
+/// host allocation can't fit in the 6 callee-saves we reserve for
+/// pinning. The caller falls back to direct codegen.
+///
+/// Produces a [`CompiledBlock`] with the same prologue, epilogue, and
+/// link-pool layout as `compile_normal`, so cache lookups and block
+/// linking treat IR-compiled and direct-compiled blocks identically.
+pub fn compile_ir(block: &ir::Block) -> Option<CompiledBlock> {
+    let (value_to_host, hosts_used) = ir_allocate_hosts(block)?;
+
+    // Build the Pinning the prologue/epilogue/linking-exit helpers
+    // expect. `map_at` and `pre_actions` stay empty — `compile_ir`
+    // doesn't consult `host_for` because every value's slot is in
+    // `value_to_host`. Only `hosts_used` (for `save_pairs`) and
+    // `final_flushes` (for `emit_linking_epilogue`) matter.
+    let mut final_flushes: Vec<(Reg, u8)> = Vec::with_capacity(block.live_out.len());
+    for &(guest, v) in &block.live_out {
+        final_flushes.push((value_to_host[v.idx()], guest));
+    }
+    let pin = Pinning {
+        map_at: Vec::new(),
+        pre_actions: Vec::new(),
+        final_flushes,
+        hosts_used,
+    };
+    let mem = MemKind::default(); // IR M8.3 subset = no memory ops
+
+    let mut e = Emit::new();
+    let mut link_sites: Vec<(usize, u64)> = Vec::new();
+
+    emit_normal_prologue(&mut e, &pin, mem);
+
+    for (i, &op) in block.ops.iter().enumerate() {
+        emit_ir_op(&mut e, &value_to_host, value_to_host[i], op);
+    }
+
+    match block.terminator {
+        ir::Terminator::Branch { cond, lhs, rhs, taken_pc, fall_pc } => {
+            let lhs_h = value_to_host[lhs.idx()];
+            let rhs_h = value_to_host[rhs.idx()];
+            e.cmp_reg(lhs_h, rhs_h);
+            let to_taken = e.pc();
+            e.b_cond(cond, 0); // placeholder; patched below
+            // Not-taken linking exit.
+            emit_linking_exit(&mut e, &pin, mem, &mut link_sites, block.instr_count, fall_pc);
+            // Patch the conditional branch to skip over the not-taken
+            // exit and land on the taken exit.
+            let taken_label = e.pc();
+            let off = taken_label as i32 - to_taken as i32;
+            debug_assert!(off & 0x3 == 0);
+            let imm19 = ((off >> 2) as u32) & 0x0007_ffff;
+            e.patch(to_taken, 0x54000000 | (imm19 << 5) | (cond as u32));
+            // Taken linking exit.
+            emit_linking_exit(&mut e, &pin, mem, &mut link_sites, block.instr_count, taken_pc);
+        }
+        ir::Terminator::Jump { target_pc } => {
+            emit_linking_exit(&mut e, &pin, mem, &mut link_sites, block.instr_count, target_pc);
+        }
+    }
+
+    // Emit the link-pool entries (mirrors `compile_normal`).
+    e.align_to(8);
+    let final_link_sites: Vec<LinkSite> = link_sites
+        .iter()
+        .map(|(ldr_site, target_pc)| {
+            let pool_offset = e.pc();
+            e.raw_u64(jit_exit_to_runtime as usize as u64);
+            let off = pool_offset as i32 - *ldr_site as i32;
+            debug_assert!(off & 0x3 == 0, "pool offset misaligned");
+            let imm19 = ((off >> 2) as u32) & 0x0007_ffff;
+            e.patch(*ldr_site, 0x58000000 | (imm19 << 5) | 9 /* x9 */);
+            LinkSite { pool_offset, target_pc: *target_pc }
+        })
+        .collect();
+
+    Some(CompiledBlock {
+        start_pc: block.start_pc,
+        end_pc: block.end_pc,
+        bytes: e.buf,
+        instr_count: block.instr_count,
+        link_sites: final_link_sites,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2153,6 +2467,46 @@ mod tests {
         assert_eq!(cpu.x(2), 5);
         // x3 not yet set (next block).
         assert_eq!(cpu.x(3), 0);
+    }
+
+    /// Direct IR-pipeline smoke: build a tiny ALU+branch block by
+    /// hand, lower it to IR, compile it with `compile_ir`, and run it.
+    /// Verifies (a) the bridge between `lower::lower_to_ir` and
+    /// `compile_ir`, (b) the linear-scan allocator routes operands to
+    /// host slots correctly, and (c) live-out flushes write back to
+    /// `cpu.xregs`.
+    #[test]
+    fn ir_pipeline_alu_branch() {
+        // Equivalent to:
+        //   addi x1, x0, 7
+        //   addi x2, x0, 5
+        //   add  x3, x1, x2      ; x3 = 12
+        //   bne  x1, x2, +8      ; taken (7 != 5) → pc = 0x1014
+        let body = [
+            (0x1000, Instr::Addi { rd: 1, rs1: 0, imm: 7 }, 4),
+            (0x1004, Instr::Addi { rd: 2, rs1: 0, imm: 5 }, 4),
+            (0x1008, Instr::Add { rd: 3, rs1: 1, rs2: 2 }, 4),
+        ];
+        let term = lower::TerminatorSpec::Branch {
+            cond: Cond::NE,
+            rs1: 1,
+            rs2: 2,
+            taken_pc: 0x1014,
+            fall_pc: 0x1010,
+        };
+        let block = lower::lower_to_ir(0x1000, 0x100c, &body, term, 4).unwrap();
+        let compiled = compile_ir(&block).unwrap();
+
+        let mut cpu = Cpu64::new();
+        let code = run_block(&compiled, &mut cpu);
+        // The branch is taken (7 != 5), so we hit the taken linking
+        // exit; the runtime sees STOP_NEXT_BLOCK with pc = 0x1014.
+        assert_eq!(code, STOP_NEXT_BLOCK);
+        assert_eq!(cpu.pc, 0x1014);
+        assert_eq!(cpu.x(1), 7);
+        assert_eq!(cpu.x(2), 5);
+        assert_eq!(cpu.x(3), 12);
+        assert_eq!(cpu.instret, 4);
     }
 
     #[test]
