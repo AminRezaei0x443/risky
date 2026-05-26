@@ -95,6 +95,55 @@ pub enum IrOp {
     SltIS(ValueId, i64),
     SltIU(ValueId, i64),
 
+    // ---- M10.7 ALU completion in IR (mirrors the M10.1 direct-emit
+    // surface). Shifts, W-form ALU, M-extension. All are pure.
+    //
+    /// 64-bit shift left by register (low 6 bits of `b` are the shamt).
+    Sll(ValueId, ValueId),
+    /// 64-bit logical shift right by register.
+    Srl(ValueId, ValueId),
+    /// 64-bit arithmetic shift right by register.
+    Sra(ValueId, ValueId),
+    /// 64-bit shift left by immediate shamt (0..=63).
+    SllI(ValueId, u8),
+    /// 64-bit logical shift right by immediate shamt.
+    SrlI(ValueId, u8),
+    /// 64-bit arithmetic shift right by immediate shamt.
+    SraI(ValueId, u8),
+
+    /// W-form (32-bit) shift left by register. Result sign-extended
+    /// to 64 bits per RV64 spec.
+    SllW(ValueId, ValueId),
+    SrlW(ValueId, ValueId),
+    SraW(ValueId, ValueId),
+    /// W-form shifts by immediate (shamt 0..=31).
+    SllIW(ValueId, u8),
+    SrlIW(ValueId, u8),
+    SraIW(ValueId, u8),
+
+    /// W-form ALU. `AddIW` is the I-type form; `AddW`/`SubW` are R-type.
+    AddIW(ValueId, i64),
+    AddW(ValueId, ValueId),
+    SubW(ValueId, ValueId),
+
+    /// M-extension. `Mulh*` produce the high 64 bits of the 128-bit
+    /// product; `Mul` produces the low 64.
+    Mul(ValueId, ValueId),
+    Mulh(ValueId, ValueId),
+    Mulhsu(ValueId, ValueId),
+    Mulhu(ValueId, ValueId),
+    Div(ValueId, ValueId),
+    Divu(ValueId, ValueId),
+    Rem(ValueId, ValueId),
+    Remu(ValueId, ValueId),
+
+    /// M-extension W-form. Result sign-extended.
+    MulW(ValueId, ValueId),
+    DivW(ValueId, ValueId),
+    DivuW(ValueId, ValueId),
+    RemW(ValueId, ValueId),
+    RemuW(ValueId, ValueId),
+
     /// Guest memory load. `base + imm` is the effective guest address;
     /// `kind` picks size + signedness. `pc` is the guest PC of the
     /// originating instruction (used for precise-fault reporting via
@@ -141,19 +190,20 @@ impl IrOp {
         matches!(
             self,
             IrOp::ConstI64(_)
-                | IrOp::Add(_, _)
-                | IrOp::Sub(_, _)
-                | IrOp::And(_, _)
-                | IrOp::Or(_, _)
-                | IrOp::Xor(_, _)
-                | IrOp::AddI(_, _)
-                | IrOp::AndI(_, _)
-                | IrOp::OrI(_, _)
-                | IrOp::XorI(_, _)
-                | IrOp::SltS(_, _)
-                | IrOp::SltU(_, _)
-                | IrOp::SltIS(_, _)
-                | IrOp::SltIU(_, _)
+                | IrOp::Add(_, _) | IrOp::Sub(_, _)
+                | IrOp::And(_, _) | IrOp::Or(_, _) | IrOp::Xor(_, _)
+                | IrOp::AddI(_, _) | IrOp::AndI(_, _) | IrOp::OrI(_, _) | IrOp::XorI(_, _)
+                | IrOp::SltS(_, _) | IrOp::SltU(_, _)
+                | IrOp::SltIS(_, _) | IrOp::SltIU(_, _)
+                | IrOp::Sll(_, _) | IrOp::Srl(_, _) | IrOp::Sra(_, _)
+                | IrOp::SllI(_, _) | IrOp::SrlI(_, _) | IrOp::SraI(_, _)
+                | IrOp::SllW(_, _) | IrOp::SrlW(_, _) | IrOp::SraW(_, _)
+                | IrOp::SllIW(_, _) | IrOp::SrlIW(_, _) | IrOp::SraIW(_, _)
+                | IrOp::AddIW(_, _) | IrOp::AddW(_, _) | IrOp::SubW(_, _)
+                | IrOp::Mul(_, _) | IrOp::Mulh(_, _) | IrOp::Mulhsu(_, _) | IrOp::Mulhu(_, _)
+                | IrOp::Div(_, _) | IrOp::Divu(_, _) | IrOp::Rem(_, _) | IrOp::Remu(_, _)
+                | IrOp::MulW(_, _) | IrOp::DivW(_, _) | IrOp::DivuW(_, _)
+                | IrOp::RemW(_, _) | IrOp::RemuW(_, _)
         )
     }
 
@@ -173,22 +223,28 @@ impl IrOp {
         let mut out: [Option<ValueId>; 2] = [None, None];
         match self {
             IrOp::ReadXreg(_) | IrOp::ConstI64(_) => {}
-            IrOp::Add(a, b)
-            | IrOp::Sub(a, b)
-            | IrOp::And(a, b)
-            | IrOp::Or(a, b)
-            | IrOp::Xor(a, b)
-            | IrOp::SltS(a, b)
-            | IrOp::SltU(a, b) => {
+            // Binary ops with two ValueId operands.
+            IrOp::Add(a, b) | IrOp::Sub(a, b)
+            | IrOp::And(a, b) | IrOp::Or(a, b) | IrOp::Xor(a, b)
+            | IrOp::SltS(a, b) | IrOp::SltU(a, b)
+            | IrOp::Sll(a, b) | IrOp::Srl(a, b) | IrOp::Sra(a, b)
+            | IrOp::SllW(a, b) | IrOp::SrlW(a, b) | IrOp::SraW(a, b)
+            | IrOp::AddW(a, b) | IrOp::SubW(a, b)
+            | IrOp::Mul(a, b) | IrOp::Mulh(a, b)
+            | IrOp::Mulhsu(a, b) | IrOp::Mulhu(a, b)
+            | IrOp::Div(a, b) | IrOp::Divu(a, b)
+            | IrOp::Rem(a, b) | IrOp::Remu(a, b)
+            | IrOp::MulW(a, b) | IrOp::DivW(a, b) | IrOp::DivuW(a, b)
+            | IrOp::RemW(a, b) | IrOp::RemuW(a, b) => {
                 out[0] = Some(a);
                 out[1] = Some(b);
             }
-            IrOp::AddI(a, _)
-            | IrOp::AndI(a, _)
-            | IrOp::OrI(a, _)
-            | IrOp::XorI(a, _)
-            | IrOp::SltIS(a, _)
-            | IrOp::SltIU(a, _) => {
+            // Unary ops with one ValueId operand + an immediate / shamt.
+            IrOp::AddI(a, _) | IrOp::AndI(a, _) | IrOp::OrI(a, _) | IrOp::XorI(a, _)
+            | IrOp::SltIS(a, _) | IrOp::SltIU(a, _)
+            | IrOp::SllI(a, _) | IrOp::SrlI(a, _) | IrOp::SraI(a, _)
+            | IrOp::SllIW(a, _) | IrOp::SrlIW(a, _) | IrOp::SraIW(a, _)
+            | IrOp::AddIW(a, _) => {
                 out[0] = Some(a);
             }
             IrOp::Load { base, .. } => {

@@ -82,19 +82,20 @@ pub fn run(block: &mut Block) {
             // Pure ops + ReadXreg: dedupe through the CSE table.
             IrOp::ConstI64(_)
             | IrOp::ReadXreg(_)
-            | IrOp::Add(_, _)
-            | IrOp::Sub(_, _)
-            | IrOp::And(_, _)
-            | IrOp::Or(_, _)
-            | IrOp::Xor(_, _)
-            | IrOp::AddI(_, _)
-            | IrOp::AndI(_, _)
-            | IrOp::OrI(_, _)
-            | IrOp::XorI(_, _)
-            | IrOp::SltS(_, _)
-            | IrOp::SltU(_, _)
-            | IrOp::SltIS(_, _)
-            | IrOp::SltIU(_, _) => {
+            | IrOp::Add(_, _) | IrOp::Sub(_, _)
+            | IrOp::And(_, _) | IrOp::Or(_, _) | IrOp::Xor(_, _)
+            | IrOp::AddI(_, _) | IrOp::AndI(_, _) | IrOp::OrI(_, _) | IrOp::XorI(_, _)
+            | IrOp::SltS(_, _) | IrOp::SltU(_, _)
+            | IrOp::SltIS(_, _) | IrOp::SltIU(_, _)
+            | IrOp::Sll(_, _) | IrOp::Srl(_, _) | IrOp::Sra(_, _)
+            | IrOp::SllI(_, _) | IrOp::SrlI(_, _) | IrOp::SraI(_, _)
+            | IrOp::SllW(_, _) | IrOp::SrlW(_, _) | IrOp::SraW(_, _)
+            | IrOp::SllIW(_, _) | IrOp::SrlIW(_, _) | IrOp::SraIW(_, _)
+            | IrOp::AddIW(_, _) | IrOp::AddW(_, _) | IrOp::SubW(_, _)
+            | IrOp::Mul(_, _) | IrOp::Mulh(_, _) | IrOp::Mulhsu(_, _) | IrOp::Mulhu(_, _)
+            | IrOp::Div(_, _) | IrOp::Divu(_, _) | IrOp::Rem(_, _) | IrOp::Remu(_, _)
+            | IrOp::MulW(_, _) | IrOp::DivW(_, _) | IrOp::DivuW(_, _)
+            | IrOp::RemW(_, _) | IrOp::RemuW(_, _) => {
                 if let Some(&existing) = pure_cse.get(&canon) {
                     remap[i] = existing;
                     // Replace this position with a pure placeholder so
@@ -199,6 +200,36 @@ fn remap_op(op: IrOp, remap: &[ValueId]) -> IrOp {
             pc,
             retired_before,
         },
+
+        // M10.7 ALU completion.
+        IrOp::Sll(a, b) => IrOp::Sll(r(a), r(b)),
+        IrOp::Srl(a, b) => IrOp::Srl(r(a), r(b)),
+        IrOp::Sra(a, b) => IrOp::Sra(r(a), r(b)),
+        IrOp::SllI(a, shamt) => IrOp::SllI(r(a), shamt),
+        IrOp::SrlI(a, shamt) => IrOp::SrlI(r(a), shamt),
+        IrOp::SraI(a, shamt) => IrOp::SraI(r(a), shamt),
+        IrOp::SllW(a, b) => IrOp::SllW(r(a), r(b)),
+        IrOp::SrlW(a, b) => IrOp::SrlW(r(a), r(b)),
+        IrOp::SraW(a, b) => IrOp::SraW(r(a), r(b)),
+        IrOp::SllIW(a, shamt) => IrOp::SllIW(r(a), shamt),
+        IrOp::SrlIW(a, shamt) => IrOp::SrlIW(r(a), shamt),
+        IrOp::SraIW(a, shamt) => IrOp::SraIW(r(a), shamt),
+        IrOp::AddIW(a, imm) => IrOp::AddIW(r(a), imm),
+        IrOp::AddW(a, b) => IrOp::AddW(r(a), r(b)),
+        IrOp::SubW(a, b) => IrOp::SubW(r(a), r(b)),
+        IrOp::Mul(a, b) => IrOp::Mul(r(a), r(b)),
+        IrOp::Mulh(a, b) => IrOp::Mulh(r(a), r(b)),
+        IrOp::Mulhsu(a, b) => IrOp::Mulhsu(r(a), r(b)),
+        IrOp::Mulhu(a, b) => IrOp::Mulhu(r(a), r(b)),
+        IrOp::Div(a, b) => IrOp::Div(r(a), r(b)),
+        IrOp::Divu(a, b) => IrOp::Divu(r(a), r(b)),
+        IrOp::Rem(a, b) => IrOp::Rem(r(a), r(b)),
+        IrOp::Remu(a, b) => IrOp::Remu(r(a), r(b)),
+        IrOp::MulW(a, b) => IrOp::MulW(r(a), r(b)),
+        IrOp::DivW(a, b) => IrOp::DivW(r(a), r(b)),
+        IrOp::DivuW(a, b) => IrOp::DivuW(r(a), r(b)),
+        IrOp::RemW(a, b) => IrOp::RemW(r(a), r(b)),
+        IrOp::RemuW(a, b) => IrOp::RemuW(r(a), r(b)),
     }
 }
 
@@ -231,6 +262,35 @@ mod tests {
         let canonical_for_a = b.live_out[0].1;
         let canonical_for_c = b.live_out[1].1;
         assert_eq!(canonical_for_a, canonical_for_c);
+    }
+
+    /// M10.7: shifts in the IR get the same CSE treatment as adds.
+    /// Two `SrlI(x, 12)` ops with the same SSA source canonicalize
+    /// to a single value.
+    #[test]
+    fn cse_dedupes_equivalent_shift_imm() {
+        let mut b = empty_block();
+        let x = b.push(IrOp::ReadXreg(5));
+        let a = b.push(IrOp::SrlI(x, 12));
+        let c = b.push(IrOp::SrlI(x, 12));
+        b.live_out.push((6, a));
+        b.live_out.push((7, c));
+        run(&mut b);
+        assert_eq!(b.live_out[0].1, b.live_out[1].1);
+    }
+
+    /// M10.7: multiply by the same register pair dedupes.
+    #[test]
+    fn cse_dedupes_equivalent_mul() {
+        let mut b = empty_block();
+        let x = b.push(IrOp::ReadXreg(1));
+        let y = b.push(IrOp::ReadXreg(2));
+        let a = b.push(IrOp::Mul(x, y));
+        let c = b.push(IrOp::Mul(x, y));
+        b.live_out.push((3, a));
+        b.live_out.push((4, c));
+        run(&mut b);
+        assert_eq!(b.live_out[0].1, b.live_out[1].1);
     }
 
     #[test]

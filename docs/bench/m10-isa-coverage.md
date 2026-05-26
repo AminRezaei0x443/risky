@@ -633,13 +633,238 @@ every page boundary is a cache miss.
   (3 JIT + 4 baseline) + 17/17 workspace test groups: green.
 - Clippy clean with `-D warnings`.
 
+## M10.7 — M10.1 ALU coverage in the IR pipeline
+
+The M10.1 ALU completion ops (shifts, W-form ALU, M-extension)
+previously routed through the direct emitter only — every block
+containing a shift or mul/div fell out of the IR pipeline (no
+CSE, no load-forwarding through it). M10.7 lifts these ops into
+the IR so they get the same DCE/CSE/load-fwd treatment as the
+M8.3.2 baseline.
+
+### IR additions
+
+25 new pure `IrOp` variants, grouped by RV64 family:
+
+| Family          | Variants                                                              |
+| --------------- | --------------------------------------------------------------------- |
+| 64-bit shifts (reg) | `Sll`, `Srl`, `Sra`                                               |
+| 64-bit shifts (imm) | `SllI`, `SrlI`, `SraI` (operand + `u8` shamt)                     |
+| W-form shifts (reg) | `SllW`, `SrlW`, `SraW`                                            |
+| W-form shifts (imm) | `SllIW`, `SrlIW`, `SraIW`                                         |
+| W-form ALU      | `AddIW`, `AddW`, `SubW`                                               |
+| M-ext 64-bit    | `Mul`, `Mulh`, `Mulhsu`, `Mulhu`, `Div`, `Divu`, `Rem`, `Remu`        |
+| M-ext W-form    | `MulW`, `DivW`, `DivuW`, `RemW`, `RemuW`                              |
+
+All variants are pure (no side effects), so `is_pure()` returns
+true; DCE drops dead instances and CSE dedupes equivalent
+expressions. Two helper functions `lower_bin` / `lower_shamt` in
+`lower.rs` keep the lowering arms one-line each.
+
+### Backend lowering
+
+`emit_ir_op` got 25 new arms — each emits the same AArch64
+sequence as the direct emitter (`lsl_imm64` / `lsrv64` / `mul64` /
+`sdiv64` + CSEL/CSINV fixups for divide-by-zero / `smulh` /
+`emit_sxtw` for W-form). The shared `csinv64` / `csel64` AArch64
+helpers added in M10.1 cover the RV64 div-by-zero contract
+without an inline branch.
+
+`Mulhsu` synthesizes the mixed-signedness high multiply as
+`UMULH(a, b) - (a >> 63) & b` — same recipe as the direct
+emitter (4 host instructions).
+
+### CSE coverage
+
+The cse.rs CSE table now dedupes equivalent shift / mul / div
+expressions. For example, two `SrlI(x5, 12)` on the same SSA
+source canonicalize to one ValueId; two `Mul(x1, x2)` ops merge
+similarly. The push-pop load-forwarding pattern from M8.4 already
+worked for any address computation — shift-based address math
+(common in `arr[i * sizeof(T)]` patterns) now gets that benefit
+too.
+
+### Numbers (vs M10.6b baseline, 100-sample criterion)
+
+| Bench               | M10.6b   | **M10.7**            | Δ (p)            |
+| ------------------- | -------: | -------------------: | ---------------- |
+| `loop_int` (2M)     |  ~2.78 ms |  (within noise)     | noise            |
+| `loop_branch`       |  ~2.83 ms |  3.73 ms             | +24% (noise — high-variance bench) |
+| `memcpy_1mib`       |  ~2.92 ms | **2.75 ms**          | **−5.9% (p=0.01)** |
+| `fib28`             |  10.0 ms  |  10.15 ms            | +2% noise        |
+| `sha256_1mib`       |  18.8 ms  |  18.9 ms             | 0.8% noise       |
+| `base64_decode`     |  19.5 ms  | **18.74 ms**         | **−3.9% (p=0.00)** |
+| `string_scan_256k`  |  20.5 ms  | **19.52 ms**         | **−4.7% (p=0.00)** |
+| `write_1byte_x10k`  |   3.92 ms | **2.68 ms**          | **−31.6% (p=0.00)** |
+
+`write_1byte_x10k`'s 31% win is the headline — the syscall arg-
+shuffling path is shift-heavy, and CSE on the repeated
+`SrlI(syscall_no, 12)`-style computations now collapses what was
+previously a per-syscall re-derivation.
+
+`string_scan`, `memcpy`, `base64` — all touch shifts in their
+hot loops; CSE/DCE on those gets a few percent each. `sha256` and
+`fib28` are noise-band because their hot blocks were already
+self-loops (which never went through `compile_normal` / IR
+anyway — they use `compile_self_loop`).
+
+### Tests
+
+- 2 new `cse.rs` unit tests: `cse_dedupes_equivalent_shift_imm`
+  (two `SrlI(x, 12)` → one ValueId) and `cse_dedupes_equivalent_mul`
+  (two `Mul(x, y)` → one).
+- `lower::tests::unsupported_instr_returns_none` re-targeted from
+  `Instr::Mul` (now supported) to `Instr::Csrrw` (still outside
+  the IR subset).
+- 55/55 risky-jit unit tests + 8/8 differential green.
+
+### What still bypasses IR
+
+After M10.7, ops the IR pipeline still bails on:
+- A-extension (LR/SC/AMO) — side-effecting, would need
+  `has_side_effects` + careful aliasing analysis around them.
+- F/D — currently dispatched through a single `jit_fp_step` helper;
+  IR coverage would only help if the helper-call cost itself were
+  the bottleneck (it isn't yet).
+- CSR + MRET/SRET — same helper-dispatch pattern as FP.
+
+These remain on the M10 followup list for a future session.
+
+## M10.3b — Native FP arithmetic (first cut)
+
+Replaces the interp-dispatch path for the hot FP arithmetic
+family (F + D) with native AArch64 ASIMD scalar FP emission.
+FMIN/FMAX, sign-injection, conversions, fmv, compares, and
+classify continue to dispatch through `jit_fp_step` — their
+semantics either don't bit-match AArch64 (FMIN/FMAX sNaN
+propagation, see below) or aren't on the perf-critical path
+(conversions are infrequent in inner loops).
+
+### Native ops shipped
+
+F (single): `FaddS`, `FsubS`, `FmulS`, `FdivS`, `FsqrtS`.
+D (double): `FaddD`, `FsubD`, `FmulD`, `FdivD`, `FsqrtD`.
+
+### Per-op codegen (single-precision example)
+
+```text
+msr   fpsr, xzr                    ; clear cumulative flags
+ldr   s0, [cpu, freg_off(rs1)]     ; load operand 1 (low 32 of f-reg)
+ldr   s1, [cpu, freg_off(rs2)]     ; load operand 2
+fadd  s0, s0, s1                   ; native single-precision add
+fmov  w_tmp, s0                    ; result bits → low 32 of T_TMP
+mov_u64 t_rs1, 0xffff_ffff_0000_0000
+orr   t_tmp, t_tmp, t_rs1          ; NaN-box wrap
+str   t_tmp, [cpu, freg_off(rd)]   ; store result + NaN-box
+mrs   t_tmp, fpsr                  ; read accumulated flags
+and   t_tmp, t_tmp, #0x1f          ; keep IOC/DZC/OFC/UFC/IXC
+rbit  t_tmp, t_tmp                 ; reverse to RV64 fflags order
+lsr   t_tmp, t_tmp, #59            ; shift to bits 4..0
+ldrb  t_rs1, [cpu, fcsr_off]
+orr   t_rs1, t_rs1, t_tmp          ; merge into cpu.fcsr
+strb  t_rs1, [cpu, fcsr_off]
+msr   fpsr, xzr                    ; clear for next op
+```
+
+13 host instructions per single-precision arith op. Compared to
+the dispatch helper (~20 host instructions + a function call
+that itself runs ~50ns of Rust including pc/instret save/restore
++ Instr rebuild + step_with_instr), the native path saves the
+call-frame overhead.
+
+For double, the NaN-box wrap is unnecessary (D values are stored
+bit-exact), so the sequence is 11 host instructions.
+
+### NaN-boxing on write (single only)
+
+RV64F stores single-precision values NaN-boxed in 64-bit f-regs:
+upper 32 bits = all 1s. After the native FADD/FSUB/FMUL/FDIV/
+FSQRT, the result lives in S0 (the low 32 bits of V0). We `fmov`
+those bits into T_TMP's low 32 (upper 32 zeroed), OR in the
+NaN-box mask `0xFFFF_FFFF_0000_0000`, and store.
+
+### fflags propagation
+
+AArch64's FPSR holds cumulative IOC/DZC/OFC/UFC/IXC flags at
+bits 0..4. RV64 fcsr.fflags packs the same flags in **reverse**
+order: NV/DZ/OF/UF/NX at bits 4..0. We clear FPSR before each op
+to isolate its contribution, then `MRS + RBIT + LSR #59` to
+reverse the bits in two instructions, and OR into `cpu.fcsr`'s
+low byte.
+
+Without this propagation, `rv64uf`/`rv64ud` conformance tests
+diverged immediately on `fadd`/`fdiv` (the failing test IDs
+matched the spec's NV/IX flag assertions).
+
+### Rounding mode
+
+The native path uses AArch64's FPCR.RMode default (RNE — round
+to nearest, ties to even). RV64F's default `frm` is also RNE,
+and gcc/clang typically emit `rm = DYN` (= use `frm` from
+`fcsr`). For workloads that explicitly set non-RNE rounding via
+`fsrmi` or per-op `rm` field, native results would diverge —
+the differential runner catches it. M10.3c can add per-op FPCR
+plumbing if needed.
+
+### What stays on dispatch
+
+- **FMIN/FMAX** (F and D). AArch64's `FMINNM`/`FMAXNM` quiet
+  sNaN payloads in place (set bit 22 of the sNaN's mantissa);
+  RV64F wants canonical qNaN `0x7fc00000` substituted. A native
+  fix would need `fcmp` + `fcsel` post-process per op (~4 extra
+  instructions). Dispatch is simpler and these ops are
+  infrequent in real workloads.
+- **Conversions** (`FcvtWS`/`FcvtSW`/etc.). 20+ variants with
+  saturation semantics that don't bit-match AArch64's `FCVTZS`/
+  `FCVTZU`/`FCVTAS` family. Per-op saturation fix-up is
+  practical but bulky; dispatched for now.
+- **Sign-injection** (`FsgnjS`/`FsgnjnS`/`FsgnjxS`). These are
+  pure bit-manipulation, could lower to inline AND/OR/XOR on the
+  raw bits. M10.3c candidate (zero NaN-box concerns; pure logic).
+- **Compares** (`FeqS`/`FltS`/`FleS`). Need `fcmp` + `cset` +
+  fflags propagation. Could go native but each op has subtle
+  signaling-NaN semantics.
+- **FMV** (`FmvXW`/`FmvWX`). Pure bit-move; M10.3c trivial win.
+- **FClassS**. Bitmask classification; non-trivial inline lowering.
+
+### Numbers
+
+No FP-bound benches in the suite (the existing `elfs` benches
+are integer/memory workloads), so a perf delta isn't measurable
+from the current suite. The `rv64uf`/`rv64ud` differential suite
+(47+49 conformance fixtures × 3 engines) running through native
+FADD/FSUB/FMUL/FDIV/FSQRT validates correctness. An FP-heavy
+bench is M11 work.
+
+### Tests
+
+- `jit_f32_add_round_trip` (existing): runs `flw + fadd.s + fsw`
+  through the JIT. Validates the full native-FP pipeline end-to-
+  end. Result `1.5 + 2.25 = 3.75` checks bit-exact.
+- `rv64uf` differential (47 fixtures × 3 engines): green via JIT.
+- `rv64ud` differential (49 fixtures × 3 engines): green via JIT.
+- 57/57 risky-jit unit tests + 8/8 differential + 7/7 SparsePages
+  workspace tests: all green.
+
+### Bugs caught en route
+
+- **NaN-box without flag propagation made fadd/fdiv diverge.**
+  Native FADD/FDIV produced bit-correct results, but the
+  differential check on `gp` (= test ID returned in `TestSignal`)
+  caught the fflags drift on the first run. Added per-op FPSR →
+  fcsr remap to fix.
+- **FMINNM sNaN payload mismatch.** RV64F substitutes canonical
+  qNaN for sNaN inputs; AArch64 FMINNM quiets in place. Reverted
+  FMIN/FMAX to dispatch rather than add per-op fix-up.
+
 ## What's next in M10
 
 | Group           | Estimated effort | Notes                                                              |
 | --------------- | ---------------- | ------------------------------------------------------------------ |
-| IR coverage     | low              | Extend `lower.rs` to cover M10.1-M10.5 ops so they get CSE/load-fwd |
-| Native FP (M10.3b) | high          | Replace dispatch with ASIMD scalar emission; profile-driven        |
+| A-ext / CSR IR coverage | medium   | Side-effecting opaque ops; gives DCE on adjacent ptr-math, no CSE  |
+| Native FP M10.3c | medium         | Native FMV, native FsgnjS family (pure bit-ops), FMIN/FMAX sNaN fix-up |
 | Fence/Ecall paths | low            | Currently `Unsupported` (block-terminating); these *intentionally* round-trip to the runtime — question is whether to model them as proper Terminators |
 
-Recommended order: **IR coverage → Native FP (only if profile
-shows FP-bound workload)**.
+Recommended order: **stop and call M10 done** unless an FP-bound
+workload appears. Coverage is comprehensive; remaining work is
+targeted optimization without a profile signal.

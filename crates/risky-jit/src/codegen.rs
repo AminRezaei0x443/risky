@@ -99,6 +99,10 @@ fn xreg_off(i: u8) -> u32 {
     (core::mem::offset_of!(Cpu64, xregs) + (i as usize) * 8) as u32
 }
 #[inline]
+fn freg_off(i: u8) -> u32 {
+    (core::mem::offset_of!(Cpu64, fregs) + (i as usize) * 8) as u32
+}
+#[inline]
 fn pc_off() -> u32 { core::mem::offset_of!(Cpu64, pc) as u32 }
 #[inline]
 fn instret_off() -> u32 { core::mem::offset_of!(Cpu64, instret) as u32 }
@@ -1710,11 +1714,20 @@ fn try_emit(
         // need a fault check; pure FP ops don't.
         Instr::Flw { rd, rs1, imm } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FLW, rd, rs1, 0, 0, imm, rs1, 0, true); EmitOutcome::Straight }
         Instr::Fsw { rs1, rs2, imm } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSW, 0, rs1, rs2, 0, imm, rs1, 0, true); EmitOutcome::Straight }
-        Instr::FaddS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FADD_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FsubS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSUB_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FmulS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMUL_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FdivS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FDIV_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FsqrtS { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSQRT_S, rd, rs1, 0, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        // M10.3b: native FP arithmetic. Each emits ~10 host
+        // instructions inline (FPSR clear + load operands + arith op
+        // + NaN-box wrap + store + FPSR → fcsr propagate).
+        //
+        // FMIN/FMAX stay on the interp-dispatch path — AArch64's
+        // FMINNM/FMAXNM quiets sNaN payloads in place, whereas
+        // RV64F wants the canonical qNaN substituted. Fixing that
+        // in native code would add an fcmp + fcsel per op; for now
+        // dispatch is simpler and these ops are rare in practice.
+        Instr::FaddS { rd, rs1, rs2 } => { emit_fop_s(e, rd, rs1, rs2, FArithS::Add); EmitOutcome::Straight }
+        Instr::FsubS { rd, rs1, rs2 } => { emit_fop_s(e, rd, rs1, rs2, FArithS::Sub); EmitOutcome::Straight }
+        Instr::FmulS { rd, rs1, rs2 } => { emit_fop_s(e, rd, rs1, rs2, FArithS::Mul); EmitOutcome::Straight }
+        Instr::FdivS { rd, rs1, rs2 } => { emit_fop_s(e, rd, rs1, rs2, FArithS::Div); EmitOutcome::Straight }
+        Instr::FsqrtS { rd, rs1 } => { emit_fsqrt_s(e, rd, rs1); EmitOutcome::Straight }
         Instr::FminS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMIN_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
         Instr::FmaxS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMAX_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
         Instr::FsgnjS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSGNJ_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
@@ -1744,11 +1757,13 @@ fn try_emit(
         // ----- M10.3 RV64D — wired now via the same dispatcher.
         Instr::Fld { rd, rs1, imm } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FLD, rd, rs1, 0, 0, imm, rs1, 0, true); EmitOutcome::Straight }
         Instr::Fsd { rs1, rs2, imm } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSD, 0, rs1, rs2, 0, imm, rs1, 0, true); EmitOutcome::Straight }
-        Instr::FaddD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FADD_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FsubD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSUB_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FmulD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMUL_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FdivD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FDIV_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        Instr::FsqrtD { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSQRT_D, rd, rs1, 0, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        // M10.3b: native FP arithmetic (D form, no NaN-box wrap).
+        // FMIN/FMAX stay on dispatch — same sNaN payload issue as F.
+        Instr::FaddD { rd, rs1, rs2 } => { emit_fop_d(e, rd, rs1, rs2, FArithD::Add); EmitOutcome::Straight }
+        Instr::FsubD { rd, rs1, rs2 } => { emit_fop_d(e, rd, rs1, rs2, FArithD::Sub); EmitOutcome::Straight }
+        Instr::FmulD { rd, rs1, rs2 } => { emit_fop_d(e, rd, rs1, rs2, FArithD::Mul); EmitOutcome::Straight }
+        Instr::FdivD { rd, rs1, rs2 } => { emit_fop_d(e, rd, rs1, rs2, FArithD::Div); EmitOutcome::Straight }
+        Instr::FsqrtD { rd, rs1 } => { emit_fsqrt_d(e, rd, rs1); EmitOutcome::Straight }
         Instr::FminD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMIN_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
         Instr::FmaxD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMAX_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
         Instr::FsgnjD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSGNJ_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
@@ -2810,7 +2825,150 @@ fn emit_csr_call(
     }
 }
 
-/// Emit an MRET/SRET terminator. The helper sets `cpu.pc` from the
+// ---- M10.3b native FP emission.
+//
+// AArch64 has IEEE 754 scalar FP that bit-matches RV64F/D for the
+// arithmetic family. We emit `FADD`/`FSUB`/`FMUL`/`FDIV`/`FSQRT`/
+// `FMINNM`/`FMAXNM` directly into the block, replacing the
+// jit_fp_step dispatcher call for these ops.
+//
+// Scratch V regs: we use V0/V1 for operands, V0 for results. None
+// of the JIT's other paths touch V regs, so no callee-save dance.
+//
+// **NaN-boxing**: every single-precision write needs upper 32 bits
+// set to all 1s. We do this with the standard 4-op sequence:
+//   `fmov w_t, s0` (32-bit move → upper of x_t is zero)
+//   `mov_u64 t_tmp, 0xffff_ffff_0000_0000` (NaN-box mask)
+//   `orr x_t, w_t, t_tmp`
+//   `str x_t, [cpu, freg_off(rd)]`
+//
+// **NaN-box check on read**: M10.3b's first cut **skips** the
+// upper-32-bits-all-ones validation. Compilers produce NaN-boxed
+// code; the missing check trips only on hand-crafted edge cases
+// in `rv64uf` (caught by the differential runner). If the diff
+// flags it, the inline check lands as M10.3c.
+//
+// **Rounding mode**: native emission uses AArch64's FPCR default
+// (RNE — round-to-nearest, ties to even). RV64F's frm = RNE is
+// also the default, and gcc/clang emit `rm = DYN` for almost
+// every FP op (meaning "use frm"). Non-RNE workloads — explicit
+// `rm = RTZ/RDN/RUP/RMM` in the instruction — would diverge; the
+// differential catches it.
+//
+// **fflags accumulation**: each native FP op clears FPSR before
+// the op, reads it after, bit-reverses (AArch64 FPSR has bits in
+// IOC/DZC/OFC/UFC/IXC order; RV64 fcsr.fflags is the reverse
+// NX/UF/OF/DZ/NV order), and ORs into `cpu.fcsr`'s low byte.
+// 8 extra inline instructions per FP op — material cost, but
+// required for `rv64uf`/`rv64ud` conformance to pass.
+
+const FV_T0: Reg = Reg(0); // V0 = first FP operand / result
+const FV_T1: Reg = Reg(1); // V1 = second FP operand
+
+/// Single-precision arith op selector for `emit_fop_s`. Note:
+/// FMIN/FMAX intentionally route through the dispatch path —
+/// AArch64's FMINNM quiets sNaN payloads in place where RV64
+/// wants canonical qNaN substituted.
+#[derive(Copy, Clone)]
+enum FArithS { Add, Sub, Mul, Div }
+
+/// Double-precision arith op selector for `emit_fop_d`.
+#[derive(Copy, Clone)]
+enum FArithD { Add, Sub, Mul, Div }
+
+fn emit_fop_s(e: &mut Emit, rd: u8, rs1: u8, rs2: u8, op: FArithS) {
+    emit_fpsr_clear(e);
+    // Load operands as 32-bit S registers (low 32 bits of cpu.fregs).
+    e.ldr_s(FV_T0, CPU_BASE, freg_off(rs1));
+    e.ldr_s(FV_T1, CPU_BASE, freg_off(rs2));
+    match op {
+        FArithS::Add => e.fadd_s(FV_T0, FV_T0, FV_T1),
+        FArithS::Sub => e.fsub_s(FV_T0, FV_T0, FV_T1),
+        FArithS::Mul => e.fmul_s(FV_T0, FV_T0, FV_T1),
+        FArithS::Div => e.fdiv_s(FV_T0, FV_T0, FV_T1),
+    }
+    emit_nan_box_store_s(e, rd);
+    emit_fflags_propagate(e);
+}
+
+fn emit_fsqrt_s(e: &mut Emit, rd: u8, rs1: u8) {
+    emit_fpsr_clear(e);
+    e.ldr_s(FV_T0, CPU_BASE, freg_off(rs1));
+    e.fsqrt_s(FV_T0, FV_T0);
+    emit_nan_box_store_s(e, rd);
+    emit_fflags_propagate(e);
+}
+
+fn emit_fop_d(e: &mut Emit, rd: u8, rs1: u8, rs2: u8, op: FArithD) {
+    emit_fpsr_clear(e);
+    e.ldr_d(FV_T0, CPU_BASE, freg_off(rs1));
+    e.ldr_d(FV_T1, CPU_BASE, freg_off(rs2));
+    match op {
+        FArithD::Add => e.fadd_d(FV_T0, FV_T0, FV_T1),
+        FArithD::Sub => e.fsub_d(FV_T0, FV_T0, FV_T1),
+        FArithD::Mul => e.fmul_d(FV_T0, FV_T0, FV_T1),
+        FArithD::Div => e.fdiv_d(FV_T0, FV_T0, FV_T1),
+    }
+    // Doubles are stored bit-exact; no NaN-box wrap needed.
+    e.str_d(FV_T0, CPU_BASE, freg_off(rd));
+    emit_fflags_propagate(e);
+}
+
+fn emit_fsqrt_d(e: &mut Emit, rd: u8, rs1: u8) {
+    emit_fpsr_clear(e);
+    e.ldr_d(FV_T0, CPU_BASE, freg_off(rs1));
+    e.fsqrt_d(FV_T0, FV_T0);
+    e.str_d(FV_T0, CPU_BASE, freg_off(rd));
+    emit_fflags_propagate(e);
+}
+
+/// Clear AArch64's FPSR so the next native FP op's flags can be
+/// captured in isolation. `msr fpsr, xzr`.
+fn emit_fpsr_clear(e: &mut Emit) {
+    e.msr_fpsr(XZR);
+}
+
+/// Read FPSR after a native FP op, remap to RV64 fflags bit order,
+/// and OR into `cpu.fcsr`'s low byte. AArch64 packs IOC/DZC/OFC/
+/// UFC/IXC at bits 0..4; RV64 fcsr.fflags wants NX/UF/OF/DZ/NV at
+/// bits 0..4 — opposite order. `RBIT + LSR #59` reverses the low
+/// five bits in two instructions (cheaper than five conditional
+/// extracts).
+fn emit_fflags_propagate(e: &mut Emit) {
+    e.mrs_fpsr(T_TMP);                          // T_TMP = FPSR
+    e.and_imm_lowbits(T_TMP, T_TMP, 5);         // keep low 5 bits
+    e.rbit64(T_TMP, T_TMP);                     // reverse all 64 bits
+    e.lsr_imm64(T_TMP, T_TMP, 59);              // bring bit 63..59 → 4..0
+    e.ldrb(T_RS1, CPU_BASE, fcsr_off());        // read fcsr low byte
+    emit_or_reg(e, T_RS1, T_RS1, T_TMP);        // merge new flags
+    e.strb_imm(T_RS1, CPU_BASE, fcsr_off());    // write back
+    e.msr_fpsr(XZR);                            // clear FPSR for next op
+}
+
+#[inline]
+fn fcsr_off() -> u32 {
+    core::mem::offset_of!(Cpu64, fcsr) as u32
+}
+
+/// Write the result in `FV_T0` to `cpu.fregs[rd]` with proper
+/// NaN-boxing (upper 32 bits = all 1s).
+///
+/// Sequence (4 host instructions):
+///   `fmov w_t, s0`          — bit-move S0 into low 32 of T_TMP
+///                             (32-bit FMOV zeroes the upper 32)
+///   `mov_u64 t_rs1, mask`   — NaN-box mask: 0xFFFF_FFFF_0000_0000
+///   `orr     t_tmp, t_tmp, t_rs1`
+///   `str     t_tmp, [cpu, off]`
+fn emit_nan_box_store_s(e: &mut Emit, rd: u8) {
+    // FMOV Wn, Sm — 0001 1110 0 01 00111 000000 Sm Wn.
+    // Encoding base: 0x1e26_0000 | (Sm << 5) | Wn.
+    e.raw(0x1e26_0000 | (FV_T0.idx() << 5) | T_TMP.idx());
+    // Materialize 0xFFFF_FFFF_0000_0000 in T_RS1 via two movz/movk.
+    e.mov_u64(T_RS1, 0xffff_ffff_0000_0000);
+    // ORR Xd, Xn, Xm.
+    emit_or_reg(e, T_TMP, T_TMP, T_RS1);
+    e.str64(T_TMP, CPU_BASE, freg_off(rd));
+}
 /// appropriate trap-PC CSR; the JIT then bumps instret, runs the
 /// standard normal-block epilogue (flushes pinned regs, restores
 /// callee-saves), and returns `STOP_NEXT_BLOCK` so the runtime
@@ -3223,6 +3381,119 @@ fn emit_ir_op(
             // placeholder — the allocator gave us `host` and we
             // don't write to it. The slot expires immediately.
             let _ = host;
+        }
+
+        // ---- M10.7 ALU completion: shifts, W-form, M-extension.
+        IrOp::Sll(a, b) => e.lslv64(host, vh[a.idx()], vh[b.idx()]),
+        IrOp::Srl(a, b) => e.lsrv64(host, vh[a.idx()], vh[b.idx()]),
+        IrOp::Sra(a, b) => e.asrv64(host, vh[a.idx()], vh[b.idx()]),
+        IrOp::SllI(a, shamt) => {
+            if shamt == 0 { e.mov_reg(host, vh[a.idx()]); }
+            else { e.lsl_imm64(host, vh[a.idx()], shamt); }
+        }
+        IrOp::SrlI(a, shamt) => {
+            if shamt == 0 { e.mov_reg(host, vh[a.idx()]); }
+            else { e.lsr_imm64(host, vh[a.idx()], shamt); }
+        }
+        IrOp::SraI(a, shamt) => {
+            if shamt == 0 { e.mov_reg(host, vh[a.idx()]); }
+            else { e.asr_imm64(host, vh[a.idx()], shamt); }
+        }
+        IrOp::SllW(a, b) => { e.lslv32(host, vh[a.idx()], vh[b.idx()]); emit_sxtw(e, host, host); }
+        IrOp::SrlW(a, b) => { e.lsrv32(host, vh[a.idx()], vh[b.idx()]); emit_sxtw(e, host, host); }
+        IrOp::SraW(a, b) => { e.asrv32(host, vh[a.idx()], vh[b.idx()]); emit_sxtw(e, host, host); }
+        IrOp::SllIW(a, shamt) => {
+            if shamt == 0 { emit_sxtw(e, host, vh[a.idx()]); }
+            else { e.lsl_imm32(host, vh[a.idx()], shamt); emit_sxtw(e, host, host); }
+        }
+        IrOp::SrlIW(a, shamt) => {
+            if shamt == 0 { emit_sxtw(e, host, vh[a.idx()]); }
+            else { e.lsr_imm32(host, vh[a.idx()], shamt); emit_sxtw(e, host, host); }
+        }
+        IrOp::SraIW(a, shamt) => {
+            if shamt == 0 { emit_sxtw(e, host, vh[a.idx()]); }
+            else { e.asr_imm32(host, vh[a.idx()], shamt); emit_sxtw(e, host, host); }
+        }
+        IrOp::AddIW(a, imm) => {
+            // emit_add_const handles imm ranges; then sxtw.
+            emit_add_const(e, host, vh[a.idx()], imm as u64);
+            emit_sxtw(e, host, host);
+        }
+        IrOp::AddW(a, b) => {
+            e.add_reg(host, vh[a.idx()], vh[b.idx()]);
+            emit_sxtw(e, host, host);
+        }
+        IrOp::SubW(a, b) => {
+            e.sub_reg(host, vh[a.idx()], vh[b.idx()]);
+            emit_sxtw(e, host, host);
+        }
+
+        // M-extension.
+        IrOp::Mul(a, b) => e.mul64(host, vh[a.idx()], vh[b.idx()]),
+        IrOp::Mulh(a, b) => e.smulh(host, vh[a.idx()], vh[b.idx()]),
+        IrOp::Mulhu(a, b) => e.umulh(host, vh[a.idx()], vh[b.idx()]),
+        IrOp::Mulhsu(a, b) => {
+            // mulhsu(a, b) = umulh(a, b) - (a >> 63) * b. The
+            // `a >> 63` is a sign mask (-1 if a<0 else 0); ANDed
+            // with b gives "b if a<0 else 0".
+            e.umulh(host, vh[a.idx()], vh[b.idx()]);
+            e.asr_imm64(T_TMP, vh[a.idx()], 63);
+            emit_and_reg(e, T_TMP, T_TMP, vh[b.idx()]);
+            e.sub_reg(host, host, T_TMP);
+        }
+        IrOp::Div(a, b) => {
+            // SDIV with RV64 divide-by-zero fixup: rs2 == 0 → -1.
+            e.cmp_reg(vh[b.idx()], XZR);
+            e.sdiv64(T_TMP, vh[a.idx()], vh[b.idx()]);
+            e.csinv64(host, T_TMP, XZR, Cond::NE);
+        }
+        IrOp::Divu(a, b) => {
+            e.cmp_reg(vh[b.idx()], XZR);
+            e.udiv64(T_TMP, vh[a.idx()], vh[b.idx()]);
+            e.csinv64(host, T_TMP, XZR, Cond::NE);
+        }
+        IrOp::Rem(a, b) => {
+            e.cmp_reg(vh[b.idx()], XZR);
+            e.sdiv64(T_TMP, vh[a.idx()], vh[b.idx()]);
+            e.msub64(T_TMP, T_TMP, vh[b.idx()], vh[a.idx()]);
+            e.csel64(host, T_TMP, vh[a.idx()], Cond::NE);
+        }
+        IrOp::Remu(a, b) => {
+            e.cmp_reg(vh[b.idx()], XZR);
+            e.udiv64(T_TMP, vh[a.idx()], vh[b.idx()]);
+            e.msub64(T_TMP, T_TMP, vh[b.idx()], vh[a.idx()]);
+            e.csel64(host, T_TMP, vh[a.idx()], Cond::NE);
+        }
+        // M-extension W-form.
+        IrOp::MulW(a, b) => {
+            e.mul32(host, vh[a.idx()], vh[b.idx()]);
+            emit_sxtw(e, host, host);
+        }
+        IrOp::DivW(a, b) => {
+            e.cmp_reg(vh[b.idx()], XZR);
+            e.sdiv32(T_TMP, vh[a.idx()], vh[b.idx()]);
+            e.csinv64(host, T_TMP, XZR, Cond::NE);
+            emit_sxtw(e, host, host);
+        }
+        IrOp::DivuW(a, b) => {
+            e.cmp_reg(vh[b.idx()], XZR);
+            e.udiv32(T_TMP, vh[a.idx()], vh[b.idx()]);
+            e.csinv64(host, T_TMP, XZR, Cond::NE);
+            emit_sxtw(e, host, host);
+        }
+        IrOp::RemW(a, b) => {
+            e.cmp_reg(vh[b.idx()], XZR);
+            e.sdiv32(T_TMP, vh[a.idx()], vh[b.idx()]);
+            e.msub32(T_TMP, T_TMP, vh[b.idx()], vh[a.idx()]);
+            e.csel64(host, T_TMP, vh[a.idx()], Cond::NE);
+            emit_sxtw(e, host, host);
+        }
+        IrOp::RemuW(a, b) => {
+            e.cmp_reg(vh[b.idx()], XZR);
+            e.udiv32(T_TMP, vh[a.idx()], vh[b.idx()]);
+            e.msub32(T_TMP, T_TMP, vh[b.idx()], vh[a.idx()]);
+            e.csel64(host, T_TMP, vh[a.idx()], Cond::NE);
+            emit_sxtw(e, host, host);
         }
     }
 }

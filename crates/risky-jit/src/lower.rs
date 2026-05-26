@@ -281,6 +281,61 @@ fn lower_instr(
             lr.write_reg(rd, v);
         }
 
+        // ---- M10.7 ALU completion in IR (mirrors M10.1 direct codegen).
+        //
+        // Shifts (imm + reg, 64- and 32-bit), Slt/Sltu register form,
+        // W-form ALU, M-extension. Every variant is pure modulo its
+        // produced value — DCE drops dead results, CSE dedupes equal
+        // expressions.
+
+        // 64-bit shifts by register.
+        Instr::Sll { rd, rs1, rs2 } => lower_bin(lr, rd, rs1, rs2, IrOp::Sll),
+        Instr::Srl { rd, rs1, rs2 } => lower_bin(lr, rd, rs1, rs2, IrOp::Srl),
+        Instr::Sra { rd, rs1, rs2 } => lower_bin(lr, rd, rs1, rs2, IrOp::Sra),
+
+        // 64-bit shifts by immediate.
+        Instr::Slli { rd, rs1, shamt } => lower_shamt(lr, rd, rs1, shamt, IrOp::SllI),
+        Instr::Srli { rd, rs1, shamt } => lower_shamt(lr, rd, rs1, shamt, IrOp::SrlI),
+        Instr::Srai { rd, rs1, shamt } => lower_shamt(lr, rd, rs1, shamt, IrOp::SraI),
+
+        // Set-less-than register form.
+        Instr::Slt { rd, rs1, rs2 } => lower_bin(lr, rd, rs1, rs2, IrOp::SltS),
+        Instr::Sltu { rd, rs1, rs2 } => lower_bin(lr, rd, rs1, rs2, IrOp::SltU),
+
+        // W-form (32-bit) shifts.
+        Instr::Sllw { rd, rs1, rs2 } => lower_bin(lr, rd, rs1, rs2, IrOp::SllW),
+        Instr::Srlw { rd, rs1, rs2 } => lower_bin(lr, rd, rs1, rs2, IrOp::SrlW),
+        Instr::Sraw { rd, rs1, rs2 } => lower_bin(lr, rd, rs1, rs2, IrOp::SraW),
+        Instr::Slliw { rd, rs1, shamt } => lower_shamt(lr, rd, rs1, shamt, IrOp::SllIW),
+        Instr::Srliw { rd, rs1, shamt } => lower_shamt(lr, rd, rs1, shamt, IrOp::SrlIW),
+        Instr::Sraiw { rd, rs1, shamt } => lower_shamt(lr, rd, rs1, shamt, IrOp::SraIW),
+
+        // W-form ALU.
+        Instr::Addiw { rd, rs1, imm } => {
+            let a = lr.read_reg(rs1);
+            let v = lr.block.push(IrOp::AddIW(a, imm));
+            lr.write_reg(rd, v);
+        }
+        Instr::Addw { rd, rs1, rs2 } => lower_bin(lr, rd, rs1, rs2, IrOp::AddW),
+        Instr::Subw { rd, rs1, rs2 } => lower_bin(lr, rd, rs1, rs2, IrOp::SubW),
+
+        // M-extension 64-bit.
+        Instr::Mul { rd, rs1, rs2 } => lower_bin(lr, rd, rs1, rs2, IrOp::Mul),
+        Instr::Mulh { rd, rs1, rs2 } => lower_bin(lr, rd, rs1, rs2, IrOp::Mulh),
+        Instr::Mulhsu { rd, rs1, rs2 } => lower_bin(lr, rd, rs1, rs2, IrOp::Mulhsu),
+        Instr::Mulhu { rd, rs1, rs2 } => lower_bin(lr, rd, rs1, rs2, IrOp::Mulhu),
+        Instr::Div { rd, rs1, rs2 } => lower_bin(lr, rd, rs1, rs2, IrOp::Div),
+        Instr::Divu { rd, rs1, rs2 } => lower_bin(lr, rd, rs1, rs2, IrOp::Divu),
+        Instr::Rem { rd, rs1, rs2 } => lower_bin(lr, rd, rs1, rs2, IrOp::Rem),
+        Instr::Remu { rd, rs1, rs2 } => lower_bin(lr, rd, rs1, rs2, IrOp::Remu),
+
+        // M-extension W-form.
+        Instr::Mulw { rd, rs1, rs2 } => lower_bin(lr, rd, rs1, rs2, IrOp::MulW),
+        Instr::Divw { rd, rs1, rs2 } => lower_bin(lr, rd, rs1, rs2, IrOp::DivW),
+        Instr::Divuw { rd, rs1, rs2 } => lower_bin(lr, rd, rs1, rs2, IrOp::DivuW),
+        Instr::Remw { rd, rs1, rs2 } => lower_bin(lr, rd, rs1, rs2, IrOp::RemW),
+        Instr::Remuw { rd, rs1, rs2 } => lower_bin(lr, rd, rs1, rs2, IrOp::RemuW),
+
         // ---- Memory loads. Each guest load lowers to one IrOp::Load
         // whose `pc` + `retired_before` thread precise-fault state to
         // the backend (it pre-bumps cpu.instret before emitting the
@@ -305,6 +360,34 @@ fn lower_instr(
         _ => return false,
     }
     true
+}
+
+/// Lower an R-type ALU op with two register sources to an IR
+/// binary op. `make` is the `IrOp::*(a, b)` constructor.
+fn lower_bin(
+    lr: &mut Lowering,
+    rd: u8,
+    rs1: u8,
+    rs2: u8,
+    make: fn(ValueId, ValueId) -> IrOp,
+) {
+    let a = lr.read_reg(rs1);
+    let b = lr.read_reg(rs2);
+    let v = lr.block.push(make(a, b));
+    lr.write_reg(rd, v);
+}
+
+/// Lower an immediate-shift to an IR shift-by-shamt op.
+fn lower_shamt(
+    lr: &mut Lowering,
+    rd: u8,
+    rs1: u8,
+    shamt: u8,
+    make: fn(ValueId, u8) -> IrOp,
+) {
+    let a = lr.read_reg(rs1);
+    let v = lr.block.push(make(a, shamt));
+    lr.write_reg(rd, v);
 }
 
 fn lower_load(
@@ -438,9 +521,12 @@ mod tests {
 
     #[test]
     fn unsupported_instr_returns_none() {
-        // Mul is not in the M8.3 ALU subset.
+        // Csrrw is still outside the IR subset (M10.5 CSR ops route
+        // through direct codegen only). Picking it instead of `Mul`
+        // (which became part of the IR subset in M10.7) keeps the
+        // "lowering bails out cleanly" check on a stable target.
         let body = [
-            (0x1000, Instr::Mul { rd: 5, rs1: 1, rs2: 2 }, 4),
+            (0x1000, Instr::Csrrw { rd: 5, rs1: 1, csr: 0x340 }, 4),
         ];
         let term = TerminatorSpec::Jump {
             target_pc: 0x1004,

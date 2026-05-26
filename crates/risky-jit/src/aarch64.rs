@@ -544,6 +544,121 @@ impl Emit {
                 | rd.idx(),
         );
     }
+
+    // ---- M10.3b FP scalar emit primitives.
+    //
+    // AArch64 ASIMD scalar floating-point. We use V registers 0..7
+    // as scratch — none are used elsewhere in the JIT, and they're
+    // caller-saves so callee-save preservation doesn't matter for
+    // intra-block use. S0/D0 alias the low 32/64 bits of V0.
+    //
+    // Each primitive takes "vector register indices" (`Reg` for
+    // consistency, but interpreted as `Vn` rather than `Xn`). The
+    // emitter ignores the `Reg(31)` SP/XZR aliasing concern since
+    // V31 is a regular FP register.
+    //
+    // Encoding family for scalar FP data-processing 2-source:
+    //   0001 1110 0 ptype 1 Rm op2 10 Rn Rd
+    // ptype: 00 = single (S), 01 = double (D).
+    // op2:   FADD=0010, FSUB=0011, FMUL=0000, FDIV=0001,
+    //        FMAX=0100, FMIN=0101, FMAXNM=0110, FMINNM=0111.
+
+    fn fp_2src(&mut self, ptype: u32, op2: u32, rd: Reg, rn: Reg, rm: Reg) {
+        debug_assert!(ptype < 4);
+        debug_assert!(op2 < 16);
+        self.raw(
+            0x1e20_0800
+                | (ptype << 22)
+                | (rm.idx() << 16)
+                | (op2 << 12)
+                | (rn.idx() << 5)
+                | rd.idx(),
+        );
+    }
+
+    /// `FADD Sd, Sn, Sm` — single-precision add.
+    pub fn fadd_s(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.fp_2src(0b00, 0b0010, rd, rn, rm); }
+    /// `FSUB Sd, Sn, Sm`.
+    pub fn fsub_s(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.fp_2src(0b00, 0b0011, rd, rn, rm); }
+    /// `FMUL Sd, Sn, Sm`.
+    pub fn fmul_s(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.fp_2src(0b00, 0b0000, rd, rn, rm); }
+    /// `FDIV Sd, Sn, Sm`.
+    pub fn fdiv_s(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.fp_2src(0b00, 0b0001, rd, rn, rm); }
+    /// `FMINNM Sd, Sn, Sm` — minimum-number; non-NaN wins over a
+    /// non-signaling NaN per IEEE 754-2008 (matches RV64F semantics).
+    pub fn fminnm_s(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.fp_2src(0b00, 0b0111, rd, rn, rm); }
+    /// `FMAXNM Sd, Sn, Sm`.
+    pub fn fmaxnm_s(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.fp_2src(0b00, 0b0110, rd, rn, rm); }
+
+    /// `FADD Dd, Dn, Dm` — double-precision add.
+    pub fn fadd_d(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.fp_2src(0b01, 0b0010, rd, rn, rm); }
+    pub fn fsub_d(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.fp_2src(0b01, 0b0011, rd, rn, rm); }
+    pub fn fmul_d(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.fp_2src(0b01, 0b0000, rd, rn, rm); }
+    pub fn fdiv_d(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.fp_2src(0b01, 0b0001, rd, rn, rm); }
+    pub fn fminnm_d(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.fp_2src(0b01, 0b0111, rd, rn, rm); }
+    pub fn fmaxnm_d(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.fp_2src(0b01, 0b0110, rd, rn, rm); }
+
+    /// `FSQRT Sd, Sn` — single-precision square root. Encoding
+    /// family for FP 1-source: 0001 1110 0 ptype 1 00001 10000 Rn Rd.
+    pub fn fsqrt_s(&mut self, rd: Reg, rn: Reg) {
+        self.raw(0x1e21_c000 | (rn.idx() << 5) | rd.idx());
+    }
+    /// `FSQRT Dd, Dn`.
+    pub fn fsqrt_d(&mut self, rd: Reg, rn: Reg) {
+        self.raw(0x1e61_c000 | (rn.idx() << 5) | rd.idx());
+    }
+
+    /// `LDR St, [Xn, #off]` — single-precision FP load, scaled
+    /// 32-bit offset (off must be multiple of 4, ≤ 16380).
+    pub fn ldr_s(&mut self, vt: Reg, rn: Reg, off_bytes: u32) {
+        debug_assert!(off_bytes & 0x3 == 0 && off_bytes <= 16380);
+        let imm12 = off_bytes / 4;
+        self.raw(0xbd40_0000 | (imm12 << 10) | (rn.idx() << 5) | vt.idx());
+    }
+    /// `STR St, [Xn, #off]`.
+    pub fn str_s(&mut self, vt: Reg, rn: Reg, off_bytes: u32) {
+        debug_assert!(off_bytes & 0x3 == 0 && off_bytes <= 16380);
+        let imm12 = off_bytes / 4;
+        self.raw(0xbd00_0000 | (imm12 << 10) | (rn.idx() << 5) | vt.idx());
+    }
+    /// `LDR Dt, [Xn, #off]` — double-precision FP load, scaled
+    /// 64-bit offset (off must be multiple of 8, ≤ 32760).
+    pub fn ldr_d(&mut self, vt: Reg, rn: Reg, off_bytes: u32) {
+        debug_assert!(off_bytes & 0x7 == 0 && off_bytes <= 32760);
+        let imm12 = off_bytes / 8;
+        self.raw(0xfd40_0000 | (imm12 << 10) | (rn.idx() << 5) | vt.idx());
+    }
+    /// `STR Dt, [Xn, #off]`.
+    pub fn str_d(&mut self, vt: Reg, rn: Reg, off_bytes: u32) {
+        debug_assert!(off_bytes & 0x7 == 0 && off_bytes <= 32760);
+        let imm12 = off_bytes / 8;
+        self.raw(0xfd00_0000 | (imm12 << 10) | (rn.idx() << 5) | vt.idx());
+    }
+
+    /// `MRS Xt, FPSR` — read the floating-point status register
+    /// (cumulative IOC/DZC/OFC/UFC/IXC flags in bits 0..4).
+    pub fn mrs_fpsr(&mut self, rt: Reg) {
+        self.raw(0xd53b_4420 | rt.idx());
+    }
+    /// `MSR FPSR, Xt` — write FPSR. Used with `Xt = XZR` to clear
+    /// the sticky flags so the next op's flags are observable in
+    /// isolation.
+    pub fn msr_fpsr(&mut self, rt: Reg) {
+        self.raw(0xd51b_4420 | rt.idx());
+    }
+    /// `RBIT Xd, Xn` — reverse all 64 bits of `Xn` into `Xd`.
+    /// Used to remap AArch64's FPSR bit order to RV64's fflags
+    /// order in one instruction.
+    pub fn rbit64(&mut self, rd: Reg, rn: Reg) {
+        self.raw(0xdac0_0000 | (rn.idx() << 5) | rd.idx());
+    }
+
+    /// `STRB Wt, [Xn, #off]` — store byte, unsigned-imm offset
+    /// (0..=4095).
+    pub fn strb_imm(&mut self, rt: Reg, rn: Reg, off_bytes: u32) {
+        debug_assert!(off_bytes <= 4095);
+        self.raw(0x3900_0000 | (off_bytes << 10) | (rn.idx() << 5) | rt.idx());
+    }
 }
 
 #[cfg(test)]
