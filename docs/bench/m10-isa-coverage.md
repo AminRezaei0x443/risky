@@ -553,17 +553,77 @@ already exercised by `musl_hello` (mmap-heavy startup), so the
 freshness invariant gets test coverage even without a dedicated
 unit test.
 
-### Numbers
+### Numbers — SparsePages bench coverage
 
-No SparsePages benches in the suite today (the existing `elfs`
-bench is ContigArena-only — the runtime construction path differs
-between backends). The perf model is: every memory op that
-touches a recently-accessed page now skips a helper call
-(~20-30 host instructions → ~5-7). For memory-heavy workloads on
-SparsePages, the inline page-walk closes most of the gap to
-ContigArena's region cache; the residual difference is just the
-extra perm + straddle check per access (~2 instructions). A
-SparsePages bench surface lands in a future sub-step (M11).
+The `elfs` bench now runs *each* fixture on both backends:
+`.ref` / `.fast` / `.jit` (ContigArena) and `.ref.sparse` /
+`.fast.sparse` / `.jit.sparse` (SparsePages). 100-sample
+criterion, Apple Silicon.
+
+#### SparsePages absolute numbers
+
+| Bench               | `.ref.sparse` |  `.fast.sparse` | **`.jit.sparse`** |
+| ------------------- | -----------: | -------------: | ----------------: |
+| `loop_int` (2M)     |     50.08 ms |       15.28 ms |       **8.09 ms** |
+| `loop_branch`       |     21.21 ms |        9.79 ms |       **7.87 ms** |
+| `memcpy_1mib`       |     33.40 ms |       16.63 ms |      **10.93 ms** |
+| `fib28` (14.9M)     |       703 ms |          383 ms |      **14.27 ms** |
+| `sha256_1mib`       |       2.20 s |          673 ms |      **74.83 ms** |
+| `base64_decode`     |       395 ms |          121 ms |       **51.2 ms** |
+| `string_scan_256k`  |       1.09 s |          328 ms |       **23.7 ms** |
+| `write_1byte_x10k`  |      9.56 ms |        8.47 ms |       **8.65 ms** |
+
+#### JIT speedup vs fast-interp on SparsePages
+
+`.jit.sparse` vs `.fast.sparse`:
+
+| Bench               | speedup |
+| ------------------- | ------: |
+| `fib28`             |    27× |
+| `string_scan_256k`  |    14× |
+| `sha256_1mib`       |   9.0× |
+| `base64_decode`     |   2.4× |
+| `loop_int`          |   1.9× |
+| `memcpy_1mib`       |   1.5× |
+| `loop_branch`       |   1.2× |
+| `write_1byte_x10k`  |   1.0× (syscall-bound) |
+
+The inline page-walk fast path is doing real work: every bench
+that's compute-bound (fib, string_scan, sha256) sees a multi-x
+speedup over fast-interp. Memory-pattern-friendly benches
+(memcpy walks linearly across pages — many cache misses) gain
+less but still over 1.5×.
+
+#### SparsePages vs ContigArena (JIT)
+
+| Bench               | ContigArena `.jit` | SparsePages `.jit.sparse` | ratio |
+| ------------------- | -----------------: | ------------------------: | ----: |
+| `loop_int`          |            2.78 ms |                   8.09 ms |  2.9× |
+| `loop_branch`       |            2.95 ms |                   7.87 ms |  2.7× |
+| `memcpy_1mib`       |             3.0 ms |                  10.93 ms |  3.6× |
+| `fib28`             |           10.85 ms |                  14.27 ms |  1.3× |
+| `sha256_1mib`       |            18.8 ms |                  74.83 ms |  4.0× |
+| `base64_decode`     |              19 ms |                   51.2 ms |  2.7× |
+| `string_scan_256k`  |              19 ms |                   23.7 ms |  1.2× |
+| `write_1byte_x10k`  |             2.5 ms |                   8.65 ms |  3.5× |
+
+SparsePages JIT is 1.2-4× slower than ContigArena JIT. The
+slowdown sources are:
+
+1. Per-access inline page-walk overhead — 5-7 extra host
+   instructions per memory op vs ContigArena's 3-instruction
+   bounds check.
+2. BTreeMap lookup cost on cache miss — each new page incurs
+   `BTreeMap::get` (log N) in the helper, vs ContigArena's
+   single contiguous-arena check.
+3. Cross-page accesses (rare for aligned RV64I but happens for
+   unaligned u16/u32/u64) always go through the helper.
+
+`string_scan` and `fib28` see the smallest slowdown because they
+mostly hit the cached page (linear walk through one buffer / stack
+ops touch the same handful of pages). `sha256` and `memcpy` show
+the largest because they span dozens to hundreds of pages —
+every page boundary is a cache miss.
 
 ### Status
 

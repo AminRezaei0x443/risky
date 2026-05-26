@@ -51,11 +51,22 @@ fn measure_instret(module: &Module) -> u64 {
 
 /// Bench one fixture under both the reference and the fast interpreter,
 /// reporting throughput in instructions/sec.
+///
+/// Each fixture is exercised on *both* memory backends:
+/// - `.ref` / `.fast` / `.jit` — `ContigArena` (the M5/M7/M8 default).
+/// - `.ref.sparse` / `.fast.sparse` / `.jit.sparse` — `SparsePages`
+///   (M10.6 JIT shipped, M10.6b inline page-walk).
+///
+/// Same instret across backends, so throughput numbers are directly
+/// comparable. The .sparse engines pay a heavier per-access cost
+/// (BTreeMap lookups in fallback, inline page-walk in JIT) — the
+/// gap is the per-bench measure of the SparsePages overhead.
 fn bench_fixture(c: &mut Criterion, name: &str, group: &str, path: PathBuf) {
     let Some(module) = load_module(&path) else { return };
     let instret = measure_instret(&module);
     let mut g = c.benchmark_group(group);
     g.throughput(Throughput::Elements(instret));
+    // ---- ContigArena variants (the historical baseline).
     g.bench_function(format!("{name}.ref"), |b| {
         b.iter(|| {
             let mut rt = Runtime::instantiate(black_box(&module), RuntimeConfig::default())
@@ -77,6 +88,32 @@ fn bench_fixture(c: &mut Criterion, name: &str, group: &str, path: PathBuf) {
         b.iter(|| {
             let mut rt = Runtime::instantiate(black_box(&module), RuntimeConfig::default())
                 .expect("instantiate");
+            rt.syscalls.passthrough_io = false;
+            black_box(rt.run_jit());
+        });
+    });
+    // ---- SparsePages variants.
+    g.bench_function(format!("{name}.ref.sparse"), |b| {
+        b.iter(|| {
+            let mut rt = Runtime::instantiate_sparse(black_box(&module), RuntimeConfig::default())
+                .expect("instantiate_sparse");
+            rt.syscalls.passthrough_io = false;
+            black_box(rt.run());
+        });
+    });
+    g.bench_function(format!("{name}.fast.sparse"), |b| {
+        b.iter(|| {
+            let mut rt = Runtime::instantiate_sparse(black_box(&module), RuntimeConfig::default())
+                .expect("instantiate_sparse");
+            rt.syscalls.passthrough_io = false;
+            black_box(rt.run_fast());
+        });
+    });
+    #[cfg(target_arch = "aarch64")]
+    g.bench_function(format!("{name}.jit.sparse"), |b| {
+        b.iter(|| {
+            let mut rt = Runtime::instantiate_sparse(black_box(&module), RuntimeConfig::default())
+                .expect("instantiate_sparse");
             rt.syscalls.passthrough_io = false;
             black_box(rt.run_jit());
         });
