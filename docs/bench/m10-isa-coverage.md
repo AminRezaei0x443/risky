@@ -209,23 +209,140 @@ upstream-conformance group to JIT end-to-end (after `rv64um`).
   "interp fallback" to "JIT-emitted helper call".
 - 53/53 risky-jit unit tests green.
 
+## M10.3 / M10.4 — RV64F + RV64D via interp-dispatch
+
+Routes every RV64F (24 ops) and RV64D (26 ops) instruction through
+a single `jit_fp_step` helper that delegates to the existing
+interp's `step_with_instr`. One dispatcher covers both extensions,
+so M10.3 (single) and M10.4 (double) ship together — the cost of
+a per-op helper call is the trade for getting NaN-boxing, rounding
+modes, exception-flag accumulation, and conversion saturation all
+correct on day one. Native FP emission lives in a future M10.3b
+sub-step once a profile justifies it.
+
+### Dispatch ABI
+
+```text
+jit_fp_step(cpu, arena, op_id: u32, regs: u32, imm: u64, pc: u64) -> u64
+```
+
+- `op_id` is a small stable tag (`FOP_FADD_S`, `FOP_FCVT_W_S`, …).
+- `regs` packs `(rd, rs1, rs2, rs3)` into one u32 via `pack_regs`
+  so the JIT can materialize with one `mov_u64`.
+- `imm` carries the memory immediate for `Flw/Fld/Fsw/Fsd`; zero
+  otherwise.
+- `pc` is the guest PC (for fault reporting).
+
+The helper unpacks, rebuilds the canonical `Instr` via
+`rebuild_fp_instr`, saves `cpu.pc`/`cpu.instret` (interp's `execute`
+advances both — the JIT manages those itself), runs
+`step_with_instr`, and restores. Memory faults from FP loads/
+stores set `cpu.jit_fault` + `pending_trap` the same way the
+integer load/store helpers do.
+
+### Codegen path (`emit_fp_call`)
+
+A single Rust function emits every FP op:
+
+```text
+emit_fp_call(e, pin, op_idx, fault_branches, pc,
+             op_id, rd, rs1, rs2, rs3, imm,
+             read_xreg, write_xreg, needs_fault_check)
+```
+
+Each RV64F/D op touches at most one guest x-reg in each direction
+(rs1 for memory or int→FP, rd for FP→int or comparisons), so a
+single `read_xreg`/`write_xreg` field each suffices. Before the
+call the JIT flushes the read-side guest reg if it's pinned (the
+helper reads from `cpu.xregs[r]` directly); after the call it
+reloads the write-side pinned host so the in-block consumers see
+the updated value.
+
+### Coverage
+
+50 new try_emit arms, one per FP op:
+
+- **F memory**: `Flw`, `Fsw`. Fault-checked.
+- **F arith**: `FaddS`, `FsubS`, `FmulS`, `FdivS`, `FsqrtS`,
+  `FminS`, `FmaxS`.
+- **F FMA**: `FmaddS`, `FmsubS`, `FnmaddS`, `FnmsubS`.
+- **F sign-injection**: `FsgnjS`, `FsgnjnS`, `FsgnjxS`.
+- **F conversions**: `FcvtWS`, `FcvtWuS`, `FcvtLS`, `FcvtLuS`,
+  `FcvtSW`, `FcvtSWu`, `FcvtSL`, `FcvtSLu`.
+- **F int-bridge**: `FmvXW`, `FmvWX`.
+- **F compare / classify**: `FeqS`, `FltS`, `FleS`, `FclassS`.
+- **D**: the full set of 26 mirror ops (`FaddD`, `FsubD`, …,
+  `FclassD`, `FcvtSD`, `FcvtDS`).
+
+### Numbers
+
+`rv64uf` and `rv64ud` differential groups now exercise FP through
+the JIT. No bench in the suite uses FP, so the perf delta on
+non-FP benches is run-to-run noise (back-to-back runs flipped
+memcpy from +27% to −12%, fib28 from +19% to −17% — consistent
+with the system-noise band we've seen since M8).
+
+| Bench               | M10.2     | **M10.3** | Run-to-run noise |
+| ------------------- | --------: | --------: | ---------------- |
+| `loop_int`          |  2.49 ms  |   ~2.7 ms |   ±5%            |
+| `loop_branch`       |  2.81 ms  |   2.95 ms |   ±5%            |
+| `memcpy_1mib`       |  2.62 ms  |   ~3.0 ms |   ±10% (flipped sign across runs) |
+| `fib28`             | 10.02 ms  |  ~10.5 ms |   ±10% (flipped sign across runs) |
+| `sha256_1mib`       |  18.4 ms  |    ~19 ms |   ±5%            |
+| `base64_decode`     |  17.9 ms  |   ~19 ms  |   ±3%            |
+| `string_scan_256k`  |  18.4 ms  |   ~20 ms  |   ±5%            |
+| `write_1byte_x10k`  |   2.50 ms |   3.5 ms  |   ±20% (small absolute → big %) |
+
+### Coverage tally
+
+After M10.3/M10.4, the upstream conformance suites going through
+the JIT end-to-end (no fast-interp fallback for their hot ops):
+
+- `rv64ui` (integer base) — since M0
+- `rv64uc` (compressed) — since M2
+- `rv64um` (multiply/divide) — since M10.1
+- `rv64ua` (atomics) — since M10.2
+- `rv64uf` (single-precision FP) — **M10.3**
+- `rv64ud` (double-precision FP) — **M10.4 (same patch)**
+
+6 of 6 differential groups now JIT-emit every op. (`rv64uc`
+compressed instructions decompress to the canonical 32-bit form
+via `Predecoded` and JIT through the canonical path.)
+
+### Tests
+
+- 1 new round-trip unit test `jit_f32_add_round_trip`: builds an
+  arena with two f32 values, runs Flw/Flw/FaddS/Fsw through the
+  JIT, asserts the stored result matches.
+- `rv64uf` (47 fixtures × 3 engines) + `rv64ud` (49 fixtures × 3
+  engines) differential: green via JIT.
+- 54/54 risky-jit unit tests.
+
+### Bug caught en route
+
+- **`fadd.s` encoding in my test fixture had rs2 = 0**. The
+  initial run got 3.0 (= 1.5 + 1.5, i.e. f0 + f0) instead of 3.75
+  (= 1.5 + 2.25, i.e. f0 + f1). The JIT codegen itself was
+  correct; the test program was wrong. Caught immediately by the
+  round-trip assertion. Encoding test fixtures by hand remains
+  hazardous.
+
 ## What's next in M10
 
 | Group           | Estimated effort | Notes                                                              |
 | --------------- | ---------------- | ------------------------------------------------------------------ |
-| RV64F (single)  | high             | NaN-boxing, rounding modes, fcsr/frm/fflags plumbing               |
-| RV64D (double)  | high             | Variant of F                                                       |
 | CSR             | low              | Mostly read-only access to cycle/instret/mhartid/fcsr              |
 | MRET/SRET       | low              | Only the test-runner mode needs them                               |
 | SparsePages JIT | medium           | Page-table fast path for the SparsePages backend                   |
 | IR coverage     | low              | Extend `lower.rs` to cover M10.1+M10.2 ops so they get CSE/load-fwd|
+| Native FP (M10.3b) | high          | Replace dispatch with ASIMD scalar emission; profile-driven        |
 
-Recommended order: **IR coverage extension → F → D → CSR →
-SparsePages → MRET/SRET**.
+Recommended order: **CSR → SparsePages → MRET/SRET → IR
+coverage → Native FP (only if profile shows FP-bound workload)**.
 
 ## Status
 
 - 109/109 upstream conformance × 3 engines via differential runner:
   all green.
-- 53/53 risky-jit unit tests + 17/17 workspace test groups: green.
+- 54/54 risky-jit unit tests + 17/17 workspace test groups: green.
 - Clippy clean with `-D warnings`.

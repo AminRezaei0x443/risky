@@ -28,7 +28,8 @@
 //! `STOP_FAULT`. The runtime then consumes `cpu.pending_trap` via
 //! [`Cpu64::take_pending_trap`] and surfaces a `RunOutcome::Trapped`.
 
-use risky_core::{Cpu64, GuestMemory, MemFault, Reservation, Trap};
+use risky_core::decode::Instr;
+use risky_core::{Cpu64, GuestMemory, MemFault, Reservation, StepOutcome, Trap, step_with_instr};
 use risky_memory::ContigArena;
 
 fn load_trap(pc: u64, addr: u64, fault: MemFault) -> Trap {
@@ -440,6 +441,217 @@ pub fn addr_sc_d() -> usize { jit_sc_d as usize }
 pub fn addr_amo_w() -> usize { jit_amo_w as usize }
 pub fn addr_amo_d() -> usize { jit_amo_d as usize }
 
+// ---- M10.3 F/D floating-point dispatch helper.
+//
+// Instead of bespoke helpers for every RV64F/D op (50+ in total),
+// the JIT routes every FP instruction through a single dispatcher:
+// pass an opcode tag plus packed operand bytes (rd, rs1, rs2, rs3)
+// plus the memory-immediate (for Flw/Fsw/Fld/Fsd), re-build the
+// canonical `Instr` enum in the helper, and call into the existing
+// interp's `step_with_instr` to execute it. This delegates *all*
+// the fiddly FP semantics — NaN-boxing, rounding modes, exception-
+// flag accumulation, conversion saturation — to the interp, which
+// has the tested implementation already. (Native FP emission can
+// land as M10.3b once the correctness path is in place.)
+//
+// The helper saves and restores `cpu.pc` and `cpu.instret` across
+// the call because the interp's `execute` advances both, and the
+// JIT manages those itself. Memory faults from `Flw/Fsw/Fld/Fsd`
+// propagate via the normal `cpu.jit_fault` + `pending_trap` path.
+
+// FP op tags — kept in numeric order so binary-search-style match
+// arms in the dispatcher stay compact. Stable values; emitted into
+// the JIT byte stream as `mov_u64` immediates.
+pub const FOP_FLW: u32 = 0x10;
+pub const FOP_FLD: u32 = 0x11;
+pub const FOP_FSW: u32 = 0x12;
+pub const FOP_FSD: u32 = 0x13;
+
+pub const FOP_FADD_S: u32 = 0x20;
+pub const FOP_FSUB_S: u32 = 0x21;
+pub const FOP_FMUL_S: u32 = 0x22;
+pub const FOP_FDIV_S: u32 = 0x23;
+pub const FOP_FSQRT_S: u32 = 0x24;
+pub const FOP_FMIN_S: u32 = 0x25;
+pub const FOP_FMAX_S: u32 = 0x26;
+pub const FOP_FSGNJ_S: u32 = 0x27;
+pub const FOP_FSGNJN_S: u32 = 0x28;
+pub const FOP_FSGNJX_S: u32 = 0x29;
+pub const FOP_FMADD_S: u32 = 0x2a;
+pub const FOP_FMSUB_S: u32 = 0x2b;
+pub const FOP_FNMADD_S: u32 = 0x2c;
+pub const FOP_FNMSUB_S: u32 = 0x2d;
+pub const FOP_FCVT_W_S: u32 = 0x2e;
+pub const FOP_FCVT_WU_S: u32 = 0x2f;
+pub const FOP_FCVT_L_S: u32 = 0x30;
+pub const FOP_FCVT_LU_S: u32 = 0x31;
+pub const FOP_FCVT_S_W: u32 = 0x32;
+pub const FOP_FCVT_S_WU: u32 = 0x33;
+pub const FOP_FCVT_S_L: u32 = 0x34;
+pub const FOP_FCVT_S_LU: u32 = 0x35;
+pub const FOP_FMV_X_W: u32 = 0x36;
+pub const FOP_FMV_W_X: u32 = 0x37;
+pub const FOP_FEQ_S: u32 = 0x38;
+pub const FOP_FLT_S: u32 = 0x39;
+pub const FOP_FLE_S: u32 = 0x3a;
+pub const FOP_FCLASS_S: u32 = 0x3b;
+
+pub const FOP_FADD_D: u32 = 0x50;
+pub const FOP_FSUB_D: u32 = 0x51;
+pub const FOP_FMUL_D: u32 = 0x52;
+pub const FOP_FDIV_D: u32 = 0x53;
+pub const FOP_FSQRT_D: u32 = 0x54;
+pub const FOP_FMIN_D: u32 = 0x55;
+pub const FOP_FMAX_D: u32 = 0x56;
+pub const FOP_FSGNJ_D: u32 = 0x57;
+pub const FOP_FSGNJN_D: u32 = 0x58;
+pub const FOP_FSGNJX_D: u32 = 0x59;
+pub const FOP_FMADD_D: u32 = 0x5a;
+pub const FOP_FMSUB_D: u32 = 0x5b;
+pub const FOP_FNMADD_D: u32 = 0x5c;
+pub const FOP_FNMSUB_D: u32 = 0x5d;
+pub const FOP_FCVT_W_D: u32 = 0x5e;
+pub const FOP_FCVT_WU_D: u32 = 0x5f;
+pub const FOP_FCVT_L_D: u32 = 0x60;
+pub const FOP_FCVT_LU_D: u32 = 0x61;
+pub const FOP_FCVT_D_W: u32 = 0x62;
+pub const FOP_FCVT_D_WU: u32 = 0x63;
+pub const FOP_FCVT_D_L: u32 = 0x64;
+pub const FOP_FCVT_D_LU: u32 = 0x65;
+pub const FOP_FCVT_S_D: u32 = 0x66;
+pub const FOP_FCVT_D_S: u32 = 0x67;
+pub const FOP_FMV_X_D: u32 = 0x68;
+pub const FOP_FMV_D_X: u32 = 0x69;
+pub const FOP_FEQ_D: u32 = 0x6a;
+pub const FOP_FLT_D: u32 = 0x6b;
+pub const FOP_FLE_D: u32 = 0x6c;
+pub const FOP_FCLASS_D: u32 = 0x6d;
+
+/// Pack `rd/rs1/rs2/rs3` into a single u32 the JIT can materialize
+/// with one `mov_u64` and the helper can unpack with masks.
+#[inline]
+fn unpack_regs(packed: u32) -> (u8, u8, u8, u8) {
+    let rd = ((packed >> 24) & 0xff) as u8;
+    let rs1 = ((packed >> 16) & 0xff) as u8;
+    let rs2 = ((packed >> 8) & 0xff) as u8;
+    let rs3 = (packed & 0xff) as u8;
+    (rd, rs1, rs2, rs3)
+}
+
+/// Reconstruct the `Instr` from `op_id` and the unpacked operands.
+/// Returns `Instr::Illegal` for tags this dispatcher doesn't know
+/// about — the interp will trap, which surfaces a clear failure
+/// mode if the JIT ever emits a stale tag.
+fn rebuild_fp_instr(op_id: u32, regs: u32, imm: i64) -> Instr {
+    let (rd, rs1, rs2, rs3) = unpack_regs(regs);
+    match op_id {
+        FOP_FLW => Instr::Flw { rd, rs1, imm },
+        FOP_FLD => Instr::Fld { rd, rs1, imm },
+        FOP_FSW => Instr::Fsw { rs1, rs2, imm },
+        FOP_FSD => Instr::Fsd { rs1, rs2, imm },
+
+        FOP_FADD_S => Instr::FaddS { rd, rs1, rs2 },
+        FOP_FSUB_S => Instr::FsubS { rd, rs1, rs2 },
+        FOP_FMUL_S => Instr::FmulS { rd, rs1, rs2 },
+        FOP_FDIV_S => Instr::FdivS { rd, rs1, rs2 },
+        FOP_FSQRT_S => Instr::FsqrtS { rd, rs1 },
+        FOP_FMIN_S => Instr::FminS { rd, rs1, rs2 },
+        FOP_FMAX_S => Instr::FmaxS { rd, rs1, rs2 },
+        FOP_FSGNJ_S => Instr::FsgnjS { rd, rs1, rs2 },
+        FOP_FSGNJN_S => Instr::FsgnjnS { rd, rs1, rs2 },
+        FOP_FSGNJX_S => Instr::FsgnjxS { rd, rs1, rs2 },
+        FOP_FMADD_S => Instr::FmaddS { rd, rs1, rs2, rs3 },
+        FOP_FMSUB_S => Instr::FmsubS { rd, rs1, rs2, rs3 },
+        FOP_FNMADD_S => Instr::FnmaddS { rd, rs1, rs2, rs3 },
+        FOP_FNMSUB_S => Instr::FnmsubS { rd, rs1, rs2, rs3 },
+        FOP_FCVT_W_S => Instr::FcvtWS { rd, rs1 },
+        FOP_FCVT_WU_S => Instr::FcvtWuS { rd, rs1 },
+        FOP_FCVT_L_S => Instr::FcvtLS { rd, rs1 },
+        FOP_FCVT_LU_S => Instr::FcvtLuS { rd, rs1 },
+        FOP_FCVT_S_W => Instr::FcvtSW { rd, rs1 },
+        FOP_FCVT_S_WU => Instr::FcvtSWu { rd, rs1 },
+        FOP_FCVT_S_L => Instr::FcvtSL { rd, rs1 },
+        FOP_FCVT_S_LU => Instr::FcvtSLu { rd, rs1 },
+        FOP_FMV_X_W => Instr::FmvXW { rd, rs1 },
+        FOP_FMV_W_X => Instr::FmvWX { rd, rs1 },
+        FOP_FEQ_S => Instr::FeqS { rd, rs1, rs2 },
+        FOP_FLT_S => Instr::FltS { rd, rs1, rs2 },
+        FOP_FLE_S => Instr::FleS { rd, rs1, rs2 },
+        FOP_FCLASS_S => Instr::FclassS { rd, rs1 },
+
+        FOP_FADD_D => Instr::FaddD { rd, rs1, rs2 },
+        FOP_FSUB_D => Instr::FsubD { rd, rs1, rs2 },
+        FOP_FMUL_D => Instr::FmulD { rd, rs1, rs2 },
+        FOP_FDIV_D => Instr::FdivD { rd, rs1, rs2 },
+        FOP_FSQRT_D => Instr::FsqrtD { rd, rs1 },
+        FOP_FMIN_D => Instr::FminD { rd, rs1, rs2 },
+        FOP_FMAX_D => Instr::FmaxD { rd, rs1, rs2 },
+        FOP_FSGNJ_D => Instr::FsgnjD { rd, rs1, rs2 },
+        FOP_FSGNJN_D => Instr::FsgnjnD { rd, rs1, rs2 },
+        FOP_FSGNJX_D => Instr::FsgnjxD { rd, rs1, rs2 },
+        FOP_FMADD_D => Instr::FmaddD { rd, rs1, rs2, rs3 },
+        FOP_FMSUB_D => Instr::FmsubD { rd, rs1, rs2, rs3 },
+        FOP_FNMADD_D => Instr::FnmaddD { rd, rs1, rs2, rs3 },
+        FOP_FNMSUB_D => Instr::FnmsubD { rd, rs1, rs2, rs3 },
+        FOP_FCVT_W_D => Instr::FcvtWD { rd, rs1 },
+        FOP_FCVT_WU_D => Instr::FcvtWuD { rd, rs1 },
+        FOP_FCVT_L_D => Instr::FcvtLD { rd, rs1 },
+        FOP_FCVT_LU_D => Instr::FcvtLuD { rd, rs1 },
+        FOP_FCVT_D_W => Instr::FcvtDW { rd, rs1 },
+        FOP_FCVT_D_WU => Instr::FcvtDWu { rd, rs1 },
+        FOP_FCVT_D_L => Instr::FcvtDL { rd, rs1 },
+        FOP_FCVT_D_LU => Instr::FcvtDLu { rd, rs1 },
+        FOP_FCVT_S_D => Instr::FcvtSD { rd, rs1 },
+        FOP_FCVT_D_S => Instr::FcvtDS { rd, rs1 },
+        FOP_FMV_X_D => Instr::FmvXD { rd, rs1 },
+        FOP_FMV_D_X => Instr::FmvDX { rd, rs1 },
+        FOP_FEQ_D => Instr::FeqD { rd, rs1, rs2 },
+        FOP_FLT_D => Instr::FltD { rd, rs1, rs2 },
+        FOP_FLE_D => Instr::FleD { rd, rs1, rs2 },
+        FOP_FCLASS_D => Instr::FclassD { rd, rs1 },
+
+        _ => Instr::Illegal,
+    }
+}
+
+/// Execute one FP instruction via the interp. Returns 0 always; the
+/// JIT inspects `cpu.jit_fault` after this call to detect a memory
+/// fault on Flw/Fsw/Fld/Fsd.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_fp_step(
+    cpu: *mut Cpu64,
+    arena: *mut ContigArena,
+    op_id: u32,
+    regs: u32,
+    imm: u64,
+    pc: u64,
+) -> u64 {
+    let cpu_ref = unsafe { &mut *cpu };
+    let arena_ref = unsafe { &mut *arena };
+    let saved_pc = cpu_ref.pc;
+    let saved_instret = cpu_ref.instret;
+    let instr = rebuild_fp_instr(op_id, regs, imm as i64);
+    let outcome = step_with_instr(cpu_ref, arena_ref, pc, instr, 4);
+    // The interp's `execute` advances cpu.pc and bumps cpu.instret;
+    // the JIT manages both itself, so restore.
+    cpu_ref.pc = saved_pc;
+    cpu_ref.instret = saved_instret;
+    if let StepOutcome::Trapped(trap) = outcome {
+        cpu_ref.jit_fault = 1;
+        cpu_ref.pending_trap = Some(trap);
+    }
+    0
+}
+
+pub fn addr_fp_step() -> usize { jit_fp_step as usize }
+
+/// Pack `(rd, rs1, rs2, rs3)` for the `regs` arg of `jit_fp_step`.
+#[inline]
+#[must_use]
+pub fn pack_regs(rd: u8, rs1: u8, rs2: u8, rs3: u8) -> u32 {
+    (u32::from(rd) << 24) | (u32::from(rs1) << 16) | (u32::from(rs2) << 8) | u32::from(rs3)
+}
+
 // Suppress dead-code warning when the JIT codegen module isn't built
 // (non-aarch64 hosts).
 #[allow(dead_code)]
@@ -452,5 +664,6 @@ fn _force_keep() {
         addr_lr_w as usize, addr_lr_d as usize,
         addr_sc_w as usize, addr_sc_d as usize,
         addr_amo_w as usize, addr_amo_d as usize,
+        addr_fp_step as usize,
     );
 }
