@@ -1,0 +1,467 @@
+# Roadmap M11 → M17 — embeddability trajectory
+
+Captured 2026-05-26 after M10 (full RV64GC ISA coverage on both
+memory backends, native FP arithmetic, IR pipeline with CSE / DCE
+/ load-fwd). The historical milestones M7→M10 land in
+`docs/roadmap-m7-m10.md`; this doc picks up where that left off.
+
+## Where we are (end of M10)
+
+- Full RV64GC JIT coverage (I/M/A/F/D/C + Zicsr + MRET/SRET) on
+  AArch64.
+- Both memory backends shipped: `ContigArena` (region cache) and
+  `SparsePages` (inline page-walk).
+- IR pipeline (`lower → cse → dce → compile_ir`) covers the
+  M8.3.2 + M10.1 ALU subset; A-ext, FP, CSR still bypass IR but
+  emit natively in the direct path.
+- 6/6 upstream conformance groups (`rv64ui/uc/um/ua/uf/ud`) green
+  through the JIT.
+- Single-host-thread. Single-instance per `Runtime`. No persistent
+  cache. AArch64-only.
+
+## Strategic shape: ship a Rust-embeddable sandbox
+
+The next direction comes from a concrete downstream consumer:
+**safeMCP plugins in an upstream agentic framework**. That use
+case shapes every milestone below:
+
+- Plugins live in-process with the host — so the library API has
+  to be ergonomic for embedding in Rust projects.
+- Plugins run with mediated I/O — so the sandbox has to be
+  **fine-grained**, capability-based, not just "all syscalls
+  permitted by `LinuxLike`".
+- Plugins are spawned often (per agent action / per chain step) —
+  so cold-start cost matters. Serverless-style workloads benefit
+  from a pre-laid-out binary format.
+- Plugins are written in scripting languages — a *tiny* JS and a
+  *tiny* Python runtime running on top of risky validate the
+  whole stack end-to-end.
+- Plugins may run on x86_64 servers — multi-arch matters.
+
+Three orthogonal axes pull the schedule:
+
+1. **Breadth** — multi-arch (M11) so the library actually runs
+   where users deploy.
+2. **Embeddability** — library API (M12), capability model
+   (M13), restricted-ELF cold-start (M14).
+3. **Validation** — real workloads (M15) which surface syscall
+   gaps (M16); scale (M17) for many-plugin scenarios.
+
+## Carry-forward: M10 optimization leftovers
+
+The M10 follow-ups are all *speculative without a profile signal*
+— they land if and when a workload demands them, not on a fixed
+schedule:
+
+| Loose end                                 | Lands in           | Why                                                            |
+| ----------------------------------------- | ------------------ | -------------------------------------------------------------- |
+| A-ext / CSR IR coverage                   | opportunistic      | Only helps if a profile shows ptr-math around atomics is hot   |
+| Native FCVT family                        | opportunistic      | Saturation semantics need per-op fix-up; depends on FP profile |
+| Native FsgnjS + FMIN/FMAX (NaN-box check) | opportunistic      | Requires inline NaN-box read check; marginal win               |
+| Fence/Ecall as proper Terminators         | opportunistic      | Mostly a code-organization win                                 |
+
+---
+
+## M11 — x86_64 backend + OnDisk code cache
+
+**Goal:** the JIT runs on x86_64 hosts with feature parity to the
+AArch64 backend, and compiled blocks survive process restarts via
+an on-disk cache.
+
+**Deliverables:**
+
+- **x86_64 baseline JIT** in `risky-jit/src/x86_64.rs`. Same
+  scratch / pinned register strategy (adapted to x86_64's tighter
+  15-GPR integer set), same prologue/epilogue shape, same
+  region-cache inline fast path. The IR pipeline (M8.3) is
+  arch-agnostic — only the codegen backend is new.
+- **x86_64 W^X** via Linux `mprotect` flip (Apple Silicon's
+  per-thread W^X protocol is AArch64-specific). Windows out of
+  scope.
+- **x86_64 helpers** mirroring `helpers.rs`: load/store/AMO/FP
+  dispatch, all generic over `M: GuestMemory` so the existing
+  ContigArena/SparsePages split carries over.
+- **OnDisk code cache** — persist `Module → Vec<CompiledBlock>`
+  to disk keyed by SHA-256 of module bytes. On next
+  `Module::from_elf`, check cache; if hit, mmap compiled blocks
+  back. Format: framed binary, version-tagged. Invalidate on JIT
+  version bump.
+- **Multi-arch CI matrix** — GitHub Actions: macOS aarch64, Linux
+  aarch64, Linux x86_64. All three run full conformance + bench
+  sanity pass.
+
+**Success criteria:**
+
+- 109/109 upstream conformance × 3 engines × 2 arches = all
+  green. Differential runner extended for x86_64.
+- Cold-start `musl_hello` with warm cache: ≤ 1.5 ms (down from
+  ~2.7 ms today, dominated by parse + JIT compile).
+- Linux x86_64 numbers within 20-30% of macOS aarch64 on long
+  benches (absolute speed varies with CPU; *ratio* between
+  engines should stay consistent).
+- OnDisk cache format documented; forward-compat policy spelled
+  out (hash both module bytes + JIT version string; invalidate on
+  mismatch).
+
+**Risks:**
+
+- Trace optimizer interactions with two arches: regalloc
+  heuristics tuned for AArch64's 31 GPRs may mis-fit x86_64's 15
+  (RSP excluded). Per-arch tuning expected.
+- OnDisk cache invalidation is famously hard. Conservative —
+  hash both inputs, never accept partial matches, defer cross-
+  arch sharing.
+- W^X protocols differ between OSes. Apple Silicon, Linux x86_64,
+  Linux aarch64 each have distinct conventions; the trampolines
+  that toggle page protections need to be per-platform.
+
+---
+
+## M12 — Production embedding API
+
+**Goal:** `risky` is a polished library crate that downstream
+Rust projects can depend on. The first consumer is safeMCP
+plugins in an upstream agentic framework — so the surface
+prioritizes that use case.
+
+**Deliverables:**
+
+- **Async-friendly Runtime.** Today `Runtime::run()` blocks the
+  host thread. Add an async layer that pumps execution in
+  cooperative slices, yielding on I/O syscalls and on long-
+  running computation budgets. The plugin host (typically an
+  async runtime like tokio) can multiplex many guests on one
+  thread.
+- **Multi-thread support.** `Runtime` becomes `Send + Sync`-aware
+  with explicit thread-affinity rules. `Module` (which already
+  holds an `Arc<JitBlockCache>`) is genuinely shareable across
+  threads; multiple `Runtime`s on different threads dispatch
+  through the same JIT cache.
+- **Ergonomic `call`/`spawn`.** Today users wire syscall handlers
+  and invoke `run()` until the guest exits. Add:
+  - `Module::call(&self, fn_name: &str, args: ...) -> Result<...>`
+    for one-shot RPC into a guest function.
+  - `Runtime::spawn(fn_name, args)` for long-lived in-process
+    plugin instances.
+  - ABI auto-derivation via a `#[risky::call]` proc-macro on the
+    Rust side that mirrors C/RISC-V calling convention.
+- **Observability hooks.** Pluggable tracing callbacks for: block
+  compile events, JIT cache hits/misses, syscall dispatch,
+  capability checks (M13). Off by default; enable per-`Runtime`
+  with `cfg.with_tracer(Box<dyn Tracer>)`.
+- **Stable public surface.** Mark all `pub` items with `#[doc]`
+  and a stability statement. Lock the API at v0.1 for the
+  embedding surface; internal `pub(crate)` items can churn.
+
+**Success criteria:**
+
+- Example crate in `examples/safe-mcp-plugin/` demonstrates the
+  full embedding flow: load plugin module from a path, set up
+  capabilities, invoke an `mcp_handle` entry point with a JSON
+  payload, get a response back. End-to-end <5 ms cold path on
+  bench fixtures.
+- `cargo doc` cleanly renders the embedding surface; no
+  undocumented `pub` items.
+- A multi-instance stress test (`spawn 100 plugins, route 10k
+  requests`) sustains throughput proportional to host CPU count.
+- The `RuntimeConfig` builder pattern reads cleanly:
+  `Runtime::builder().module(m).caps(c).tracer(t).build()`.
+
+**Risks:**
+
+- Async API design is opinionated; tokio-coupling vs runtime-
+  agnostic is a real choice with downstream consequences.
+  Recommended: runtime-agnostic core (`Future`-based primitives),
+  optional `tokio-adapter` feature.
+- Stable surface commitment slows future internal refactors. Be
+  conservative about what's `pub`.
+- ABI auto-derivation via proc-macros is fiddly; align with the
+  upstream `wit-bindgen` / `cap-std` patterns rather than
+  inventing a new shape.
+
+---
+
+## M13 — Fine-grained capability-based sandbox
+
+**Goal:** every guest action that crosses the trust boundary
+(syscall, memory map, file open, network call) is gated by a
+declarative capability the host supplies at instantiation.
+Default-deny; the host explicitly grants.
+
+**Deliverables:**
+
+- **Capability vocabulary.** A small, complete set of
+  capabilities the embedder grants:
+  - `Cap::Mem { read: Range<u64>, write: Range<u64> }` — guest
+    address spans the plugin can read/write.
+  - `Cap::File { paths: Vec<PathPattern>, ops: FileOps }` — host
+    files the plugin can `open`. Ops include read, write, stat.
+  - `Cap::Net { dial: Vec<NetTarget>, listen: Vec<u16> }` —
+    network endpoints reachable from the plugin.
+  - `Cap::Spawn { children: Vec<ModuleHash> }` — sub-plugins the
+    plugin may invoke.
+  - `Cap::Time { resolution: Duration }` — clock precision the
+    plugin sees (coarse for side-channel mitigation).
+  - `Cap::Rng { source: RngSource }` — randomness source (host-
+    seeded vs deterministic-from-seed for replay).
+  - `Cap::Cycles { max: u64 }` — instruction budget per
+    invocation.
+- **Mediated I/O.** Every syscall that touches the outside world
+  goes through a `Mediator` trait the host implements. The
+  default `LinuxLike` from M3 becomes one of N mediators; a
+  `RestrictiveLinux` mediator default-denies everything not
+  explicitly granted.
+- **Capability auditing.** Each gate check logs through the M12
+  tracer hook. Plugin invocations produce an audit trail of
+  every capability touched.
+- **Compile-time capability declarations.** Plugins declare
+  required caps in their manifest (e.g. a TOML manifest
+  alongside the ELF). The host validates the declared caps
+  against the granted set at instantiation, failing fast.
+- **Migration path for existing tests.** The conformance suite
+  and bench fixtures opt into `Caps::permissive_legacy()` so
+  they continue to run. New code uses the restrictive default.
+
+**Success criteria:**
+
+- A plugin granted only `Cap::Mem` + `Cap::Cycles` cannot
+  open a file (returns `EPERM` from the mediator); the
+  capability denial logs through the tracer.
+- A plugin with `Cap::File { paths: ["/tmp/safe/*"] }` can open
+  files under that path but `EPERM`s on `/etc/passwd`.
+- The audit trail for a real plugin run shows every capability
+  touched, with timestamp + reason.
+- Migration: all existing `Runtime::instantiate` callers compile
+  unchanged (under `Caps::permissive_legacy()`); new callers can
+  use the builder to lock down.
+
+**Risks:**
+
+- The capability vocabulary will need iteration. Ship v0.1
+  conservatively; expect to re-cut at v0.2 once safeMCP feedback
+  arrives.
+- Path-pattern matching for files needs care — glob? regex?
+  prefix-only? Recommended: prefix + glob suffix; defer regex.
+- Performance: every gate check is a host-side syscall round-
+  trip. Hot syscall paths (read/write small buffers in tight
+  loops) need a fast-path where the capability is pre-validated
+  per-fd.
+
+---
+
+## M14 — PolkaVM-style restricted ELF + serverless cold-start
+
+**Goal:** spawn-many serverless-style workloads (plugin per
+agent action, ephemeral lifecycle) have ≤ 1 ms cold start. The
+mechanism: a pre-laid-out binary format that skips ELF parsing
+and predecoding at startup.
+
+**Deliverables:**
+
+- **`.risky` binary format.** A pre-laid-out blob containing:
+  - Pre-decoded `Instr` slot table (skip the M2 predecode pass).
+  - Memory layout descriptor (heap base, stack top, brk).
+  - Capability manifest (M13).
+  - Entry-point PC + initial register state.
+  - Optional pre-compiled JIT blocks (M11's OnDisk cache
+    format inlined).
+- **Format compiler.** `risky-compile <module.elf> > module.risky`
+  — runs the ELF loader once, predecodes everything, optionally
+  pre-JITs hot blocks, serializes.
+- **Format loader.** `Module::from_risky(bytes, &cfg)` skips the
+  ELF parser and predecoder. `mmap` the blob; the in-memory
+  layout matches the runtime data structures byte-for-byte (with
+  fixups for absolute pointers).
+- **Cold-start benchmark.** `serverless_cold_start` bench measures
+  `Module::from_risky → Runtime::instantiate → invoke → drop`.
+  Target: < 1 ms p99.
+- **Toolchain integration.** A `cargo-risky` subcommand for
+  building plugin ELFs and converting to `.risky` in one step.
+
+**Success criteria:**
+
+- A pre-compiled `.risky` plugin cold-starts (from disk to first
+  guest instruction retired) in < 1 ms on commodity hardware.
+- The `.risky` format is documented; downstream consumers can
+  produce it without the `risky-compile` tool if needed.
+- File size: pre-compiled `.risky` ≤ 1.5× the corresponding
+  stripped ELF (predecode + JIT blocks add bulk but not multiply
+  it).
+- Backward compat: `Module::from_elf` still works; `.risky` is
+  additive.
+
+**Risks:**
+
+- Format ossification — once shipped, breaking changes are
+  painful. Lock the format to v0.1 deliberately; reserve
+  version bytes for future bumps.
+- mmap fixups for absolute pointers are platform-specific. ASLR
+  on Linux means the JIT pool entries embedded in `.risky` must
+  either be position-independent or fixed-up at load.
+- PolkaVM has years of polish in this area; mirror their layout
+  decisions where possible rather than re-deriving.
+
+---
+
+## M15 — Real workloads: tiny JS + tiny Python
+
+**Goal:** two scripting-language plugins run end-to-end on risky,
+producing correct output. They serve as both validation and the
+canonical demo for the embedding API.
+
+**Deliverables:**
+
+- **Tiny JS runtime** (e.g. QuickJS or a hand-written ES5
+  subset). Compiled to RV64GC, runs under risky, can:
+  - Parse and evaluate ECMAScript expressions.
+  - Call into the host via the M12 `call` API (so the host
+    routes JS function calls to native handlers).
+  - Use M13 capabilities (file read for `require`, net for
+    `fetch`).
+- **Tiny Python runtime** (e.g. MicroPython). Same surface as
+  the JS runtime: parse, evaluate, host-callback.
+- **Plugin examples.** Three concrete safeMCP-style plugins
+  shipped in `examples/`:
+  - `examples/mcp-js-greet/` — JS plugin that takes a name,
+    returns a greeting. Demonstrates the most basic call path.
+  - `examples/mcp-py-fetch/` — Python plugin that fetches a URL
+    (via host-mediated net) and returns parsed JSON.
+  - `examples/mcp-cross-call/` — Plugin invokes a sub-plugin via
+    `Cap::Spawn` (validates the M13 spawn capability).
+- **Toolchain docs.** A `docs/embedding.md` that walks
+  step-by-step from `cargo new` to "plugin invoked by host"
+  using the JS plugin as the worked example.
+
+**Success criteria:**
+
+- The three example plugins build via `cargo build --target
+  riscv64gc-unknown-none-elf` (or appropriate musl target).
+- Each runs under risky with reproducible output; CI runs them
+  every commit.
+- The JS plugin's evaluation of a 100-LOC ES5 program produces
+  bit-identical output to running it under Node.js.
+- The Python plugin's evaluation of a 50-LOC MicroPython
+  program matches `micropython` standalone.
+
+**Risks:**
+
+- Tiny JS/Python runtimes are not trivial to port to bare RV64.
+  Plan for stdlib gaps surfacing → roll into M16.
+- Filesystem semantics in the runtimes need careful mediation
+  through M13 caps. Plugin authors will have opinions about
+  defaults.
+
+---
+
+## M16 — Linux syscall ABI completeness
+
+**Goal:** every syscall the M15 plugins reach is supported (or
+explicitly denied via M13 capabilities with a tracer log
+explaining why).
+
+**Deliverables:**
+
+- **Syscall coverage audit.** Run M15 plugins under
+  `LinuxLike` with `tracer=audit-syscalls`; produce a list of
+  every syscall they touch.
+- **Threading primitives.** `clone`/`futex`/`gettid` — needed
+  for any nontrivial runtime. The plugin's threading lives
+  inside the guest; risky-side just needs to provide a
+  thread-pool driver that respects `Cap::Cycles`.
+- **Signal model.** Minimal signal support: `SIGALRM` for
+  timer-based interrupts (powers `Cap::Cycles` enforcement),
+  `SIGSEGV` for guest-fault reporting. Other signals optional.
+- **Async I/O primitives.** `epoll`/`io_uring`-style polling
+  surfaces that let plugin runtimes block on multiple FDs
+  without occupying a host thread. Pairs with M12's async
+  Runtime.
+- **`/proc`-style virtual files.** Read-only metadata the plugin
+  may need: `/proc/self/maps` (for guest layout), `/proc/cpuinfo`,
+  `/dev/urandom` (gated by `Cap::Rng`).
+
+**Success criteria:**
+
+- M15 plugins run with zero "syscall returned ENOSYS" warnings
+  in the tracer.
+- A `syscalls.md` doc enumerates every supported syscall, its
+  mediator policy, and the M13 capability that gates it.
+- The audit-syscalls tracer is itself useful — third-party
+  embedders can use it to discover what their plugins need.
+
+**Risks:**
+
+- Linux syscall surface is enormous. Bound the scope: cover what
+  M15 needs, document the rest as "not supported."
+- Threading + signals + async I/O are deeply interdependent on
+  Linux. Resist the urge to implement them all simultaneously;
+  pick a minimal coherent slice (e.g., single-threaded plugin
+  with non-blocking I/O) first.
+
+---
+
+## M17 — SparsePages copy-on-write + many-instance scaling
+
+**Goal:** a host running 100s of plugin instances of the same
+module shares the unmodified-pages memory cost. Many-plugin
+scenarios (e.g. an agentic framework with one plugin per
+agent step) become cheap.
+
+**Deliverables:**
+
+- **COW between Runtime instances.** When `Runtime::instantiate`
+  copies an initial memory image into a new `SparsePages`
+  backend, the pages are reference-counted instead of cloned.
+  First write to a shared page triggers a copy (CoW).
+- **Snapshot/reset re-use.** The M3-era snapshot facility gets
+  extended: a snapshot can be the COW seed for many fresh
+  Runtimes. Restoring from snapshot is the page-share path.
+- **Page lifecycle accounting.** Track per-page (and per-pool)
+  refcounts, dirty bits, and identify the host that last wrote.
+  Diagnostic surface for `Module::stats()`.
+- **Concurrent JIT cache.** Multiple Runtime instances of the
+  same Module share the JIT cache (already true today via
+  `Arc<JitBlockCache>`); add explicit eviction policy when
+  many short-lived instances accumulate.
+
+**Success criteria:**
+
+- Instantiating 1000 Runtimes of the same 1 MiB Module costs
+  < 100 MiB host RAM (vs ~1 GiB without COW).
+- The COW write-fault path is < 10 µs per page (mmap+memcpy of
+  4 KiB on commodity hardware).
+- A `many_plugin` bench shows linear throughput scaling with
+  host CPU count up to ~100 concurrent plugins; saturation
+  beyond that bounded by I/O, not memory.
+
+**Risks:**
+
+- COW with the JIT cache is intricate — the JIT-emitted code
+  references guest memory by pointer; if that pointer can move
+  (CoW relocates the page), generated code breaks. Solution:
+  the inline page-walk fast path re-reads `jit_page_host` from
+  the arena pointer every access, so the page address can
+  change without invalidating compiled code. Verify this holds
+  under stress.
+- Snapshot restoration needs careful ordering: pages, then JIT
+  state, then capabilities, in that order.
+
+---
+
+## What's deliberately past M17
+
+Genuinely speculative items with no current driver:
+
+- **GPU offload** for FP-heavy plugins (CUDA / Metal). Niche.
+- **WebAssembly interop** (WASM module → risky guest, or vice
+  versa). Possible bridge but not on the safeMCP critical path.
+- **Distributed plugin execution** — running plugins on remote
+  hosts via a wire protocol. Same as above.
+- **Formal verification** of the JIT or interp. Worthwhile but
+  enormous; would consume a year+ of effort.
+
+## Status tracker
+
+Each milestone gets its own bench-results doc under `docs/bench/`
+following the M5-M10 pattern (`mN-*.md`), with before/after
+tables, the optimizations that landed, the bugs caught en route,
+and an explicit acknowledgment of any DESIGN-v1 perf-table delta.
