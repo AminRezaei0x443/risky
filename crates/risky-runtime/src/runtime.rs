@@ -34,6 +34,38 @@ pub enum RunMode {
     TestRunner { tohost_addr: u64 },
 }
 
+/// Which execution engine the high-level [`Runtime::run`] /
+/// [`Runtime::call`] paths use. Selected via
+/// [`RuntimeConfig::engine`] / [`RuntimeConfig::with_engine`].
+///
+/// The low-level `run_reference` / `run_fast` / `run_jit` methods
+/// remain available directly; `Engine` just picks the default for
+/// the ergonomic entry points.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Engine {
+    /// Reference interpreter — slowest, simplest, always available.
+    /// The conformance oracle.
+    Reference,
+    /// Predecoded fast interpreter — batched limit checks, no JIT.
+    /// Available on all targets.
+    Fast,
+    /// Baseline JIT — fastest. Falls back to the fast interpreter on
+    /// non-aarch64 targets (no JIT backend there yet).
+    Jit,
+}
+
+impl Engine {
+    /// The best engine available on the build target: `Jit` on
+    /// aarch64, `Fast` elsewhere.
+    #[must_use]
+    pub fn best() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        { Engine::Jit }
+        #[cfg(not(target_arch = "aarch64"))]
+        { Engine::Fast }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
     /// Total guest memory window. `[mem_base, mem_base + mem_size)`.
@@ -54,6 +86,10 @@ pub struct RuntimeConfig {
     /// HWCAP bits advertised via AT_HWCAP. Default: RV64IMAC.
     pub hwcap: u64,
     pub mode: RunMode,
+    /// Execution engine for the ergonomic [`Runtime::run`] /
+    /// [`Runtime::call`] entry points. Default: [`Engine::best`]
+    /// (Jit on aarch64, Fast elsewhere).
+    pub engine: Engine,
 }
 
 impl Default for RuntimeConfig {
@@ -72,7 +108,48 @@ impl Default for RuntimeConfig {
             envp: Vec::new(),
             hwcap: risky_elf::HWCAP_IMAC,
             mode: RunMode::Userspace,
+            engine: Engine::best(),
         }
+    }
+}
+
+impl RuntimeConfig {
+    /// Fluent setter for the execution engine. Chains off
+    /// [`RuntimeConfig::default`]:
+    /// `RuntimeConfig::default().with_engine(Engine::Fast)`.
+    #[must_use]
+    pub fn with_engine(mut self, engine: Engine) -> Self {
+        self.engine = engine;
+        self
+    }
+
+    /// Fluent setter for resource limits.
+    #[must_use]
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Fluent setter for guest argv (each element a byte string).
+    #[must_use]
+    pub fn with_argv(mut self, argv: Vec<Vec<u8>>) -> Self {
+        self.argv = argv;
+        self
+    }
+
+    /// Fluent setter for guest envp (`KEY=VAL` byte strings).
+    #[must_use]
+    pub fn with_envp(mut self, envp: Vec<Vec<u8>>) -> Self {
+        self.envp = envp;
+        self
+    }
+
+    /// Fluent setter for the guest memory window size (bytes).
+    #[must_use]
+    pub fn with_mem_size(mut self, mem_size: usize) -> Self {
+        self.mem_size = mem_size;
+        self.stack_top = mem_size as u64;
+        self
     }
 }
 
@@ -545,6 +622,53 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
             }
         }
     }
+
+    /// Shared first half of [`call`](Self::call): resolve `target` to a
+    /// PC, load up to 8 `u64` args into `a0..a7`, install
+    /// [`CALL_RETURN_SENTINEL`] in `ra`, and set the entry PC.
+    fn call_prepare(
+        &mut self,
+        module: &Module,
+        target: CallTarget<'_>,
+        args: &[u64],
+    ) -> Result<(), CallError> {
+        let pc = match target {
+            CallTarget::Addr(a) => a,
+            CallTarget::Symbol(name) => module
+                .symbol(name)
+                .ok_or_else(|| CallError::UnknownSymbol(name.to_string()))?,
+        };
+        // Argument registers a0..a7 = x10..x17.
+        for (i, &arg) in args.iter().take(8).enumerate() {
+            self.cpu.set_x(10 + i as u8, arg);
+        }
+        self.cpu.set_x(1, CALL_RETURN_SENTINEL); // ra
+        self.cpu.pc = pc;
+        Ok(())
+    }
+
+    /// Shared second half of [`call`](Self::call): map a [`RunOutcome`]
+    /// into a [`CallResult`]. A fault fetching from the sentinel address
+    /// means the guest `ret`-urned to us — the success case.
+    fn call_finish(&self, outcome: RunOutcome) -> CallResult {
+        match outcome {
+            RunOutcome::Trapped(Trap::InstructionFault { pc })
+                if pc == CALL_RETURN_SENTINEL =>
+            {
+                CallResult::Returned {
+                    a0: self.cpu.x(10),
+                    a1: self.cpu.x(11),
+                }
+            }
+            RunOutcome::Trapped(t) => CallResult::Trapped(t),
+            RunOutcome::Exited(c) => CallResult::Exited(c),
+            RunOutcome::LimitReached(s) => CallResult::LimitReached(s),
+            RunOutcome::TestSignal { raw } => CallResult::Trapped(Trap::IllegalInstruction {
+                pc: self.cpu.pc,
+                raw: raw as u32,
+            }),
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -754,6 +878,101 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
     }
 }
 
+/// Memory backends that expose a JIT entry point. Implemented for the
+/// two concrete backends on aarch64 so the engine-dispatching
+/// [`Runtime::run_engine`] / [`Runtime::call`] can stay generic over
+/// the backend while still reaching the backend-specific `run_jit`.
+///
+/// Sealed in practice: the only implementors are [`ContigArena`] and
+/// [`SparsePages`], both defined in this crate's dependency graph.
+#[cfg(target_arch = "aarch64")]
+pub trait JitBackend: LoaderMemory + Sized {
+    #[doc(hidden)]
+    fn run_jit_for<H: SyscallHandler>(rt: &mut Runtime<H, Self>) -> RunOutcome;
+}
+
+#[cfg(target_arch = "aarch64")]
+impl JitBackend for ContigArena {
+    fn run_jit_for<H: SyscallHandler>(rt: &mut Runtime<H, Self>) -> RunOutcome {
+        rt.run_jit()
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl JitBackend for SparsePages {
+    fn run_jit_for<H: SyscallHandler>(rt: &mut Runtime<H, Self>) -> RunOutcome {
+        rt.run_jit()
+    }
+}
+
+// Engine-selectable run + call. On aarch64 the backend must implement
+// `JitBackend` (true for both shipping backends) so `Engine::Jit` can
+// reach `run_jit`. The two impls are mutually exclusive by `cfg`, so
+// there is no overlap.
+#[cfg(target_arch = "aarch64")]
+impl<H: SyscallHandler, M: JitBackend> Runtime<H, M> {
+    /// Run using the engine selected by [`RuntimeConfig::engine`].
+    ///
+    /// `Reference` → [`run`](Self::run), `Fast` → [`run_fast`](Self::run_fast),
+    /// `Jit` → [`run_jit`](Self::run_jit). For one-off engine choice
+    /// without touching the config, call those methods directly.
+    pub fn run_engine(&mut self) -> RunOutcome {
+        match self.cfg.engine {
+            Engine::Reference => self.run(),
+            Engine::Fast => self.run_fast(),
+            Engine::Jit => M::run_jit_for(self),
+        }
+    }
+
+    /// Call a guest function and run it to completion under the
+    /// configured [`Engine`]. Resolves `target` to a PC, places up to 8
+    /// `u64` arguments in `a0..a7` (RISC-V calling convention), installs
+    /// [`CALL_RETURN_SENTINEL`] in `ra`, and runs until the guest
+    /// returns to the sentinel — at which point the fetch faults and we
+    /// report [`CallResult::Returned`].
+    ///
+    /// Works with any handler `H` and either memory backend `M`. Other
+    /// exits (exit syscall, trap, limit) surface as their own
+    /// `CallResult` variants.
+    pub fn call(
+        &mut self,
+        module: &Module,
+        target: CallTarget<'_>,
+        args: &[u64],
+    ) -> Result<CallResult, CallError> {
+        self.call_prepare(module, target, args)?;
+        let outcome = self.run_engine();
+        Ok(self.call_finish(outcome))
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
+    /// Run using the engine selected by [`RuntimeConfig::engine`].
+    /// `Engine::Jit` falls back to the fast interpreter on non-aarch64
+    /// targets (no JIT backend there yet).
+    pub fn run_engine(&mut self) -> RunOutcome {
+        match self.cfg.engine {
+            Engine::Reference => self.run(),
+            Engine::Fast | Engine::Jit => self.run_fast(),
+        }
+    }
+
+    /// Call a guest function and run it under the configured [`Engine`].
+    /// See the aarch64 variant for full semantics. `Engine::Jit` runs
+    /// via the fast interpreter here.
+    pub fn call(
+        &mut self,
+        module: &Module,
+        target: CallTarget<'_>,
+        args: &[u64],
+    ) -> Result<CallResult, CallError> {
+        self.call_prepare(module, target, args)?;
+        let outcome = self.run_engine();
+        Ok(self.call_finish(outcome))
+    }
+}
+
 impl Runtime<LinuxLike> {
     /// Default instantiation with the LinuxLike handler.
     pub fn instantiate(module: &Module, cfg: RuntimeConfig) -> Result<Self, RuntimeError> {
@@ -822,55 +1041,6 @@ impl Runtime<LinuxLike> {
         self.layout = snap.layout;
         self.syscalls.restore_from(&snap.syscalls);
         Ok(())
-    }
-
-    /// Call a guest function. Resolves `target` to a PC, places up to 8
-    /// `u64` arguments in `a0..a7` (per the RISC-V calling convention),
-    /// installs [`CALL_RETURN_SENTINEL`] in `ra`, jumps to the target,
-    /// and runs until the guest returns to the sentinel — at which point
-    /// the fetch from the sentinel address faults and we report
-    /// [`CallResult::Returned`].
-    ///
-    /// The Module's symbol table is consulted for [`CallTarget::Symbol`].
-    /// Other exits (exit syscall, trap, limit) surface as their own
-    /// `CallResult` variants.
-    pub fn call(
-        &mut self,
-        module: &Module,
-        target: CallTarget<'_>,
-        args: &[u64],
-    ) -> Result<CallResult, CallError> {
-        let pc = match target {
-            CallTarget::Addr(a) => a,
-            CallTarget::Symbol(name) => module
-                .symbol(name)
-                .ok_or_else(|| CallError::UnknownSymbol(name.to_string()))?,
-        };
-        // Argument registers a0..a7 = x10..x17.
-        for (i, &arg) in args.iter().take(8).enumerate() {
-            self.cpu.set_x(10 + i as u8, arg);
-        }
-        self.cpu.set_x(1, CALL_RETURN_SENTINEL); // ra
-        self.cpu.pc = pc;
-
-        let outcome = self.run();
-        Ok(match outcome {
-            RunOutcome::Trapped(Trap::InstructionFault { pc })
-                if pc == CALL_RETURN_SENTINEL =>
-            {
-                CallResult::Returned {
-                    a0: self.cpu.x(10),
-                    a1: self.cpu.x(11),
-                }
-            }
-            RunOutcome::Trapped(t) => CallResult::Trapped(t),
-            RunOutcome::Exited(c) => CallResult::Exited(c),
-            RunOutcome::LimitReached(s) => CallResult::LimitReached(s),
-            RunOutcome::TestSignal { raw } => CallResult::Trapped(Trap::IllegalInstruction {
-                pc: self.cpu.pc,
-                raw: raw as u32,
-            }),
-        })
     }
 }
 

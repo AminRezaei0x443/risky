@@ -8,6 +8,7 @@ members = [
     "crates/risky-runtime",
     "crates/risky-jit",
     "crates/risky-cli",
+    "examples/mcp-plugin",
 ]
 # Cross-compiled RV64 test fixtures live here; each is its own standalone
 # Cargo package with a different target. Don't pull them into the host

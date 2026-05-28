@@ -124,6 +124,29 @@ Rust projects can depend on. The first consumer is safeMCP
 plugins in an upstream agentic framework — so the surface
 prioritizes that use case.
 
+**Progress:**
+
+- **M12.1 — Call-via-JIT + config builder + plugin example (done).**
+  - `Engine` enum (`Reference`/`Fast`/`Jit`) + `RuntimeConfig.engine`
+    (default `Engine::best()`: Jit on aarch64, Fast elsewhere).
+  - `RuntimeConfig` fluent setters: `with_engine`, `with_limits`,
+    `with_argv`, `with_envp`, `with_mem_size`.
+  - `Runtime::run_engine()` dispatches on `cfg.engine`. `Runtime::call`
+    now routes through it (was hard-wired to the reference interp) and
+    is generic over handler `H` + backend `M` — previously
+    `LinuxLike`+`ContigArena` only. The aarch64 path reaches the
+    backend-specific `run_jit` via a sealed `JitBackend` trait
+    (impl'd for `ContigArena` + `SparsePages`); a `cfg`-gated
+    non-aarch64 impl falls back to the fast interpreter.
+  - `examples/mcp-plugin/`: load plugin ELF → parse `Module` once →
+    instantiate sandboxed `Runtime` → `call` exported symbols →
+    engine-agreement check + instruction-limit enforcement demo.
+  - `call_api` test gains an engine-matrix case asserting all three
+    engines return identical results.
+  - Still open for later M12 sub-steps: observability `Tracer` hooks,
+    async-friendly run loop, `Send`/`Sync` audit, `#[risky::call]`
+    ABI derivation, and the full `Runtime::builder()` chain.
+
 **Deliverables:**
 
 - **Async-friendly Runtime.** Today `Runtime::run()` blocks the

@@ -2,7 +2,7 @@
 //! or address, pass args via the RISC-V calling convention, recover the
 //! return value when the guest returns to the sentinel.
 
-use risky_runtime::{CallResult, CallTarget, Module, ModuleConfig, Runtime, RuntimeConfig};
+use risky_runtime::{CallResult, CallTarget, Engine, Module, ModuleConfig, Runtime, RuntimeConfig};
 use std::path::PathBuf;
 
 fn load_callable() -> Option<Module> {
@@ -56,6 +56,23 @@ fn call_unknown_symbol_returns_error() {
     let mut rt = Runtime::instantiate(&module, RuntimeConfig::default()).unwrap();
     let err = rt.call(&module, CallTarget::Symbol("nope"), &[]);
     assert!(err.is_err());
+}
+
+#[test]
+fn call_agrees_across_engines() {
+    // The ergonomic `call` path must produce identical results under
+    // every engine — the JIT (default on aarch64) must match the
+    // reference interpreter and the fast interpreter.
+    let Some(module) = load_callable() else { return };
+    for engine in [Engine::Reference, Engine::Fast, Engine::Jit] {
+        let cfg = RuntimeConfig::default().with_engine(engine);
+        let mut rt = Runtime::instantiate(&module, cfg).unwrap();
+        let r = rt.call(&module, CallTarget::Symbol("square"), &[9]).unwrap();
+        match r {
+            CallResult::Returned { a0, .. } => assert_eq!(a0, 81, "engine {engine:?}"),
+            other => panic!("engine {engine:?}: got {other:?}"),
+        }
+    }
 }
 
 #[test]
