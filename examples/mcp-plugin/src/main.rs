@@ -14,11 +14,6 @@
 //! ```text
 //! cargo run -p mcp-plugin-example -- [path/to/plugin.elf]
 //! ```
-//!
-//! The flow is the same one a real host would follow:
-//!   1. Parse the plugin once into a `Module` (the shared code cache).
-//!   2. Instantiate a `Runtime` per invocation with a sandbox profile.
-//!   3. `call` an exported symbol with arguments; inspect the result.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -26,8 +21,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use risky_runtime::{
-    CallResult, CallTarget, Engine, Limits, Module, ModuleConfig, Runtime, RuntimeConfig, Tracer,
+    Engine, Limits, Module, ModuleConfig, Runtime, RuntimeConfig, Tracer, TypedCallResult,
+    declare_calls,
 };
+
+// Declare the plugin's exported ABI on the host side. Each line
+// generates a type-safe wrapper that handles argument marshalling
+// and return-value unpacking; the symbol name is taken from the
+// function name. Add a line per export the plugin advertises.
+declare_calls! {
+    fn add_one(x: u64) -> u64;
+    fn square(x: u64) -> u64;
+}
 
 /// A `Tracer` that meters plugin activity — the kind of thing a host
 /// uses to bill compute or enforce policy. Counts JIT block compiles
@@ -83,44 +88,51 @@ fn main() -> ExitCode {
         .with_engine(Engine::best())
         .with_limits(Limits { instruction_limit: 10_000_000, ..Limits::default() });
 
-    // 4. Invoke exported handlers by symbol, as a host would dispatch a
-    //    tool call. One fresh runtime per call keeps invocations isolated.
-    invoke(&module, &sandbox, "add_one", &[41]);
-    invoke(&module, &sandbox, "square", &[9]);
+    // 4. Invoke exported handlers through the typed wrappers — no
+    //    `CallTarget::Symbol` strings, no manual argument packing.
+    {
+        let mut rt = Runtime::instantiate(&module, sandbox.clone()).unwrap();
+        report("add_one(41)", add_one(&mut rt, &module, 41));
+        report("square(9)", square(&mut rt, &module, 9));
+    }
 
-    // 5. Same plugin, but show that all engines agree — the JIT result
-    //    must match the reference interpreter bit-for-bit.
+    // 5. Engine-agreement check: every engine must produce identical
+    //    results. JIT (the default) must match the reference interp.
     println!("\nengine agreement check (square 12 -> expect 144):");
     for engine in [Engine::Reference, Engine::Fast, Engine::Jit] {
         let cfg = sandbox.clone().with_engine(engine);
-        invoke(&module, &cfg, "square", &[12]);
+        let mut rt = Runtime::instantiate(&module, cfg).unwrap();
+        report(&format!("[{engine:?}] square(12)"), square(&mut rt, &module, 12));
     }
 
-    // 6. Enforcement: a tiny budget against a large workload trips the
-    //    limit instead of running to completion. `square` loops `n`
-    //    times, so n=1_000_000 needs more than 1_000 instructions.
+    // 6. Enforcement: a tiny budget against a large workload trips
+    //    the limit instead of running to completion. The typed
+    //    wrapper surfaces this as `TypedCallResult::LimitReached`.
     println!("\nresource-limit enforcement (square 1_000_000, budget 1_000 insns):");
-    let tight = sandbox.clone().with_limits(Limits {
-        instruction_limit: 1_000,
-        ..Limits::default()
-    });
-    invoke(&module, &tight, "square", &[1_000_000]);
+    let tight = sandbox
+        .clone()
+        .with_limits(Limits { instruction_limit: 1_000, ..Limits::default() });
+    let mut rt = Runtime::instantiate(&module, tight).unwrap();
+    report("square(1_000_000)", square(&mut rt, &module, 1_000_000));
 
-    // 7. Observability: attach a metering tracer and read back how much
-    //    work an invocation cost. A host uses this to bill compute or
-    //    audit the capability surface a plugin touches.
+    // 7. Observability: attach a metering tracer and read back how
+    //    much work an invocation cost. Used in production hosts to
+    //    bill compute or audit the capability surface a plugin
+    //    touches.
     //
-    //    Note: JIT blocks are cached at the Module level, so we parse a
-    //    fresh Module here — a brand-new plugin instance with a cold
-    //    cache — to observe the cold-start compiles. Reusing `module`
-    //    above would report 0 compiles since its cache is already warm.
+    //    Note: JIT blocks are cached at the Module level, so we parse
+    //    a fresh Module here — a brand-new plugin instance with a
+    //    cold cache — to observe the cold-start compiles. Reusing
+    //    `module` above would report 0 compiles since its cache is
+    //    already warm.
     println!("\nmetering via Tracer (fresh instance, square 20):");
     if let Ok(fresh_bytes) = std::fs::read(&plugin_path)
         && let Ok(fresh) = Module::from_elf(fresh_bytes, &ModuleConfig::new())
     {
         let meter = Arc::new(Metering::default());
         let metered = sandbox.clone().with_tracer(meter.clone());
-        invoke(&fresh, &metered, "square", &[20]);
+        let mut rt = Runtime::instantiate(&fresh, metered).unwrap();
+        report("square(20)", square(&mut rt, &fresh, 20));
         println!(
             "  blocks compiled: {}, syscalls: {}",
             meter.compiles.load(Ordering::Relaxed),
@@ -131,31 +143,16 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Instantiate a fresh sandboxed runtime and call one exported symbol.
-fn invoke(module: &Module, cfg: &RuntimeConfig, symbol: &str, args: &[u64]) {
-    let mut rt = match Runtime::instantiate(module, cfg.clone()) {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("  instantiate failed: {e}");
-            return;
+/// Pretty-print a typed-call outcome.
+fn report(label: &str, r: Result<TypedCallResult<u64>, risky_runtime::CallError>) {
+    match r {
+        Ok(TypedCallResult::Returned(v)) => println!("  {label} = {v}"),
+        Ok(TypedCallResult::LimitReached(which)) => {
+            println!("  {label} -> limit reached: {which}");
         }
-    };
-    match rt.call(module, CallTarget::Symbol(symbol), args) {
-        Ok(CallResult::Returned { a0, .. }) => {
-            println!("  [{:?}] {symbol}({args:?}) = {a0}", cfg.engine);
-        }
-        Ok(CallResult::LimitReached(which)) => {
-            println!("  [{:?}] {symbol}({args:?}) -> limit reached: {which}", cfg.engine);
-        }
-        Ok(CallResult::Exited(code)) => {
-            println!("  [{:?}] {symbol}({args:?}) -> guest exited with {code}", cfg.engine);
-        }
-        Ok(CallResult::Trapped(t)) => {
-            println!("  [{:?}] {symbol}({args:?}) -> trap: {t:?}", cfg.engine);
-        }
-        Err(e) => {
-            println!("  [{:?}] {symbol}: {e}", cfg.engine);
-        }
+        Ok(TypedCallResult::Exited(c)) => println!("  {label} -> guest exited with {c}"),
+        Ok(TypedCallResult::Trapped(t)) => println!("  {label} -> trap: {t:?}"),
+        Err(e) => println!("  {label} -> error: {e}"),
     }
 }
 

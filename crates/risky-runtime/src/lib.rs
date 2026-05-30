@@ -33,6 +33,7 @@ mod limits;
 mod module;
 mod runtime;
 mod tracer;
+mod typed;
 
 #[cfg(feature = "experimental-async")]
 pub use async_run::Slice;
@@ -43,6 +44,66 @@ pub use runtime::{
     RunOutcome, Runtime, RuntimeConfig, Snapshot,
 };
 pub use tracer::Tracer;
+pub use typed::{ArgBuf, HostArgs, HostInt, TypedCallResult};
+
+/// Declare typed wrappers around guest function exports.
+///
+/// Each declaration generates a `fn` that takes a `&mut Runtime` and
+/// a `&Module`, calls the guest symbol with the named arguments, and
+/// returns a [`TypedCallResult`] of the declared return type
+/// (defaulting to `()`). Argument and return types must implement
+/// [`HostInt`].
+///
+/// # Example
+///
+/// ```ignore
+/// risky_runtime::declare_calls! {
+///     fn add_one(x: u64) -> u64;
+///     fn square(x: u64) -> u64;
+///     pub fn classify(input: i32) -> bool;
+/// }
+/// ```
+///
+/// The generated wrappers target the default
+/// `Runtime<LinuxLike, ContigArena>`. For other handler/backend
+/// combinations, call [`Runtime::typed_call`] directly.
+#[macro_export]
+macro_rules! declare_calls {
+    (
+        $(
+            $(#[$attr:meta])*
+            $vis:vis fn $name:ident (
+                $( $arg:ident : $arg_ty:ty ),* $(,)?
+            ) $( -> $ret:ty )? ;
+        )*
+    ) => {
+        $(
+            $(#[$attr])*
+            $vis fn $name(
+                rt: &mut $crate::Runtime,
+                module: &$crate::Module,
+                $( $arg: $arg_ty, )*
+            ) -> ::core::result::Result<
+                $crate::TypedCallResult<$crate::__decl_calls_ret_ty!($($ret)?)>,
+                $crate::CallError,
+            > {
+                $crate::Runtime::typed_call(
+                    rt,
+                    module,
+                    ::core::stringify!($name),
+                    ( $( $arg, )* ),
+                )
+            }
+        )*
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __decl_calls_ret_ty {
+    () => { () };
+    ($t:ty) => { $t };
+}
 pub use risky_core::{ExitReason, Trap};
 pub use risky_syscall::{LinuxLike, SyscallHandler};
 

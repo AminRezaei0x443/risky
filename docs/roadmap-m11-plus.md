@@ -245,12 +245,48 @@ prioritizes that use case.
     between `run_slice` calls. Making the built-in limits
     cumulative-correct is the follow-up.
 
-  Still open for later M12 sub-steps: `#[risky::call]` ABI
-  derivation, stable-surface `cargo doc` pass, and the full
-  `Runtime::builder()` chain. Plus the M12.2-banked items
-  (syscall-args enrichment, halt return, const-generic tracer,
-  debug/breakpoint surface) and the M12.4-banked cumulative-
-  limits gap.
+- **M12.5 — Typed call API + `declare_calls!` macro (done).**
+  - `HostInt` trait covers `u8`/`u16`/`u32`/`u64`, `i8`/`i16`/`i32`/
+    `i64`, `usize`/`isize`, `bool`, and `()`. Matches RV64
+    sign/zero-extension rules for sub-XLEN args.
+  - `HostArgs` tuple trait for arities 0–8 (the register-only fast
+    path; pass more by reaching for `Runtime::call` directly).
+  - `TypedCallResult<T>` mirrors `CallResult` with a typed
+    `Returned(T)` variant; non-return outcomes (Exited, Trapped,
+    LimitReached) propagate unchanged so the caller still sees
+    them.
+  - `Runtime::typed_call(module, name, args)` does the marshalling
+    + symbol lookup + result mapping. Generic over backend +
+    handler via the same cfg-split as `call`.
+  - `declare_calls!` macro (declarative, zero deps) generates one
+    typed wrapper per declared signature. Accepts visibility,
+    attributes, and the default `()` return. Generated wrappers
+    target the default `Runtime<LinuxLike, ContigArena>`; users on
+    other handler/backend combos call `typed_call` directly.
+  - Floats deliberately omitted (RV64F/D values use `fa0..fa7`,
+    not the integer arg registers, and the existing `call` surface
+    doesn't stage them).
+  - `tests/typed.rs` (6 tests): basic u64 wrappers; void return;
+    cross-type returns including `bool`/`i32`; unknown symbol →
+    `Err(CallError::UnknownSymbol)`; limit-trip surfaces as
+    `TypedCallResult::LimitReached`; `HostInt` sign/zero extension
+    behavior; macro accepts `pub` + attrs + arity 0/3.
+  - `examples/mcp-plugin/`: rewritten to lead with
+    `declare_calls!`. The host-side ABI is now declarative;
+    `add_one`/`square` are called as ordinary Rust fns (with
+    `&mut Runtime` + `&Module` as the first two args).
+  - **Banked** (per the macro_rules!-vs-proc-macro tradeoff):
+    `#[risky::call]` attribute proc-macro is a small follow-up if
+    the syntax pressure ever justifies the extra
+    `risky-runtime-macros` crate + syn/quote deps. The substance
+    (`typed_call` + `declare_calls!`) is already shipped, so the
+    proc-macro shim would be ~50 lines of token rewriting.
+
+  Still open for later M12 sub-steps: stable-surface
+  `cargo doc` pass and the full `Runtime::builder()` chain. Plus
+  the M12.2-banked items (syscall-args enrichment, halt return,
+  const-generic tracer, debug/breakpoint surface), the M12.4-banked
+  cumulative-limits gap, and the M12.5-banked proc-macro shim.
 
 **Deliverables:**
 
