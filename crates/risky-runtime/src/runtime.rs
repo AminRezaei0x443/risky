@@ -2,6 +2,7 @@
 
 use crate::limits::{LimitState, Limits};
 use crate::module::Module;
+use crate::tracer::Tracer;
 use risky_core::{
     Cpu64, ExitReason, GuestMemory, LoaderMemory, Perm, Predecoded, StepOutcome, Trap, step,
     step_with_instr,
@@ -66,7 +67,7 @@ impl Engine {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RuntimeConfig {
     /// Total guest memory window. `[mem_base, mem_base + mem_size)`.
     pub mem_base: u64,
@@ -90,6 +91,28 @@ pub struct RuntimeConfig {
     /// [`Runtime::call`] entry points. Default: [`Engine::best`]
     /// (Jit on aarch64, Fast elsewhere).
     pub engine: Engine,
+    /// Optional observability sink. `None` (default) means no tracing
+    /// overhead. Set via [`RuntimeConfig::with_tracer`].
+    pub tracer: Option<Arc<dyn Tracer>>,
+}
+
+impl std::fmt::Debug for RuntimeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimeConfig")
+            .field("mem_base", &self.mem_base)
+            .field("mem_size", &self.mem_size)
+            .field("limits", &self.limits)
+            .field("stack_top", &self.stack_top)
+            .field("stack_size", &self.stack_size)
+            .field("linux_stack", &self.linux_stack)
+            .field("argv", &self.argv)
+            .field("envp", &self.envp)
+            .field("hwcap", &self.hwcap)
+            .field("mode", &self.mode)
+            .field("engine", &self.engine)
+            .field("tracer", &self.tracer.as_ref().map(|_| "<tracer>"))
+            .finish()
+    }
 }
 
 impl Default for RuntimeConfig {
@@ -109,6 +132,7 @@ impl Default for RuntimeConfig {
             hwcap: risky_elf::HWCAP_IMAC,
             mode: RunMode::Userspace,
             engine: Engine::best(),
+            tracer: None,
         }
     }
 }
@@ -120,6 +144,13 @@ impl RuntimeConfig {
     #[must_use]
     pub fn with_engine(mut self, engine: Engine) -> Self {
         self.engine = engine;
+        self
+    }
+
+    /// Fluent setter for an observability [`Tracer`]. Off by default.
+    #[must_use]
+    pub fn with_tracer(mut self, tracer: Arc<dyn Tracer>) -> Self {
+        self.tracer = Some(tracer);
         self
     }
 
@@ -440,6 +471,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
             RunMode::Userspace => {
                 state.syscalls += 1;
                 let (nr, args) = extract_args(&self.cpu);
+                self.trace_syscall(nr);
                 let ctx = SyscallContext {
                     cpu: &mut self.cpu,
                     mem: &mut self.mem,
@@ -458,6 +490,22 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                     }
                 }
             }
+        }
+    }
+
+    /// Fire the tracer's `on_limit` hook, if a tracer is attached.
+    #[inline]
+    fn trace_limit(&self, which: &str) {
+        if let Some(t) = &self.cfg.tracer {
+            t.on_limit(which);
+        }
+    }
+
+    /// Fire the tracer's `on_syscall` hook, if a tracer is attached.
+    #[inline]
+    fn trace_syscall(&self, nr: u64) {
+        if let Some(t) = &self.cfg.tracer {
+            t.on_syscall(nr);
         }
     }
 
@@ -481,6 +529,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
         loop {
             if let Some(name) = state.check(&self.cfg.limits) {
                 self.cpu.instret = state.retired;
+                self.trace_limit(name);
                 return RunOutcome::LimitReached(name);
             }
             if has_tohost
@@ -532,6 +581,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                         RunMode::Userspace => {
                             state.syscalls += 1;
                             let (nr, args) = extract_args(&self.cpu);
+                            self.trace_syscall(nr);
                             let ctx = SyscallContext {
                                 cpu: &mut self.cpu,
                                 mem: &mut self.mem,
@@ -565,6 +615,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
         loop {
             if let Some(name) = state.check(&self.cfg.limits) {
                 self.cpu.instret = state.retired;
+                self.trace_limit(name);
                 return RunOutcome::LimitReached(name);
             }
             match step(&mut self.cpu, &mut self.mem) {
@@ -596,6 +647,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                         RunMode::Userspace => {
                             state.syscalls += 1;
                             let (nr, args) = extract_args(&self.cpu);
+                            self.trace_syscall(nr);
                             let ctx = SyscallContext {
                                 cpu: &mut self.cpu,
                                 mem: &mut self.mem,
@@ -690,6 +742,7 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
         loop {
             if let Some(name) = state.check(&self.cfg.limits) {
                 self.cpu.instret = state.retired;
+                self.trace_limit(name);
                 return RunOutcome::LimitReached(name);
             }
             if let Some(addr) = self.tohost_addr
@@ -747,19 +800,27 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
     /// the per-Runtime mirror (one HashMap lookup, no Arc deref).
     /// Cold path: shared `jit_cache` (RwLock + compile + Arc insert).
     fn dispatch_jit(&mut self, pre: &Predecoded, pc: u64) -> Option<u64> {
-        let fn_ptr = match self.jit_local.entry(pc) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut().as_ref()?.fn_ptr,
+        let (fn_ptr, hit) = match self.jit_local.entry(pc) {
+            std::collections::hash_map::Entry::Occupied(e) => (e.into_mut().as_ref()?.fn_ptr, true),
             std::collections::hash_map::Entry::Vacant(slot) => {
                 let local = self
                     .jit_cache
-                    .get_or_compile(pre, pc, risky_jit::BackendKind::ContigArena)
+                    .get_or_compile(
+                        pre,
+                        pc,
+                        risky_jit::BackendKind::ContigArena,
+                        self.cfg.tracer.as_deref(),
+                    )
                     .map(|arc| JitLocalEntry {
                         fn_ptr: arc.entry,
                         keepalive: arc,
                     });
-                slot.insert(local).as_ref()?.fn_ptr
+                (slot.insert(local).as_ref()?.fn_ptr, false)
             }
         };
+        if let Some(t) = &self.cfg.tracer {
+            t.on_jit_dispatch(pc, hit);
+        }
         // Refill the IBC bucket for this `pc` so a subsequent JALR
         // miss to this same target finds the entry inline. The hash
         // is identical to what the JIT emits: `pc & (IBC_SIZE - 1)`.
@@ -798,6 +859,7 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
         loop {
             if let Some(name) = state.check(&self.cfg.limits) {
                 self.cpu.instret = state.retired;
+                self.trace_limit(name);
                 return RunOutcome::LimitReached(name);
             }
             if let Some(addr) = self.tohost_addr
@@ -848,19 +910,27 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
     }
 
     fn dispatch_jit_sparse(&mut self, pre: &Predecoded, pc: u64) -> Option<u64> {
-        let fn_ptr = match self.jit_local.entry(pc) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut().as_ref()?.fn_ptr,
+        let (fn_ptr, hit) = match self.jit_local.entry(pc) {
+            std::collections::hash_map::Entry::Occupied(e) => (e.into_mut().as_ref()?.fn_ptr, true),
             std::collections::hash_map::Entry::Vacant(slot) => {
                 let local = self
                     .jit_cache
-                    .get_or_compile(pre, pc, risky_jit::BackendKind::SparsePages)
+                    .get_or_compile(
+                        pre,
+                        pc,
+                        risky_jit::BackendKind::SparsePages,
+                        self.cfg.tracer.as_deref(),
+                    )
                     .map(|arc| JitLocalEntry {
                         fn_ptr: arc.entry,
                         keepalive: arc,
                     });
-                slot.insert(local).as_ref()?.fn_ptr
+                (slot.insert(local).as_ref()?.fn_ptr, false)
             }
         };
+        if let Some(t) = &self.cfg.tracer {
+            t.on_jit_dispatch(pc, hit);
+        }
         let bucket = (pc as usize) & (risky_core::cpu::IBC_SIZE - 1);
         self.cpu.ibc[bucket] = risky_core::cpu::IbcEntry {
             target_pc: pc,

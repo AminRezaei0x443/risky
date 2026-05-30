@@ -22,10 +22,30 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use risky_runtime::{
-    CallResult, CallTarget, Engine, Limits, Module, ModuleConfig, Runtime, RuntimeConfig,
+    CallResult, CallTarget, Engine, Limits, Module, ModuleConfig, Runtime, RuntimeConfig, Tracer,
 };
+
+/// A `Tracer` that meters plugin activity — the kind of thing a host
+/// uses to bill compute or enforce policy. Counts JIT block compiles
+/// (cold-start work) and syscalls (capability surface).
+#[derive(Default)]
+struct Metering {
+    compiles: AtomicU64,
+    syscalls: AtomicU64,
+}
+
+impl Tracer for Metering {
+    fn on_block_compile(&self, _pc: u64, _ops: usize) {
+        self.compiles.fetch_add(1, Ordering::Relaxed);
+    }
+    fn on_syscall(&self, _nr: u64) {
+        self.syscalls.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 fn main() -> ExitCode {
     // 1. Locate the plugin. Default to the in-repo fixture so the
@@ -85,6 +105,28 @@ fn main() -> ExitCode {
         ..Limits::default()
     });
     invoke(&module, &tight, "square", &[1_000_000]);
+
+    // 7. Observability: attach a metering tracer and read back how much
+    //    work an invocation cost. A host uses this to bill compute or
+    //    audit the capability surface a plugin touches.
+    //
+    //    Note: JIT blocks are cached at the Module level, so we parse a
+    //    fresh Module here — a brand-new plugin instance with a cold
+    //    cache — to observe the cold-start compiles. Reusing `module`
+    //    above would report 0 compiles since its cache is already warm.
+    println!("\nmetering via Tracer (fresh instance, square 20):");
+    if let Ok(fresh_bytes) = std::fs::read(&plugin_path)
+        && let Ok(fresh) = Module::from_elf(fresh_bytes, &ModuleConfig::new())
+    {
+        let meter = Arc::new(Metering::default());
+        let metered = sandbox.clone().with_tracer(meter.clone());
+        invoke(&fresh, &metered, "square", &[20]);
+        println!(
+            "  blocks compiled: {}, syscalls: {}",
+            meter.compiles.load(Ordering::Relaxed),
+            meter.syscalls.load(Ordering::Relaxed),
+        );
+    }
 
     ExitCode::SUCCESS
 }

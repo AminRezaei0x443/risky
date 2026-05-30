@@ -14,6 +14,7 @@
       <sourceFolder url="file://$MODULE_DIR$/crates/risky-runtime/tests" isTestSource="true" />
       <sourceFolder url="file://$MODULE_DIR$/crates/risky-syscall/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/risky-syscall/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/examples/mcp-plugin/src" isTestSource="false" />
       <excludeFolder url="file://$MODULE_DIR$/crates/risky-runtime/target" />
       <excludeFolder url="file://$MODULE_DIR$/target" />
     </content>

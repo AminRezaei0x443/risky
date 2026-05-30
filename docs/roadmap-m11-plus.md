@@ -143,9 +143,75 @@ prioritizes that use case.
     engine-agreement check + instruction-limit enforcement demo.
   - `call_api` test gains an engine-matrix case asserting all three
     engines return identical results.
-  - Still open for later M12 sub-steps: observability `Tracer` hooks,
-    async-friendly run loop, `Send`/`Sync` audit, `#[risky::call]`
-    ABI derivation, and the full `Runtime::builder()` chain.
+
+- **M12.2 — Observability hooks (done).**
+  - `Tracer` trait (`crate::tracer`) with no-op-default methods:
+    `on_block_compile(pc, ops)`, `on_jit_dispatch(pc, hit)`,
+    `on_syscall(nr)`, `on_limit(which)`. `Send + Sync` so one tracer
+    can serve many instances of a `Module`.
+  - `RuntimeConfig.tracer: Option<Arc<dyn Tracer>>` (off by default) +
+    `with_tracer` fluent setter; manual `Debug` on `RuntimeConfig`
+    since `dyn Tracer` isn't `Debug`.
+  - Wired into all engines: `on_limit` at every limit-check site
+    (`run`/`run_fast`/`run_jit`×2), `on_syscall` at both inline
+    syscall dispatch sites + `handle_ecall`, `on_jit_dispatch` in
+    both `dispatch_jit` flavors, `on_block_compile` from
+    `JitBlockCache::get_or_compile` (fires on installed blocks; a
+    compile-race loser returns early without firing). When no tracer
+    is attached the cost is one `Option` branch per event site.
+  - `tests/tracer.rs`: a recording tracer asserts compile/dispatch
+    (aarch64), limit-trip, syscall, and no-tracer-by-default.
+  - The `mcp-plugin` example gains a `Metering` tracer section
+    counting cold-start block compiles + syscalls (fresh Module so
+    the cache is cold) — the safeMCP billing/audit use case.
+  - **Banked from competitor survey** (polkavm, ckb-vm, libriscv,
+    RVVM, rv8). The four gaps to revisit, in priority order:
+    1. **Syscall args in the hook** — change `on_syscall(nr)` to
+       `on_syscall(nr, &args)` so the capability layer (M13) can
+       audit/deny by argument, not just opcode. `extract_args`
+       already runs before the fire site; this is mechanical.
+    2. **Halt return on hooks** — let a tracer/capability gate
+       request the run to abort. CKB-VM's `Debugger::ebreak`
+       returns `Result`; libriscv handlers call `machine.stop()`.
+       Required to merge tracer + capabilities cleanly; design
+       together with M13.
+    3. **Zero-cost disabled path via const-generic tracer** —
+       polkavm's pattern: `Simulator<…, T: Tracer = ()>` with a
+       `const SHOULD_CALL_ON_EVENT: bool`; `impl Tracer for ()`
+       sets it to `false` so monomorphization elides every call
+       site. Only worth it if we add per-instruction events;
+       defer unless profiling shows the `Option<Arc>` branch
+       moves the needle.
+    4. **Debug / breakpoint surface** — every mature peer has
+       one (libriscv `DebugMachine` + GDB RSP, CKB-VM `ebreak`,
+       RVVM gdbstub). Stand-alone M12.x or M13 sibling.
+
+- **M12.3 — Send/Sync audit + multi-instance stress (done).**
+  Pinned the threading contract:
+  - `Module: Send + Sync`. The Arc'd ELF bytes, predecoded slots,
+    and JIT block cache are all already shareable; a clone of a
+    `Module` observes the **same** JIT cache.
+  - `Runtime: Send` but not `Sync` — execution mutates CPU + memory
+    in place, so one runtime is thread-affine; spawn one per
+    thread to parallelize guests.
+  - `RuntimeConfig`, `Limits`, `CancelToken`, `Snapshot`,
+    `RunOutcome`, and `Tracer` all `Send + Sync`.
+  - `tests/send_sync.rs` — static `assert_send` / `assert_send_sync`
+    compile-time checks; if a refactor ever weakens a bound this
+    file stops compiling.
+  - `tests/multi_instance.rs` — pre-warm the cache, then 8 worker
+    threads × 64 calls each sustain the workload through their own
+    runtimes from one shared `Arc<Module>`. Verified via a
+    `CompileCounter` tracer that workers pay **zero** cold-start
+    compiles (the shared cache is genuinely reused), and that
+    `Module::clone` shares the JIT cache rather than starting
+    fresh.
+  - Threading model documented in the `risky-runtime` crate-level
+    docstring.
+
+  Still open for later M12 sub-steps: async-friendly run loop,
+  `#[risky::call]` ABI derivation, stable-surface `cargo doc`
+  pass, and the full `Runtime::builder()` chain.
 
 **Deliverables:**
 

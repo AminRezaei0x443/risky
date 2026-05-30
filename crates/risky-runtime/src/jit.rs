@@ -156,6 +156,7 @@ impl JitBlockCache {
         predecoded: &Predecoded,
         pc: u64,
         backend: risky_jit::BackendKind,
+        tracer: Option<&dyn crate::Tracer>,
     ) -> Option<Arc<JitEntry>> {
         // Fast path: read lock + lookup.
         if let Some(slot) = self.state.read().expect("jit cache poisoned").blocks.get(&pc) {
@@ -194,6 +195,13 @@ impl JitBlockCache {
             }
         }
         state.blocks.insert(pc, entry.clone());
+        // Fire the compile hook for the entry we just installed. Note:
+        // in a compile race the losing thread returns early above
+        // (without firing), so this reports blocks actually installed
+        // rather than every codegen invocation.
+        if let (Some(t), Some(e)) = (tracer, &entry) {
+            t.on_block_compile(pc, e.instr_count as usize);
+        }
         entry
     }
 }
