@@ -209,9 +209,48 @@ prioritizes that use case.
   - Threading model documented in the `risky-runtime` crate-level
     docstring.
 
-  Still open for later M12 sub-steps: async-friendly run loop,
-  `#[risky::call]` ABI derivation, stable-surface `cargo doc`
-  pass, and the full `Runtime::builder()` chain.
+- **M12.4 — Async-friendly run loop (landed, experimental).**
+  Gated behind the `experimental-async` Cargo feature on
+  `risky-runtime`; off by default. Public surface (`Slice`,
+  `run_slice`, `run_async`, `call_async`) is **not yet stable** and
+  may change before it graduates — see the gap notes below.
+  Runtime-agnostic cooperative slicing — no tokio (or any)
+  async-runtime dependency.
+  - `Slice` enum: `BudgetExhausted | Done(RunOutcome)`.
+  - `Runtime::run_slice(budget) -> Slice` — synchronous primitive.
+    Temporarily replaces `Limits.instruction_limit` with
+    `min(saved, budget)` for the slice; restores on exit.
+    Distinguishes "slice cap tripped" (BudgetExhausted) from "user's
+    tighter cap tripped" (Done(LimitReached)) so the async loop
+    stops resuming when the user's limit binds.
+  - `Runtime::run_async(slice_budget).await` — `async fn` that loops
+    `run_slice` and yields via a tiny in-crate `YieldNow` future
+    (Pending → wake_by_ref → Ready). Identical shape to
+    `tokio::task::yield_now`, zero deps.
+  - `Runtime::call_async(module, target, args, slice_budget).await`
+    mirrors `call`'s shape: the safeMCP plugin invocation path with
+    cooperative yielding.
+  - `tests/async_run.rs` (6 tests): slice resumes + makes progress
+    against the `_start` infinite loop; zero-budget no-op;
+    user-instruction-limit surfaces as Done; `call_async` matches
+    `call` bit-for-bit; engine-matrix agreement for the async path;
+    two runtimes multiplex on one thread via a hand-rolled
+    round-robin poll loop (no `futures` dep — uses `std::pin::pin!`
+    + `Waker::noop`).
+  - Known limit-semantics gap (documented + tracked as M12 follow-
+    up): `instruction_limit` and `wall_deadline` are interpreted
+    per-call by the run loops, so they don't carry across slices.
+    For cumulative bounds across an async run, use `CancelToken`
+    (whose state lives outside `LimitState`) or check externally
+    between `run_slice` calls. Making the built-in limits
+    cumulative-correct is the follow-up.
+
+  Still open for later M12 sub-steps: `#[risky::call]` ABI
+  derivation, stable-surface `cargo doc` pass, and the full
+  `Runtime::builder()` chain. Plus the M12.2-banked items
+  (syscall-args enrichment, halt return, const-generic tracer,
+  debug/breakpoint surface) and the M12.4-banked cumulative-
+  limits gap.
 
 **Deliverables:**
 

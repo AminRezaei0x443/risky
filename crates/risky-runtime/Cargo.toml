@@ -10,6 +10,14 @@ description = "Module, Runtime, builder, limits, snapshots."
 [lints]
 workspace = true
 
+[features]
+default = []
+# Cooperative slicing + Future-based `run_async` / `call_async`.
+# Experimental: limit semantics across slices are not yet
+# cumulative-correct, and the public surface may change before it
+# stabilizes. See `crates/risky-runtime/src/async_run.rs`.
+experimental-async = []
+
 [dependencies]
 risky-core.workspace = true
 risky-memory.workspace = true

@@ -188,7 +188,7 @@ pub struct Runtime<H: SyscallHandler = LinuxLike, M: LoaderMemory = ContigArena>
     cpu: Cpu64,
     mem: M,
     pub syscalls: H,
-    cfg: RuntimeConfig,
+    pub(crate) cfg: RuntimeConfig,
     tohost_addr: Option<u64>,
     /// Heap region layout for the LinuxLike handler. Computed once at load.
     pub layout: HeapLayout,
@@ -678,7 +678,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     /// Shared first half of [`call`](Self::call): resolve `target` to a
     /// PC, load up to 8 `u64` args into `a0..a7`, install
     /// [`CALL_RETURN_SENTINEL`] in `ra`, and set the entry PC.
-    fn call_prepare(
+    pub(crate) fn call_prepare(
         &mut self,
         module: &Module,
         target: CallTarget<'_>,
@@ -702,7 +702,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     /// Shared second half of [`call`](Self::call): map a [`RunOutcome`]
     /// into a [`CallResult`]. A fault fetching from the sentinel address
     /// means the guest `ret`-urned to us — the success case.
-    fn call_finish(&self, outcome: RunOutcome) -> CallResult {
+    pub(crate) fn call_finish(&self, outcome: RunOutcome) -> CallResult {
         match outcome {
             RunOutcome::Trapped(Trap::InstructionFault { pc })
                 if pc == CALL_RETURN_SENTINEL =>

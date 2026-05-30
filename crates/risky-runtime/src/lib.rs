@@ -25,6 +25,8 @@
 //! `tests/multi_instance.rs` stress test exercises the shared JIT
 //! cache from multiple threads.
 
+#[cfg(feature = "experimental-async")]
+mod async_run;
 #[cfg(target_arch = "aarch64")]
 mod jit;
 mod limits;
@@ -32,6 +34,8 @@ mod module;
 mod runtime;
 mod tracer;
 
+#[cfg(feature = "experimental-async")]
+pub use async_run::Slice;
 pub use limits::{CancelToken, LimitState, Limits};
 pub use module::{Module, ModuleConfig};
 pub use runtime::{
