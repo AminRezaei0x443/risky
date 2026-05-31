@@ -282,51 +282,76 @@ prioritizes that use case.
     (`typed_call` + `declare_calls!`) is already shipped, so the
     proc-macro shim would be ~50 lines of token rewriting.
 
+- **M12.6 — Host-driven buffer ABI + real munmap (done).** The
+  host calls `sys_mmap` / `sys_munmap` itself — same path a
+  guest would take — to allocate a region for each buffer arg.
+  No scratch carve-out, no new config knobs, no plugin-side ABI
+  symbols. From the guest's view, a buffer was just mmap'd by
+  "someone" and handed to it.
+
+  Landed:
+  1. **`GuestMemory::read_bytes`/`write_bytes`** — bulk perm-
+     checked byte ops with default byte-loop impl. (`mem.rs`.)
+  2. **`Runtime::read_guest(addr, len)`/`write_guest(addr,
+     bytes)`** — `MemFault` → `Trap` wrappers, generic over
+     backend. (`runtime.rs`.)
+  3. **`LinuxLike::alloc_anon(len)`/`free_anon(addr, len)`** +
+     **`Runtime::host_alloc`/`host_free`** on
+     `impl<M> Runtime<LinuxLike, M>` — surface the existing
+     mmap/munmap path as a host API. Restricted to LinuxLike for
+     v1; a `HostAllocator` trait can come later when needed.
+  4. **Real `sys_munmap` (LIFO reclaim)** — `sys_munmap` now
+     bumps `mmap_top` back up when the freed region is at the
+     current top (most recent allocation). Out-of-order frees
+     leak as documented; the typed_call wrapper releases buffer
+     args in reverse declaration order, so multi-arg calls
+     reclaim fully. Verified by a stress test that runs 10_000
+     sequential 8 KiB-buffer calls (~80 MiB of allocation
+     pressure) through a default 48 MiB mmap region.
+  5. **`HostArg` trait** + **`StagedArgs`** — generalization of
+     the typed-call surface. `HostArg::SLOTS` declares the
+     register footprint; `HostArg::stage` writes payload bytes
+     into guest memory and appends register slots + a release
+     entry to the staged buffer. Blanket impl makes every
+     `HostInt` a single-slot `HostArg`; explicit impls for
+     `&[u8]` and `&str` allocate via `host_alloc` and pass
+     `(ptr, len)`.
+  6. **`typed_call` reshaped** — restricted to
+     `Runtime<LinuxLike, M>` (was generic over H), returns
+     `Result<TypedCallResult<R>, TypedCallError>` (a new error
+     covering symbol lookup, host-alloc OOM, guest-memory write
+     fault, and arg-slot overflow). `From<CallError>` impl keeps
+     it composable. Releases staged allocations even when the
+     guest call errors.
+  7. **`declare_calls!` unchanged at the call site** — the
+     macro emits the same shape, just with the new
+     `TypedCallError` return.
+  8. **Guest fixture** — new `sum_bytes(ptr, len) -> u64` in
+     `elfs/bench/src/callable.rs`. Sums the bytes at the
+     pointer; used by the M12.6 tests + the `mcp-plugin`
+     example.
+  9. **Example update** — `mcp-plugin` demonstrates the typed
+     buffer path: `sum_bytes(&mut rt, &module, b"hello,
+     plugin!") = 1296`.
+
+  Tests (`tests/buffer_abi.rs`, 6 cases): read/write round-trip
+  through `host_alloc`; LIFO reclaim returns the same slot;
+  out-of-order frees document-leak as expected; `declare_calls!`
+  with `&[u8]`; 10_000-call sustained workload without
+  exhausting the mmap region; `&str` arg via direct
+  `typed_call`.
+
+  OOM contract documented: `brk` caps silently, `mmap` returns
+  `-ENOMEM`, libc `malloc` returns NULL, guest abort surfaces as
+  `Exited`/`Trapped` to the host. Bounded by the guest's mmap
+  region (~48 MiB default); for larger payloads, bump
+  `mem_size`. When guests link libc, the embedder can also
+  drive the guest's own `malloc`/`free` symbols by name via
+  `typed_call` — no new ABI needed.
+
 ### Remaining M12 sub-steps
 
 Designed but not yet shipped, in rough priority order:
-
-- **M12.6 — Buffer ABI (Approach E, host-driven mmap) + real
-  munmap free-list.** Designed in chat. The host calls
-  `sys_mmap` / `sys_munmap` *itself* — the same path the guest
-  would take — to allocate a region for each buffer arg. No
-  scratch carve-out, no new config, no plugin-side ABI symbols.
-  From the guest's view, a buffer was just mmap'd by "someone"
-  and handed to it.
-
-  Layers:
-  1. `Runtime::read_guest(addr, len) -> Result<Vec<u8>, Trap>`,
-     `write_guest(addr, &[u8]) -> Result<(), Trap>` — exposes
-     the existing `GuestMemory` ops on `Runtime`, generic over
-     backend.
-  2. `Runtime::host_alloc(len) -> Result<u64, Trap>` /
-     `host_free(addr, len)` — thin wrappers that call the
-     syscall handler's mmap/munmap. v1: restrict to
-     `Runtime<LinuxLike, _>`; later promote to a `HostAllocator`
-     trait so custom handlers can opt in.
-  3. `declare_calls!` extended with multi-register arg types:
-     `&[u8]` / `&str` → `(ptr, len)`; `&mut [u8]` →
-     `(ptr, cap)` with read-back; `Vec<u8>` return with explicit
-     cap → caller-allocated output copied to a host `Vec`.
-     Wrapper pairs each buffer arg with `host_alloc` before /
-     `host_free` after the call.
-  4. **Real `sys_munmap`** (was M12.8). Today the handler's
-     munmap is a no-op (`lib.rs:365`); under Approach E that
-     leaks a page per typed_call. Land at minimum a "reclaim if
-     freed region is at current `mmap_top`" optimization for
-     the common alloc/free-LIFO pattern; full free-list as a
-     follow-up if needed.
-  5. **Document the OOM contract**: brk caps silently; mmap
-     returns -ENOMEM; libc malloc returns NULL; guest abort
-     surfaces as `Exited`/`Trapped` to the host.
-
-  Bare-metal `no_std` guests, musl-linked guests, and Rust
-  guests with their own allocator all work — no plugin-side ABI
-  symbols required. Buffer sizes bounded by the guest's mmap
-  region (~48 MiB default; configurable via `mem_size`). For
-  larger payloads, an embedder can bump `mem_size` or, when
-  guests link libc, drive the guest's own `malloc`/`free`
-  symbols directly via `typed_call` (no new ABI needed).
 
 - **M12.7 — Multiple memory backend types.** Designed in chat.
   Three layered moves:

@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use risky_runtime::{
-    CallError, HostInt, Limits, Module, ModuleConfig, Runtime, RuntimeConfig, TypedCallResult,
-    declare_calls,
+    HostInt, Limits, Module, ModuleConfig, Runtime, RuntimeConfig, TypedCallError,
+    TypedCallResult, declare_calls,
 };
 
 fn load_callable() -> Option<Arc<Module>> {
@@ -87,7 +87,7 @@ fn typed_call_unknown_symbol_errors() {
     let Some(module) = load_callable() else { return };
     let mut rt = Runtime::instantiate(&module, RuntimeConfig::default()).unwrap();
     let r: Result<TypedCallResult<u64>, _> = rt.typed_call(&module, "nope", (1u64,));
-    assert!(matches!(r, Err(CallError::UnknownSymbol(_))));
+    assert!(matches!(r, Err(TypedCallError::UnknownSymbol(_))));
 }
 
 #[test]

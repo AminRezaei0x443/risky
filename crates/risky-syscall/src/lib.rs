@@ -18,6 +18,20 @@ pub mod vfs;
 
 use vfs::{VirtualFs, vfs_errno};
 
+/// Host-side allocation failure (mmap region full).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllocError {
+    OutOfMemory,
+}
+
+impl std::fmt::Display for AllocError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "guest mmap region is full")
+    }
+}
+
+impl std::error::Error for AllocError {}
+
 /// Outcome of a syscall invocation.
 #[derive(Clone, Debug)]
 pub enum SyscallOutcome {
@@ -171,6 +185,30 @@ impl LinuxLike {
         self.brk_max = brk_max;
         self.mmap_floor = mmap_floor;
         self.mmap_top = mmap_top;
+    }
+
+    /// Host-driven mmap. Carves `len` bytes (page-rounded up) of anonymous
+    /// RW memory from the guest's mmap region and returns the base address.
+    /// Returns `Err(AllocError::OutOfMemory)` if the mmap region is full.
+    ///
+    /// This is the same path a guest's `mmap(NULL, len, RW, ANON, ...)` call
+    /// takes; from the guest's perspective the buffer was just mmap'd by
+    /// "someone" and handed to it.
+    pub fn alloc_anon(&mut self, len: u64) -> Result<u64, AllocError> {
+        // PROT_READ | PROT_WRITE = 3; MAP_PRIVATE | MAP_ANONYMOUS = 0x22.
+        let r = self.sys_mmap(0, len, 3, 0x22, -1, 0);
+        if r < 0 {
+            Err(AllocError::OutOfMemory)
+        } else {
+            Ok(r as u64)
+        }
+    }
+
+    /// Host-driven munmap counterpart to [`alloc_anon`](Self::alloc_anon).
+    /// LIFO frees are reclaimed; out-of-order frees leak address space
+    /// until the region is reset (see M12.6 docs).
+    pub fn free_anon(&mut self, addr: u64, len: u64) {
+        self.sys_munmap(addr, len);
     }
 }
 
@@ -362,8 +400,16 @@ impl LinuxLike {
         self.mmap_top as i64
     }
 
-    fn sys_munmap(&mut self, _addr: u64, _len: u64) -> i64 {
-        // M1: best-effort. We don't return memory to the bump allocator.
+    fn sys_munmap(&mut self, addr: u64, len: u64) -> i64 {
+        // LIFO reclaim: if the freed region is the most recent allocation
+        // (`addr == mmap_top`), bump mmap_top back up. Out-of-order frees
+        // leak address space — the typed_call wrapper releases args in
+        // reverse order to make this work for nested staging.
+        let page = 0x1000u64;
+        let aligned_len = len.div_ceil(page) * page;
+        if aligned_len > 0 && addr == self.mmap_top {
+            self.mmap_top = self.mmap_top.saturating_add(aligned_len);
+        }
         0
     }
 

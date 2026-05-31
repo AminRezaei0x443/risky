@@ -43,8 +43,9 @@ pub use runtime::{
     CALL_RETURN_SENTINEL, CallError, CallResult, CallTarget, Engine, HeapLayout, RunMode,
     RunOutcome, Runtime, RuntimeConfig, Snapshot,
 };
+pub use risky_syscall::AllocError;
 pub use tracer::Tracer;
-pub use typed::{ArgBuf, HostArgs, HostInt, TypedCallResult};
+pub use typed::{HostArg, HostArgs, HostInt, StagedArgs, TypedCallError, TypedCallResult};
 
 /// Declare typed wrappers around guest function exports.
 ///
@@ -85,7 +86,7 @@ macro_rules! declare_calls {
                 $( $arg: $arg_ty, )*
             ) -> ::core::result::Result<
                 $crate::TypedCallResult<$crate::__decl_calls_ret_ty!($($ret)?)>,
-                $crate::CallError,
+                $crate::TypedCallError,
             > {
                 $crate::Runtime::typed_call(
                     rt,

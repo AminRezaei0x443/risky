@@ -21,17 +21,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use risky_runtime::{
-    Engine, Limits, Module, ModuleConfig, Runtime, RuntimeConfig, Tracer, TypedCallResult,
-    declare_calls,
+    Engine, Limits, Module, ModuleConfig, Runtime, RuntimeConfig, Tracer, TypedCallError,
+    TypedCallResult, declare_calls,
 };
 
 // Declare the plugin's exported ABI on the host side. Each line
 // generates a type-safe wrapper that handles argument marshalling
 // and return-value unpacking; the symbol name is taken from the
 // function name. Add a line per export the plugin advertises.
+// `&[u8]` / `&str` args auto-marshal: the host writes them into the
+// guest's mmap region and passes (ptr, len) — no plugin-side ABI.
 declare_calls! {
     fn add_one(x: u64) -> u64;
     fn square(x: u64) -> u64;
+    fn sum_bytes(input: &[u8]) -> u64;
 }
 
 /// A `Tracer` that meters plugin activity — the kind of thing a host
@@ -90,10 +93,18 @@ fn main() -> ExitCode {
 
     // 4. Invoke exported handlers through the typed wrappers — no
     //    `CallTarget::Symbol` strings, no manual argument packing.
+    //    Buffer args are auto-staged into guest memory: the host
+    //    mmap's a region inside the guest's address space, copies
+    //    the payload in, and hands the guest (ptr, len) — exactly
+    //    as if the guest had called mmap itself.
     {
         let mut rt = Runtime::instantiate(&module, sandbox.clone()).unwrap();
         report("add_one(41)", add_one(&mut rt, &module, 41));
         report("square(9)", square(&mut rt, &module, 9));
+        report(
+            "sum_bytes(\"hello, plugin!\")",
+            sum_bytes(&mut rt, &module, b"hello, plugin!"),
+        );
     }
 
     // 5. Engine-agreement check: every engine must produce identical
@@ -144,7 +155,7 @@ fn main() -> ExitCode {
 }
 
 /// Pretty-print a typed-call outcome.
-fn report(label: &str, r: Result<TypedCallResult<u64>, risky_runtime::CallError>) {
+fn report(label: &str, r: Result<TypedCallResult<u64>, TypedCallError>) {
     match r {
         Ok(TypedCallResult::Returned(v)) => println!("  {label} = {v}"),
         Ok(TypedCallResult::LimitReached(which)) => {

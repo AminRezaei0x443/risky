@@ -15,13 +15,14 @@ fn panic(_: &PanicInfo) -> ! { loop {} }
 unsafe extern "C" {
     fn add_one() -> !;
     fn square() -> !;
+    fn sum_bytes() -> !;
 }
 
 /// Keep the exported entry points alive across LTO.
 #[unsafe(no_mangle)]
 #[used]
 #[unsafe(link_section = ".data.keepalive")]
-static KEEPALIVE: [unsafe extern "C" fn() -> !; 2] = [add_one, square];
+static KEEPALIVE: [unsafe extern "C" fn() -> !; 3] = [add_one, square, sum_bytes];
 
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
@@ -66,6 +67,33 @@ pub extern "C" fn square_impl() -> ! {
         "1:",
         "  add  a0, a0, t0",
         "  addi t1, t1, -1",
+        "  bnez t1, 1b",
+        "2:",
+        "  ret",
+        ".option pop",
+    )
+}
+
+/// Sums the bytes at (a0=ptr, a1=len). Returns the sum in a0. Used to
+/// exercise the M12.6 host-driven buffer ABI — the host writes a
+/// payload, hands us (ptr, len), we read it back.
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+pub extern "C" fn sum_bytes_impl() -> ! {
+    naked_asm!(
+        ".option push",
+        ".option norvc",
+        ".globl sum_bytes",
+        "sum_bytes:",
+        "  mv   t0, a0",     // t0 = ptr
+        "  mv   t1, a1",     // t1 = len (remaining)
+        "  li   a0, 0",      // a0 = sum
+        "  beqz t1, 2f",
+        "1:",
+        "  lbu  t2, 0(t0)",  // load byte
+        "  add  a0, a0, t2", // sum += byte
+        "  addi t0, t0, 1",  // ptr++
+        "  addi t1, t1, -1", // len--
         "  bnez t1, 1b",
         "2:",
         "  ret",

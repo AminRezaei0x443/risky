@@ -11,7 +11,8 @@ use std::sync::Arc;
 use risky_elf::{LoadOptions, load_into};
 use risky_memory::{ArenaSnapshot, ContigArena, SparsePages};
 use risky_syscall::{
-    LinuxLike, LinuxLikeSnapshot, SyscallContext, SyscallHandler, SyscallOutcome, extract_args,
+    AllocError, LinuxLike, LinuxLikeSnapshot, SyscallContext, SyscallHandler, SyscallOutcome,
+    extract_args,
 };
 use thiserror::Error;
 
@@ -435,6 +436,27 @@ impl Runtime<LinuxLike, SparsePages> {
     }
 }
 
+impl<M: LoaderMemory> Runtime<LinuxLike, M> {
+    /// Host-driven anonymous allocation in guest memory. Carves `len`
+    /// bytes (page-rounded up) of RW memory from the guest's mmap region
+    /// and returns the base guest address. Same path as a guest `mmap`
+    /// call — from the guest's perspective the buffer was just mmap'd by
+    /// "someone" and handed to it.
+    ///
+    /// Pair with [`host_free`](Self::host_free) when the buffer is no
+    /// longer needed. LIFO frees fully reclaim the address space; out-of-
+    /// order frees leak until the runtime is reset.
+    pub fn host_alloc(&mut self, len: u64) -> Result<u64, AllocError> {
+        self.syscalls.alloc_anon(len)
+    }
+
+    /// Release an allocation made via [`host_alloc`](Self::host_alloc).
+    /// LIFO with respect to other live host allocations.
+    pub fn host_free(&mut self, addr: u64, len: u64) {
+        self.syscalls.free_anon(addr, len);
+    }
+}
+
 impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     pub fn cpu(&self) -> &Cpu64 {
         &self.cpu
@@ -446,6 +468,27 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
 
     pub fn mem(&mut self) -> &mut M {
         &mut self.mem
+    }
+
+    /// Read `len` bytes from guest memory at `addr`. Requires `R`
+    /// permission on every covered address. Returns a fresh `Vec<u8>`;
+    /// for zero-copy reads use [`Runtime::mem`] directly.
+    pub fn read_guest(&self, addr: u64, len: usize) -> Result<Vec<u8>, Trap> {
+        let mut buf = vec![0u8; len];
+        self.mem.read_bytes(addr, &mut buf).map_err(|_| Trap::LoadFault {
+            pc: self.cpu.pc,
+            addr,
+        })?;
+        Ok(buf)
+    }
+
+    /// Write `src` to guest memory starting at `addr`. Requires `W`
+    /// permission on every covered address.
+    pub fn write_guest(&mut self, addr: u64, src: &[u8]) -> Result<(), Trap> {
+        self.mem.write_bytes(addr, src).map_err(|_| Trap::StoreFault {
+            pc: self.cpu.pc,
+            addr,
+        })
     }
 
     pub fn limits_mut(&mut self) -> &mut Limits {

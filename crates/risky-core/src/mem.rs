@@ -57,6 +57,25 @@ pub trait GuestMemory {
     /// enabled the address need only be 2-byte aligned; backends may split
     /// the read into two halves if the word spans a region/page boundary.
     fn fetch_u32(&self, addr: u64) -> Result<u32, MemFault>;
+
+    /// Read `dst.len()` bytes starting at `addr` into `dst`. Requires `R`
+    /// permission on every covered address. Default impl is a byte loop;
+    /// backends should override with a vectorized path.
+    fn read_bytes(&self, addr: u64, dst: &mut [u8]) -> Result<(), MemFault> {
+        for (i, slot) in dst.iter_mut().enumerate() {
+            *slot = self.read_u8(addr.wrapping_add(i as u64))?;
+        }
+        Ok(())
+    }
+
+    /// Write `src` starting at `addr`. Requires `W` permission on every
+    /// covered address. Default impl is a byte loop.
+    fn write_bytes(&mut self, addr: u64, src: &[u8]) -> Result<(), MemFault> {
+        for (i, &b) in src.iter().enumerate() {
+            self.write_u8(addr.wrapping_add(i as u64), b)?;
+        }
+        Ok(())
+    }
 }
 
 /// Admin operations a memory backend must support to be usable by the
