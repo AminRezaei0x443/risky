@@ -282,11 +282,111 @@ prioritizes that use case.
     (`typed_call` + `declare_calls!`) is already shipped, so the
     proc-macro shim would be ~50 lines of token rewriting.
 
-  Still open for later M12 sub-steps: stable-surface
-  `cargo doc` pass and the full `Runtime::builder()` chain. Plus
-  the M12.2-banked items (syscall-args enrichment, halt return,
-  const-generic tracer, debug/breakpoint surface), the M12.4-banked
-  cumulative-limits gap, and the M12.5-banked proc-macro shim.
+### Remaining M12 sub-steps
+
+Designed but not yet shipped, in rough priority order:
+
+- **M12.6 — Buffer ABI (Approach E, host-driven mmap) + real
+  munmap free-list.** Designed in chat. The host calls
+  `sys_mmap` / `sys_munmap` *itself* — the same path the guest
+  would take — to allocate a region for each buffer arg. No
+  scratch carve-out, no new config, no plugin-side ABI symbols.
+  From the guest's view, a buffer was just mmap'd by "someone"
+  and handed to it.
+
+  Layers:
+  1. `Runtime::read_guest(addr, len) -> Result<Vec<u8>, Trap>`,
+     `write_guest(addr, &[u8]) -> Result<(), Trap>` — exposes
+     the existing `GuestMemory` ops on `Runtime`, generic over
+     backend.
+  2. `Runtime::host_alloc(len) -> Result<u64, Trap>` /
+     `host_free(addr, len)` — thin wrappers that call the
+     syscall handler's mmap/munmap. v1: restrict to
+     `Runtime<LinuxLike, _>`; later promote to a `HostAllocator`
+     trait so custom handlers can opt in.
+  3. `declare_calls!` extended with multi-register arg types:
+     `&[u8]` / `&str` → `(ptr, len)`; `&mut [u8]` →
+     `(ptr, cap)` with read-back; `Vec<u8>` return with explicit
+     cap → caller-allocated output copied to a host `Vec`.
+     Wrapper pairs each buffer arg with `host_alloc` before /
+     `host_free` after the call.
+  4. **Real `sys_munmap`** (was M12.8). Today the handler's
+     munmap is a no-op (`lib.rs:365`); under Approach E that
+     leaks a page per typed_call. Land at minimum a "reclaim if
+     freed region is at current `mmap_top`" optimization for
+     the common alloc/free-LIFO pattern; full free-list as a
+     follow-up if needed.
+  5. **Document the OOM contract**: brk caps silently; mmap
+     returns -ENOMEM; libc malloc returns NULL; guest abort
+     surfaces as `Exited`/`Trapped` to the host.
+
+  Bare-metal `no_std` guests, musl-linked guests, and Rust
+  guests with their own allocator all work — no plugin-side ABI
+  symbols required. Buffer sizes bounded by the guest's mmap
+  region (~48 MiB default; configurable via `mem_size`). For
+  larger payloads, an embedder can bump `mem_size` or, when
+  guests link libc, drive the guest's own `malloc`/`free`
+  symbols directly via `typed_call` (no new ABI needed).
+
+- **M12.7 — Multiple memory backend types.** Designed in chat.
+  Three layered moves:
+  1. **Type-erase the backend choice** (Approach 4). Replace
+     `Runtime<H, M: LoaderMemory>` with `Runtime<H>` holding
+     `mem` behind a runtime-selectable kind (enum dispatch or
+     `Box<dyn LoaderMemory>`). Pick at instantiate via
+     `RuntimeConfig::with_memory(MemoryKind::…)`. The JIT
+     already keys on `BackendKind` so its codegen is unchanged;
+     this is purely a Runtime-surface refactor. Removes a real
+     ergonomic wart and unblocks (2) below.
+  2. **Add backing types incrementally** (Approach 1) as use
+     cases land:
+     - `LazyContigArena` — ContigArena fast path, but
+       `mmap(PROT_NONE)` the whole reservation and `mprotect`
+       on first touch. Same JIT codegen as ContigArena, no
+       upfront host RSS. Right answer for "want ContigArena
+       speed without the 64 MiB-per-instance footprint."
+     - `MmapFileRo` — read-only segment backed by a host file.
+       For plugins that consume large datasets / model weights
+       without copying.
+     - `CowSparsePages` — shared RO pages across instances of
+       the same Module (already on the roadmap as M17; pulls
+       into M12 once Approach 4 is in).
+  3. **Hold the segmented-address-space design** (Approach 2)
+     in reserve. Per-segment backings in *one* VM is genuinely
+     useful (ContigArena hot region + SparsePages lazy tail in
+     one address space) but costs ~1-2 cycles per variable-
+     address memory op for the segment dispatch and ~30% more
+     LOC in `codegen.rs`. Don't build until a real workload
+     demands it; the layered-overlay variant (Approach 3) is
+     not worth doing — it's Approach 2 with less generality.
+
+- **M12.8 — Cumulative limits across `run_slice` calls.** From
+  M12.4: each `run_slice` constructs a fresh `LimitState`, so
+  `instruction_limit` and `wall_deadline` reset per slice. Move
+  the cumulative state to the Runtime (instret + wall_start),
+  so async multiplexing respects the user's overall caps. Lifts
+  the M12.4 "experimental" warning.
+
+- **M12.9 — `Runtime::builder()` chain.** Replace the current
+  `RuntimeConfig::default().with_*(…)` chain with a builder
+  type that accumulates and validates at `.build()`. Goal:
+  `Runtime::builder().module(m).engine(Engine::Jit).limits(l).build()?`.
+  Doesn't change semantics, just the public ergonomic shape.
+
+- **M12.10 — Stable-surface `cargo doc` pass.** Audit every
+  `pub` item, document with `#[doc]`, tighten `pub` vs
+  `pub(crate)` where internals leaked. Add a stability
+  statement to crate-level docs. Lock the embedding API at
+  v0.1.
+
+**Banked items** (smaller follow-ups; pick up opportunistically):
+
+- M12.2-banks: syscall args in `on_syscall(nr, &args)`; halt
+  return for capability gates (design with M13); const-generic
+  `Tracer = NoopTracer` for zero-cost disabled path; debug/
+  breakpoint surface + GDB RSP.
+- M12.5-banks: `#[risky::call]` attribute proc-macro shim
+  (~50 lines token rewriting on top of `declare_calls!`).
 
 **Deliverables:**
 
