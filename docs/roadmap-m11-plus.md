@@ -295,11 +295,15 @@ prioritizes that use case.
   2. **`Runtime::read_guest(addr, len)`/`write_guest(addr,
      bytes)`** — `MemFault` → `Trap` wrappers, generic over
      backend. (`runtime.rs`.)
-  3. **`LinuxLike::alloc_anon(len)`/`free_anon(addr, len)`** +
-     **`Runtime::host_alloc`/`host_free`** on
-     `impl<M> Runtime<LinuxLike, M>` — surface the existing
-     mmap/munmap path as a host API. Restricted to LinuxLike for
-     v1; a `HostAllocator` trait can come later when needed.
+  3. **`SyscallHandler::host_alloc`/`host_free`** as default-
+     methods on the trait (default returns
+     `AllocError::Unsupported`) + **`Runtime::host_alloc`/
+     `host_free`** generic over `H: SyscallHandler`. `LinuxLike`
+     overrides with real mmap-backed allocation. This keeps
+     `typed_call` generic over any handler: primitive-only arg
+     lists work for every `H`; buffer args (`&[u8]`, `&str`)
+     surface `AllocError::Unsupported` cleanly when the handler
+     hasn't opted in.
   4. **Real `sys_munmap` (LIFO reclaim)** — `sys_munmap` now
      bumps `mmap_top` back up when the freed region is at the
      current top (most recent allocation). Out-of-order frees
@@ -316,13 +320,14 @@ prioritizes that use case.
      `HostInt` a single-slot `HostArg`; explicit impls for
      `&[u8]` and `&str` allocate via `host_alloc` and pass
      `(ptr, len)`.
-  6. **`typed_call` reshaped** — restricted to
-     `Runtime<LinuxLike, M>` (was generic over H), returns
-     `Result<TypedCallResult<R>, TypedCallError>` (a new error
-     covering symbol lookup, host-alloc OOM, guest-memory write
-     fault, and arg-slot overflow). `From<CallError>` impl keeps
-     it composable. Releases staged allocations even when the
-     guest call errors.
+  6. **`typed_call` reshaped** — stays generic over
+     `H: SyscallHandler` (any handler can use primitive-only
+     calls; buffer args route through the handler's
+     `host_alloc`). Returns `Result<TypedCallResult<R>,
+     TypedCallError>` (a new error covering symbol lookup,
+     host-alloc failure, guest-memory write fault, and arg-slot
+     overflow). `From<CallError>` impl keeps it composable.
+     Releases staged allocations even when the guest call errors.
   7. **`declare_calls!` unchanged at the call site** — the
      macro emits the same shape, just with the new
      `TypedCallError` return.

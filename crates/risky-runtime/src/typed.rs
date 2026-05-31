@@ -29,18 +29,22 @@
 //! `String`) are tracked as a follow-up — they need a caller-allocated
 //! convention or guest cooperation.
 //!
-//! # Handler restriction
+//! # Handler support
 //!
-//! `typed_call` requires `H = LinuxLike` because it needs `host_alloc`
-//! / `host_free`. For custom handlers, drop down to [`Runtime::call`]
-//! directly and stage arguments yourself.
+//! `typed_call` is generic over the syscall handler `H` — any
+//! `SyscallHandler` works for primitive-only calls. Buffer args
+//! (`&[u8]`, `&str`) route through [`SyscallHandler::host_alloc`],
+//! whose default impl returns [`AllocError::Unsupported`] —
+//! [`LinuxLike`] overrides it with mmap-backed allocation. Custom
+//! handlers that want buffer support implement `host_alloc` /
+//! `host_free` themselves.
 
 #[cfg(target_arch = "aarch64")]
 use crate::runtime::JitBackend;
 use crate::runtime::{CallError, CallResult, CallTarget, Runtime};
 use crate::Module;
 use risky_core::{LoaderMemory, Trap};
-use risky_syscall::{AllocError, LinuxLike};
+use risky_syscall::{AllocError, SyscallHandler};
 
 /// Outcome of [`Runtime::typed_call`] / a [`declare_calls!`]-generated
 /// wrapper. Mirrors [`CallResult`] but with `Returned` carrying a
@@ -181,7 +185,7 @@ impl StagedArgs {
 
     /// Release every staged allocation, LIFO. Pairs with `host_alloc`
     /// calls so the bump allocator reclaims fully.
-    fn release<M: LoaderMemory>(self, rt: &mut Runtime<LinuxLike, M>) {
+    fn release<H: SyscallHandler, M: LoaderMemory>(self, rt: &mut Runtime<H, M>) {
         for i in (0..self.allocs_len).rev() {
             let (addr, len) = self.allocs[i];
             rt.host_free(addr, len);
@@ -196,33 +200,39 @@ pub trait HostArg: Sized {
     /// Number of `u64` register slots this arg occupies.
     const SLOTS: usize;
     /// Stage: append the arg's representation onto `staged`. May allocate
-    /// guest memory via `rt.host_alloc` for buffer types.
-    fn stage<M: LoaderMemory>(
+    /// guest memory via `rt.host_alloc` for buffer types — that path
+    /// surfaces [`AllocError::Unsupported`] on handlers that don't
+    /// implement [`SyscallHandler::host_alloc`].
+    fn stage<H: SyscallHandler, M: LoaderMemory>(
         self,
-        rt: &mut Runtime<LinuxLike, M>,
+        rt: &mut Runtime<H, M>,
         staged: &mut StagedArgs,
     ) -> Result<(), TypedCallError>;
 }
 
-// Blanket: every `HostInt` is a single-slot `HostArg`.
+// Blanket: every `HostInt` is a single-slot `HostArg`. Does not touch
+// the allocator, so it works with any `H: SyscallHandler`.
 impl<T: HostInt> HostArg for T {
     const SLOTS: usize = 1;
     #[inline]
-    fn stage<M: LoaderMemory>(
+    fn stage<H: SyscallHandler, M: LoaderMemory>(
         self,
-        _: &mut Runtime<LinuxLike, M>,
+        _: &mut Runtime<H, M>,
         staged: &mut StagedArgs,
     ) -> Result<(), TypedCallError> {
         staged.push_int(self.into_arg())
     }
 }
 
-// `&[u8]` — two slots; allocates in guest mmap region.
+// `&[u8]` — two slots; allocates via the handler's `host_alloc`. With
+// the default `SyscallHandler` impl that returns `Unsupported`, this
+// arg type surfaces an error for custom handlers without buffer
+// support; `LinuxLike` overrides with real mmap-backed allocation.
 impl HostArg for &[u8] {
     const SLOTS: usize = 2;
-    fn stage<M: LoaderMemory>(
+    fn stage<H: SyscallHandler, M: LoaderMemory>(
         self,
-        rt: &mut Runtime<LinuxLike, M>,
+        rt: &mut Runtime<H, M>,
         staged: &mut StagedArgs,
     ) -> Result<(), TypedCallError> {
         let len = self.len() as u64;
@@ -236,9 +246,9 @@ impl HostArg for &[u8] {
 impl HostArg for &str {
     const SLOTS: usize = 2;
     #[inline]
-    fn stage<M: LoaderMemory>(
+    fn stage<H: SyscallHandler, M: LoaderMemory>(
         self,
-        rt: &mut Runtime<LinuxLike, M>,
+        rt: &mut Runtime<H, M>,
         staged: &mut StagedArgs,
     ) -> Result<(), TypedCallError> {
         <&[u8] as HostArg>::stage(self.as_bytes(), rt, staged)
@@ -247,28 +257,30 @@ impl HostArg for &str {
 
 /// Tuple of [`HostArg`]s. Implemented for arities 0–8.
 pub trait HostArgs: Sized {
-    fn stage<M: LoaderMemory>(
+    fn stage<H: SyscallHandler, M: LoaderMemory>(
         self,
-        rt: &mut Runtime<LinuxLike, M>,
+        rt: &mut Runtime<H, M>,
     ) -> Result<StagedArgs, TypedCallError>;
 }
 
 impl HostArgs for () {
     #[inline]
-    fn stage<M: LoaderMemory>(
+    fn stage<H: SyscallHandler, M: LoaderMemory>(
         self,
-        _: &mut Runtime<LinuxLike, M>,
+        _: &mut Runtime<H, M>,
     ) -> Result<StagedArgs, TypedCallError> {
         Ok(StagedArgs::new())
     }
 }
 
+// Tuple impls. The 8-arity case uses `I` for its last type param to
+// avoid clashing with the method-level `H: SyscallHandler` bound.
 macro_rules! impl_host_args_tuple {
     ($($ty:ident => $field:tt),+) => {
         impl<$($ty: HostArg),+> HostArgs for ($($ty,)+) {
-            fn stage<M: LoaderMemory>(
+            fn stage<H: SyscallHandler, M: LoaderMemory>(
                 self,
-                rt: &mut Runtime<LinuxLike, M>,
+                rt: &mut Runtime<H, M>,
             ) -> Result<StagedArgs, TypedCallError> {
                 let mut staged = StagedArgs::new();
                 $(
@@ -287,7 +299,7 @@ impl_host_args_tuple!(A => 0, B => 1, C => 2, D => 3);
 impl_host_args_tuple!(A => 0, B => 1, C => 2, D => 3, E => 4);
 impl_host_args_tuple!(A => 0, B => 1, C => 2, D => 3, E => 4, F => 5);
 impl_host_args_tuple!(A => 0, B => 1, C => 2, D => 3, E => 4, F => 5, G => 6);
-impl_host_args_tuple!(A => 0, B => 1, C => 2, D => 3, E => 4, F => 5, G => 6, H => 7);
+impl_host_args_tuple!(A => 0, B => 1, C => 2, D => 3, E => 4, F => 5, G => 6, I => 7);
 
 /// Map an untyped [`CallResult`] into a typed [`TypedCallResult<R>`].
 #[inline]
@@ -301,12 +313,19 @@ fn map_result<R: HostInt>(r: CallResult) -> TypedCallResult<R> {
 }
 
 #[cfg(target_arch = "aarch64")]
-impl<M: JitBackend> Runtime<LinuxLike, M> {
+impl<H: SyscallHandler, M: JitBackend> Runtime<H, M> {
     /// Call a guest function by symbol with typed arguments and a typed
     /// return. Slice / string args are auto-marshalled into guest
     /// memory via [`Runtime::host_alloc`]; allocations are released
     /// (LIFO) after the call returns — even on call error — so the
     /// host-mmap bump allocator reclaims fully.
+    ///
+    /// Generic over the syscall handler: primitive-only arg lists
+    /// work with any `H: SyscallHandler`. Buffer args (`&[u8]`,
+    /// `&str`) require the handler's `host_alloc` to succeed — for
+    /// custom handlers without buffer support the default impl
+    /// returns [`AllocError::Unsupported`], surfaced as
+    /// [`TypedCallError::HostAlloc`].
     ///
     /// Runs under the configured [`crate::Engine`].
     pub fn typed_call<A, R>(
@@ -328,7 +347,7 @@ impl<M: JitBackend> Runtime<LinuxLike, M> {
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-impl<M: LoaderMemory> Runtime<LinuxLike, M> {
+impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     /// Call a guest function by symbol with typed arguments and a typed
     /// return. See the aarch64 impl for full semantics.
     pub fn typed_call<A, R>(

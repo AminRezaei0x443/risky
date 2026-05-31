@@ -106,7 +106,7 @@ macro_rules! __decl_calls_ret_ty {
     ($t:ty) => { $t };
 }
 pub use risky_core::{ExitReason, Trap};
-pub use risky_syscall::{LinuxLike, SyscallHandler};
+pub use risky_syscall::{LinuxLike, SyscallContext, SyscallHandler, SyscallOutcome};
 
 /// Diagnostic surface for the JIT block cache — used by the M8
 /// profiling spike to inspect per-block host-bytes/guest-ops ratios.

@@ -436,24 +436,27 @@ impl Runtime<LinuxLike, SparsePages> {
     }
 }
 
-impl<M: LoaderMemory> Runtime<LinuxLike, M> {
-    /// Host-driven anonymous allocation in guest memory. Carves `len`
-    /// bytes (page-rounded up) of RW memory from the guest's mmap region
-    /// and returns the base guest address. Same path as a guest `mmap`
-    /// call — from the guest's perspective the buffer was just mmap'd by
-    /// "someone" and handed to it.
+impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
+    /// Host-driven anonymous allocation in guest memory. Forwards to
+    /// the syscall handler's [`SyscallHandler::host_alloc`] — for
+    /// [`LinuxLike`] that carves `len` bytes (page-rounded up) of RW
+    /// memory from the guest's mmap region. From the guest's view the
+    /// buffer was just mmap'd by "someone" and handed to it.
     ///
     /// Pair with [`host_free`](Self::host_free) when the buffer is no
-    /// longer needed. LIFO frees fully reclaim the address space; out-of-
-    /// order frees leak until the runtime is reset.
+    /// longer needed. LIFO frees fully reclaim the address space; out-
+    /// of-order frees leak until the runtime is reset.
+    ///
+    /// Custom handlers without an mmap-equivalent return
+    /// [`AllocError::Unsupported`].
     pub fn host_alloc(&mut self, len: u64) -> Result<u64, AllocError> {
-        self.syscalls.alloc_anon(len)
+        self.syscalls.host_alloc(len)
     }
 
     /// Release an allocation made via [`host_alloc`](Self::host_alloc).
     /// LIFO with respect to other live host allocations.
     pub fn host_free(&mut self, addr: u64, len: u64) {
-        self.syscalls.free_anon(addr, len);
+        self.syscalls.host_free(addr, len);
     }
 }
 

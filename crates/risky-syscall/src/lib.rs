@@ -18,15 +18,23 @@ pub mod vfs;
 
 use vfs::{VirtualFs, vfs_errno};
 
-/// Host-side allocation failure (mmap region full).
+/// Host-side allocation failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AllocError {
+    /// Guest mmap region is full (or otherwise refused the allocation).
     OutOfMemory,
+    /// Handler doesn't implement host-driven allocation. The
+    /// [`SyscallHandler`] default returns this; concrete handlers like
+    /// [`LinuxLike`] override to do real mmap-backed allocation.
+    Unsupported,
 }
 
 impl std::fmt::Display for AllocError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "guest mmap region is full")
+        match self {
+            AllocError::OutOfMemory => write!(f, "guest mmap region is full"),
+            AllocError::Unsupported => write!(f, "handler does not support host_alloc"),
+        }
     }
 }
 
@@ -50,6 +58,22 @@ pub struct SyscallContext<'a> {
 
 pub trait SyscallHandler {
     fn dispatch(&mut self, ctx: SyscallContext<'_>) -> SyscallOutcome;
+
+    /// Host-driven anonymous allocation in guest memory. Used by
+    /// `Runtime::typed_call` to stage buffer arguments (`&[u8]`,
+    /// `&str`) without requiring the guest to export an allocator.
+    ///
+    /// Default returns [`AllocError::Unsupported`] — custom handlers
+    /// without an mmap-equivalent inherit this and reject buffer args
+    /// at typed_call time. [`LinuxLike`] overrides to carve from the
+    /// guest's mmap region.
+    fn host_alloc(&mut self, _len: u64) -> Result<u64, AllocError> {
+        Err(AllocError::Unsupported)
+    }
+
+    /// Release an allocation previously returned by
+    /// [`host_alloc`](Self::host_alloc). Default is a no-op.
+    fn host_free(&mut self, _addr: u64, _len: u64) {}
 }
 
 /// Linux-like userspace handler. Holds the brk pointer and a small fd table.
@@ -187,29 +211,6 @@ impl LinuxLike {
         self.mmap_top = mmap_top;
     }
 
-    /// Host-driven mmap. Carves `len` bytes (page-rounded up) of anonymous
-    /// RW memory from the guest's mmap region and returns the base address.
-    /// Returns `Err(AllocError::OutOfMemory)` if the mmap region is full.
-    ///
-    /// This is the same path a guest's `mmap(NULL, len, RW, ANON, ...)` call
-    /// takes; from the guest's perspective the buffer was just mmap'd by
-    /// "someone" and handed to it.
-    pub fn alloc_anon(&mut self, len: u64) -> Result<u64, AllocError> {
-        // PROT_READ | PROT_WRITE = 3; MAP_PRIVATE | MAP_ANONYMOUS = 0x22.
-        let r = self.sys_mmap(0, len, 3, 0x22, -1, 0);
-        if r < 0 {
-            Err(AllocError::OutOfMemory)
-        } else {
-            Ok(r as u64)
-        }
-    }
-
-    /// Host-driven munmap counterpart to [`alloc_anon`](Self::alloc_anon).
-    /// LIFO frees are reclaimed; out-of-order frees leak address space
-    /// until the region is reset (see M12.6 docs).
-    pub fn free_anon(&mut self, addr: u64, len: u64) {
-        self.sys_munmap(addr, len);
-    }
 }
 
 /// Deny everything. Useful for sandbox-only profiles.
@@ -298,6 +299,28 @@ impl SyscallHandler for LinuxLike {
         };
         cpu.set_x(10, ret as u64);
         SyscallOutcome::Continue
+    }
+
+    /// Carve `len` bytes (page-rounded up) of anonymous RW memory from
+    /// the guest's mmap region. Same path as a guest
+    /// `mmap(NULL, len, RW, ANON, ...)` call — from the guest's
+    /// perspective the buffer was just mmap'd by "someone" and handed
+    /// to it.
+    fn host_alloc(&mut self, len: u64) -> Result<u64, AllocError> {
+        // PROT_READ | PROT_WRITE = 3; MAP_PRIVATE | MAP_ANONYMOUS = 0x22.
+        let r = self.sys_mmap(0, len, 3, 0x22, -1, 0);
+        if r < 0 {
+            Err(AllocError::OutOfMemory)
+        } else {
+            Ok(r as u64)
+        }
+    }
+
+    /// Counterpart to [`host_alloc`](Self::host_alloc). LIFO frees are
+    /// reclaimed; out-of-order frees leak address space until the
+    /// region is reset.
+    fn host_free(&mut self, addr: u64, len: u64) {
+        self.sys_munmap(addr, len);
     }
 }
 

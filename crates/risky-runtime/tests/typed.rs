@@ -139,3 +139,44 @@ mod compile_only {
         fn with_doc(x: u64);
     }
 }
+
+// A minimal `SyscallHandler` that doesn't implement `host_alloc` —
+// inherits the trait's default-returns-Unsupported behavior. Used to
+// prove typed_call is now generic over the handler.
+struct MinimalHandler;
+impl risky_runtime::SyscallHandler for MinimalHandler {
+    fn dispatch(
+        &mut self,
+        _ctx: risky_runtime::SyscallContext<'_>,
+    ) -> risky_runtime::SyscallOutcome {
+        risky_runtime::SyscallOutcome::Exit(0)
+    }
+}
+
+#[test]
+fn primitive_typed_call_works_with_custom_handler() {
+    // Primitive-only typed_call never touches the allocator, so any
+    // SyscallHandler (including one without host_alloc) works.
+    let Some(module) = load_callable() else { return };
+    let mut rt =
+        Runtime::instantiate_with(&module, RuntimeConfig::default(), MinimalHandler).unwrap();
+    let r: TypedCallResult<u64> = rt.typed_call(&module, "square", (6u64,)).unwrap();
+    assert!(matches!(r, TypedCallResult::Returned(36)));
+}
+
+#[test]
+fn buffer_typed_call_errors_with_handler_lacking_host_alloc() {
+    use risky_runtime::AllocError;
+    // Buffer args route through host_alloc — for a handler that uses
+    // the default `Unsupported` impl, that surfaces cleanly as
+    // TypedCallError::HostAlloc instead of a panic or silent error.
+    let Some(module) = load_callable() else { return };
+    let mut rt =
+        Runtime::instantiate_with(&module, RuntimeConfig::default(), MinimalHandler).unwrap();
+    let r: Result<TypedCallResult<u64>, _> =
+        rt.typed_call(&module, "sum_bytes", (b"hi" as &[u8],));
+    assert!(matches!(
+        r,
+        Err(TypedCallError::HostAlloc(AllocError::Unsupported))
+    ));
+}
