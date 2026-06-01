@@ -21,8 +21,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use risky_runtime::{
-    Engine, Limits, Module, ModuleConfig, Runtime, RuntimeConfig, Tracer, TypedCallError,
-    TypedCallResult, declare_calls,
+    Engine, Limits, Module, ModuleConfig, Runtime, Tracer, TypedCallError, TypedCallResult,
+    declare_calls,
 };
 
 // Declare the plugin's exported ABI on the host side. Each line
@@ -86,10 +86,10 @@ fn main() -> ExitCode {
 
     // 3. A sandbox profile: cap the instruction budget so a misbehaving
     //    plugin can't spin forever, and pick the fastest engine the host
-    //    supports (JIT on aarch64, fast interpreter elsewhere).
-    let sandbox = RuntimeConfig::default()
-        .with_engine(Engine::best())
-        .with_limits(Limits { instruction_limit: 10_000_000, ..Limits::default() });
+    //    supports (JIT on aarch64, fast interpreter elsewhere). The
+    //    `Runtime::builder()` chain is the recommended construction
+    //    surface — each setter chains, `.build(&module)` finalizes.
+    let sandbox_limits = Limits { instruction_limit: 10_000_000, ..Limits::default() };
 
     // 4. Invoke exported handlers through the typed wrappers — no
     //    `CallTarget::Symbol` strings, no manual argument packing.
@@ -98,7 +98,11 @@ fn main() -> ExitCode {
     //    the payload in, and hands the guest (ptr, len) — exactly
     //    as if the guest had called mmap itself.
     {
-        let mut rt = Runtime::instantiate(&module, sandbox.clone()).unwrap();
+        let mut rt = Runtime::builder()
+            .engine(Engine::best())
+            .limits(sandbox_limits.clone())
+            .build(&module)
+            .unwrap();
         report("add_one(41)", add_one(&mut rt, &module, 41));
         report("square(9)", square(&mut rt, &module, 9));
         report(
@@ -111,8 +115,11 @@ fn main() -> ExitCode {
     //    results. JIT (the default) must match the reference interp.
     println!("\nengine agreement check (square 12 -> expect 144):");
     for engine in [Engine::Reference, Engine::Fast, Engine::Jit] {
-        let cfg = sandbox.clone().with_engine(engine);
-        let mut rt = Runtime::instantiate(&module, cfg).unwrap();
+        let mut rt = Runtime::builder()
+            .engine(engine)
+            .limits(sandbox_limits.clone())
+            .build(&module)
+            .unwrap();
         report(&format!("[{engine:?}] square(12)"), square(&mut rt, &module, 12));
     }
 
@@ -120,10 +127,10 @@ fn main() -> ExitCode {
     //    the limit instead of running to completion. The typed
     //    wrapper surfaces this as `TypedCallResult::LimitReached`.
     println!("\nresource-limit enforcement (square 1_000_000, budget 1_000 insns):");
-    let tight = sandbox
-        .clone()
-        .with_limits(Limits { instruction_limit: 1_000, ..Limits::default() });
-    let mut rt = Runtime::instantiate(&module, tight).unwrap();
+    let mut rt = Runtime::builder()
+        .limits(Limits { instruction_limit: 1_000, ..Limits::default() })
+        .build(&module)
+        .unwrap();
     report("square(1_000_000)", square(&mut rt, &module, 1_000_000));
 
     // 7. Observability: attach a metering tracer and read back how
@@ -141,8 +148,11 @@ fn main() -> ExitCode {
         && let Ok(fresh) = Module::from_elf(fresh_bytes, &ModuleConfig::new())
     {
         let meter = Arc::new(Metering::default());
-        let metered = sandbox.clone().with_tracer(meter.clone());
-        let mut rt = Runtime::instantiate(&fresh, metered).unwrap();
+        let mut rt = Runtime::builder()
+            .limits(sandbox_limits.clone())
+            .tracer(meter.clone())
+            .build(&fresh)
+            .unwrap();
         report("square(20)", square(&mut rt, &fresh, 20));
         println!(
             "  blocks compiled: {}, syscalls: {}",

@@ -384,13 +384,34 @@ prioritizes that use case.
     `experimental-async` module docstring; the feature gate
     stays until the public surface settles.
 
-### Remaining M12 sub-steps
+- **M12.8 — `Runtime::builder()` chain (done).** Single
+  discoverable construction entry point.
+  - `RuntimeBuilder` struct wraps `RuntimeConfig`. Setters drop
+    the `with_` prefix and read naturally in chain context:
+    `.engine(...)`, `.limits(...)`, `.argv(...)`, `.envp(...)`,
+    `.mem_size(...)`, `.mem_base(...)`, `.stack_size(...)`,
+    `.linux_stack(...)`, `.hwcap(...)`, `.mode(...)`,
+    `.tracer(...)`, `.config(...)` (wholesale replacement),
+    `.current_config()` (inspection without consuming).
+  - Module passed at the **terminal** step (`.build(&module)`),
+    not threaded through setters. Four terminals cover the
+    constructor matrix: `build` (LinuxLike + ContigArena),
+    `build_with(handler)`, `build_sparse`, `build_sparse_with`.
+  - `Runtime::builder()` factory on `impl Runtime<LinuxLike>` is
+    the new recommended construction surface; the
+    `RuntimeConfig::default().with_*(...)` chain stays available
+    for embedders who hold config externally.
+  - `RuntimeError` now re-exported from `risky-runtime` so users
+    can name the build-result error type.
+  - `tests/builder.rs` (7 cases): builder-vs-default equivalence,
+    chained engine + limits, argv/envp flow through to guest
+    (`echo_argc → Exited(3)`), `mem_size` flow, `build_sparse`,
+    `build_with` with a counting handler, `current_config`
+    inspection.
+  - `mcp-plugin` example reworked to lead with the builder
+    pattern (`Runtime::builder().engine(...).build(&module)`).
 
-- **M12.8 — `Runtime::builder()` chain.** Replace the current
-  `RuntimeConfig::default().with_*(…)` chain with a builder
-  type that accumulates and validates at `.build()`. Goal:
-  `Runtime::builder().module(m).engine(Engine::Jit).limits(l).build()?`.
-  Doesn't change semantics, just the public ergonomic shape.
+### Remaining M12 sub-steps
 
 - **M12.9 — Stable-surface `cargo doc` pass.** Audit every
   `pub` item, document with `#[doc]`, tighten `pub` vs

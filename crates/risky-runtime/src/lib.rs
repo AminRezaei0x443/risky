@@ -41,7 +41,7 @@ pub use limits::{CancelToken, LimitState, Limits};
 pub use module::{Module, ModuleConfig};
 pub use runtime::{
     CALL_RETURN_SENTINEL, CallError, CallResult, CallTarget, Engine, HeapLayout, RunMode,
-    RunOutcome, Runtime, RuntimeConfig, Snapshot,
+    RunOutcome, Runtime, RuntimeBuilder, RuntimeConfig, RuntimeError, Snapshot,
 };
 pub use risky_syscall::AllocError;
 pub use tracer::Tracer;

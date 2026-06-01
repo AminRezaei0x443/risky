@@ -185,6 +185,172 @@ impl RuntimeConfig {
     }
 }
 
+/// Fluent builder for [`Runtime`]. The recommended construction path:
+///
+/// ```no_run
+/// # use risky_runtime::{Engine, Runtime, Module, ModuleConfig};
+/// # let bytes: Vec<u8> = vec![];
+/// # let module = Module::from_elf(bytes, &ModuleConfig::new()).unwrap();
+/// let mut rt = Runtime::builder()
+///     .engine(Engine::Jit)
+///     .mem_size(16 * 1024 * 1024)
+///     .build(&module)
+///     .unwrap();
+/// ```
+///
+/// Each setter consumes and returns `self` so calls chain. The
+/// terminal `.build(&module)` (or `.build_with` / `.build_sparse`)
+/// constructs the runtime and returns ownership.
+#[derive(Clone, Debug)]
+pub struct RuntimeBuilder {
+    cfg: RuntimeConfig,
+}
+
+impl Default for RuntimeBuilder {
+    fn default() -> Self {
+        Self { cfg: RuntimeConfig::default() }
+    }
+}
+
+impl RuntimeBuilder {
+    /// Equivalent to [`Runtime::builder`]; spell out a fresh builder
+    /// from anywhere a `RuntimeBuilder` is in scope.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the execution engine (default: [`Engine::best`]).
+    #[must_use]
+    pub fn engine(mut self, e: Engine) -> Self {
+        self.cfg.engine = e;
+        self
+    }
+
+    /// Set resource limits (default: `Limits::default()`).
+    #[must_use]
+    pub fn limits(mut self, l: Limits) -> Self {
+        self.cfg.limits = l;
+        self
+    }
+
+    /// Set guest argv (default: `[b"program"]`).
+    #[must_use]
+    pub fn argv(mut self, argv: Vec<Vec<u8>>) -> Self {
+        self.cfg.argv = argv;
+        self
+    }
+
+    /// Set guest envp as `KEY=VAL` byte strings (default: empty).
+    #[must_use]
+    pub fn envp(mut self, envp: Vec<Vec<u8>>) -> Self {
+        self.cfg.envp = envp;
+        self
+    }
+
+    /// Set the guest memory window size in bytes (default: 64 MiB).
+    /// Also pushes `stack_top` to the new ceiling.
+    #[must_use]
+    pub fn mem_size(mut self, n: usize) -> Self {
+        self.cfg.mem_size = n;
+        self.cfg.stack_top = n as u64;
+        self
+    }
+
+    /// Set the guest memory base address (default: 0).
+    #[must_use]
+    pub fn mem_base(mut self, base: u64) -> Self {
+        self.cfg.mem_base = base;
+        self
+    }
+
+    /// Set the stack region size (default: 256 KiB).
+    #[must_use]
+    pub fn stack_size(mut self, n: u64) -> Self {
+        self.cfg.stack_size = n;
+        self
+    }
+
+    /// Toggle the Linux-style initial stack (argv/envp/auxv) setup.
+    /// Default: on. Turn off for bare-metal entry without a libc.
+    #[must_use]
+    pub fn linux_stack(mut self, on: bool) -> Self {
+        self.cfg.linux_stack = on;
+        self
+    }
+
+    /// Set the HWCAP bits advertised via AT_HWCAP (default:
+    /// `HWCAP_IMAC`).
+    #[must_use]
+    pub fn hwcap(mut self, hwcap: u64) -> Self {
+        self.cfg.hwcap = hwcap;
+        self
+    }
+
+    /// Set the run mode (default: `RunMode::Userspace`).
+    #[must_use]
+    pub fn mode(mut self, mode: RunMode) -> Self {
+        self.cfg.mode = mode;
+        self
+    }
+
+    /// Attach an observability tracer (default: none).
+    #[must_use]
+    pub fn tracer(mut self, t: Arc<dyn Tracer>) -> Self {
+        self.cfg.tracer = Some(t);
+        self
+    }
+
+    /// Replace the accumulated config wholesale. Useful when most of
+    /// the config is held externally and the builder is just used for
+    /// the final construction step.
+    #[must_use]
+    pub fn config(mut self, cfg: RuntimeConfig) -> Self {
+        self.cfg = cfg;
+        self
+    }
+
+    /// View the accumulated config without consuming the builder.
+    #[must_use]
+    pub fn current_config(&self) -> &RuntimeConfig {
+        &self.cfg
+    }
+
+    /// Terminal step: construct a Runtime with the default
+    /// [`LinuxLike`] handler + [`ContigArena`] backend.
+    pub fn build(self, module: &Module) -> Result<Runtime, RuntimeError> {
+        Runtime::instantiate(module, self.cfg)
+    }
+
+    /// Construct a Runtime with a custom syscall handler.
+    pub fn build_with<H: SyscallHandler>(
+        self,
+        module: &Module,
+        handler: H,
+    ) -> Result<Runtime<H>, RuntimeError> {
+        Runtime::instantiate_with(module, self.cfg, handler)
+    }
+
+    /// Construct a Runtime backed by [`SparsePages`] instead of the
+    /// default [`ContigArena`].
+    pub fn build_sparse(
+        self,
+        module: &Module,
+    ) -> Result<Runtime<LinuxLike, SparsePages>, RuntimeError> {
+        Runtime::instantiate_sparse(module, self.cfg)
+    }
+
+    /// Construct a SparsePages-backed Runtime with a custom syscall
+    /// handler.
+    pub fn build_sparse_with<H: SyscallHandler>(
+        self,
+        module: &Module,
+        handler: H,
+    ) -> Result<Runtime<H, SparsePages>, RuntimeError> {
+        Runtime::instantiate_sparse_with(module, self.cfg, handler)
+    }
+}
+
 pub struct Runtime<H: SyscallHandler = LinuxLike, M: LoaderMemory = ContigArena> {
     cpu: Cpu64,
     mem: M,
@@ -1124,6 +1290,13 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
 }
 
 impl Runtime<LinuxLike> {
+    /// Start a fluent [`RuntimeBuilder`]. The recommended entry point
+    /// for constructing a Runtime.
+    #[must_use]
+    pub fn builder() -> RuntimeBuilder {
+        RuntimeBuilder::new()
+    }
+
     /// Default instantiation with the LinuxLike handler.
     pub fn instantiate(module: &Module, cfg: RuntimeConfig) -> Result<Self, RuntimeError> {
         let mut rt = Self::instantiate_with(module, cfg, LinuxLike::new())?;
