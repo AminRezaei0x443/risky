@@ -661,7 +661,12 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     /// Custom handlers without an mmap-equivalent return
     /// [`AllocError::Unsupported`].
     pub fn host_alloc(&mut self, len: u64) -> Result<u64, AllocError> {
-        match self.mediator.check(CapCheck::MemAlloc { len }) {
+        let op = CapCheck::MemAlloc { len };
+        let decision = self.mediator.check(op);
+        if let Some(t) = &self.cfg.tracer {
+            t.on_cap_check(&op, &decision);
+        }
+        match decision {
             CapDecision::Allow => self.syscalls.host_alloc(len),
             CapDecision::Deny(_) => Err(AllocError::Denied),
         }

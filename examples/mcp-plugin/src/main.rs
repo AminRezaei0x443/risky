@@ -21,8 +21,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use risky_runtime::{
-    Engine, Limits, Module, ModuleConfig, Runtime, Tracer, TypedCallError, TypedCallResult,
-    declare_calls,
+    CapCheck, CapDecision, Engine, Limits, Module, ModuleConfig, Runtime, Tracer, TypedCallError,
+    TypedCallResult, declare_calls,
 };
 
 // Declare the plugin's exported ABI on the host side. Each line
@@ -39,11 +39,14 @@ declare_calls! {
 
 /// A `Tracer` that meters plugin activity — the kind of thing a host
 /// uses to bill compute or enforce policy. Counts JIT block compiles
-/// (cold-start work) and syscalls (capability surface).
+/// (cold-start work), syscalls (host-touchpoint surface), and
+/// capability checks (the M13.2/M13.3 audit trail).
 #[derive(Default)]
 struct Metering {
     compiles: AtomicU64,
     syscalls: AtomicU64,
+    cap_allows: AtomicU64,
+    cap_denies: AtomicU64,
 }
 
 impl Tracer for Metering {
@@ -52,6 +55,12 @@ impl Tracer for Metering {
     }
     fn on_syscall(&self, _nr: u64) {
         self.syscalls.fetch_add(1, Ordering::Relaxed);
+    }
+    fn on_cap_check(&self, _op: &CapCheck, decision: &CapDecision) {
+        match decision {
+            CapDecision::Allow => self.cap_allows.fetch_add(1, Ordering::Relaxed),
+            CapDecision::Deny(_) => self.cap_denies.fetch_add(1, Ordering::Relaxed),
+        };
     }
 }
 
@@ -154,10 +163,15 @@ fn main() -> ExitCode {
             .build(&fresh)
             .unwrap();
         report("square(20)", square(&mut rt, &fresh, 20));
+        // Exercise a buffer call too so the cap audit has something
+        // to show.
+        report("sum_bytes(b\"hi\")", sum_bytes(&mut rt, &fresh, b"hi"));
         println!(
-            "  blocks compiled: {}, syscalls: {}",
+            "  blocks compiled: {}, syscalls: {}, cap allows: {}, cap denies: {}",
             meter.compiles.load(Ordering::Relaxed),
             meter.syscalls.load(Ordering::Relaxed),
+            meter.cap_allows.load(Ordering::Relaxed),
+            meter.cap_denies.load(Ordering::Relaxed),
         );
     }
 

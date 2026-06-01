@@ -574,6 +574,24 @@ Default-deny; the host explicitly grants.
     explicitly `.caps(Caps::empty().grant(...))` to opt into
     enforcement.
 
+- **M13.3 — Capability auditing via Tracer (done).** Each
+  `Mediator::check` consultation now fires through the M12.2
+  Tracer surface, so an embedder can build a complete audit
+  trail of which capabilities a plugin touched.
+  - New `Tracer::on_cap_check(&self, op: &CapCheck, decision:
+    &CapDecision)` with default no-op impl. Fires before the
+    gated operation runs, for both Allow and Deny outcomes.
+  - Wired into `Runtime::host_alloc` (the M13.2 gate site).
+    Future M13.x cap-check sites will all route through the
+    same hook — one place to subscribe for full audit.
+  - `tests/cap_audit.rs` (4 cases): recording tracer captures
+    Allow event for `host_alloc` with `Cap::Mem`; captures
+    Deny(NotGranted("Mem")) without; full trail across multiple
+    calls; no-tracer path doesn't break gating.
+  - `mcp-plugin` example's `Metering` tracer extended to count
+    cap allows / denies, demonstrating the safeMCP billing +
+    audit pattern in one place.
+
 **Deliverables:**
 
 - **Capability vocabulary.** A small, complete set of

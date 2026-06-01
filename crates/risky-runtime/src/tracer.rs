@@ -16,6 +16,8 @@
 //! tracer is attached the cost is a single `Option` check per event
 //! site.
 
+use crate::caps::{CapCheck, CapDecision};
+
 /// Observability callback sink. See the [module docs](self).
 pub trait Tracer: Send + Sync {
     /// A basic block was freshly compiled to native code and installed
@@ -49,5 +51,18 @@ pub trait Tracer: Send + Sync {
     /// `"output_byte_limit"`, `"wall_deadline"`, `"cancelled"`).
     fn on_limit(&self, which: &str) {
         let _ = which;
+    }
+
+    /// The capability [`Mediator`](crate::Mediator) was consulted for
+    /// an operation (M13.2). Fires for both `Allow` and `Deny`
+    /// decisions, before the gated operation runs. Use this to build
+    /// an audit log of every capability a plugin touches.
+    ///
+    /// Currently fires only from
+    /// [`Runtime::host_alloc`](crate::Runtime::host_alloc); future
+    /// M13.x gate sites (file/net/clock/rng/spawn syscalls) will all
+    /// route through this same hook.
+    fn on_cap_check(&self, op: &CapCheck, decision: &CapDecision) {
+        let _ = (op, decision);
     }
 }
