@@ -514,6 +514,37 @@ prioritizes that use case.
 declarative capability the host supplies at instantiation.
 Default-deny; the host explicitly grants.
 
+**Progress:**
+
+- **M13.1 — Capability vocabulary + builder integration (done).**
+  Types only; enforcement deferred to M13.2.
+  - `Cap` enum with all seven variants from the design
+    (`Mem`/`File`/`Net`/`Spawn`/`Time`/`Rng`/`Cycles`).
+  - Supporting types: `PathPattern` (`Exact`/`Prefix`/`Glob` +
+    `any()` wildcard), `FileOps` struct with `STAT`/`READ`/`ALL`
+    constants, `NetTarget` (`Host`/`Cidr`/`Any`), `ModuleHash`
+    (`[u8; 32]` sha256), `RngSource` (`HostEntropy` /
+    `Deterministic { seed }`).
+  - `Caps` collection — `empty()` is the future default-deny
+    baseline; `permissive_legacy()` grants every kind with a
+    wildcard pattern (the M13.1 default for migration);
+    `grant(Cap)` chains; `iter()` / `len()` / `is_empty()` for
+    inspection.
+  - Wired into `RuntimeConfig` (default = `permissive_legacy`),
+    `RuntimeConfig::with_caps`, and
+    `RuntimeBuilder::caps(...)`.
+  - Re-exported from `risky-runtime`.
+  - `tests/caps.rs` (8 cases): empty / permissive
+    constructors, chained grants, default config carries
+    permissive_legacy, builder setter, PathPattern wildcard,
+    FileOps constants, all-variants-construct smoke test.
+  - Embedders can already write `.caps(Caps::empty().grant(...))`
+    against the API; M13.2 will start enforcing.
+
+  M13.2 will flip the default to `Caps::empty()` and existing
+  call sites will need to migrate (the migration is just adding
+  `.caps(Caps::permissive_legacy())` to keep current behavior).
+
 **Deliverables:**
 
 - **Capability vocabulary.** A small, complete set of

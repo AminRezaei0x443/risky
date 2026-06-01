@@ -1,0 +1,185 @@
+//! Capability vocabulary for the M13 sandbox.
+//!
+//! **M13.1 — vocabulary only.** This module defines the *shape* of
+//! the capability system. Embedders can already declare what a plugin
+//! is allowed to do via [`Caps`] + [`RuntimeBuilder::caps`], but
+//! **enforcement is not yet wired**. M13.2 will land the `Mediator`
+//! trait that gates syscalls against the declared caps; M13.3 wires
+//! audit hooks through the M12.2 tracer; M13.4 adds compile-time
+//! manifest validation.
+//!
+//! The intent of shipping vocabulary before enforcement is to lock
+//! the public API shape early — so embedders writing M13.x callers
+//! don't have to rewrite once gating lands.
+//!
+//! # Default-deny is the eventual discipline
+//!
+//! M13's design (per `docs/roadmap-m11-plus.md`) is "default-deny;
+//! the host explicitly grants." For M13.1 the default is
+//! [`Caps::permissive_legacy`] so existing code keeps working without
+//! changes; M13.2 will flip the default to [`Caps::empty`] and
+//! existing call sites will need to opt into `permissive_legacy()`
+//! explicitly or migrate to a tighter cap set.
+
+use std::ops::Range;
+use std::time::Duration;
+
+/// One declarative capability the embedder grants to a plugin.
+///
+/// Variants mirror the roadmap M13 deliverables. Not all inner types
+/// are final — M13.2 may refine `PathPattern` and `NetTarget` once
+/// gating implementations land.
+#[derive(Clone, Debug)]
+pub enum Cap {
+    /// Guest may read / write within the given address ranges. The
+    /// arena itself is bounded by `mem_size`; this further restricts
+    /// what guest code can touch via the typed-call buffer ABI or
+    /// direct memory ops.
+    Mem { read: Range<u64>, write: Range<u64> },
+    /// Guest may open host files matching these patterns, with the
+    /// given operation set.
+    File { paths: Vec<PathPattern>, ops: FileOps },
+    /// Guest may dial these network endpoints and listen on these
+    /// host ports.
+    Net { dial: Vec<NetTarget>, listen: Vec<u16> },
+    /// Guest may invoke sub-plugins whose module hash matches.
+    /// Empty `Vec` = no children allowed.
+    Spawn { children: Vec<ModuleHash> },
+    /// Clock precision the guest sees (coarse for side-channel
+    /// mitigation; finer for plugins that need real timing).
+    Time { resolution: Duration },
+    /// Randomness source — host entropy or a deterministic seed for
+    /// replayable test runs.
+    Rng { source: RngSource },
+    /// Instruction budget per invocation. `0` = unlimited (matches
+    /// the [`Limits`](crate::Limits) convention).
+    Cycles { max: u64 },
+}
+
+/// File path matching for [`Cap::File`].
+#[derive(Clone, Debug)]
+pub enum PathPattern {
+    /// Match an exact host path.
+    Exact(String),
+    /// Match any host path starting with this prefix. An empty prefix
+    /// matches every path — used by [`Caps::permissive_legacy`].
+    Prefix(String),
+    /// Shell-style glob (e.g. `/var/log/*.log`). Glob matching is
+    /// implemented by the M13.2 mediator.
+    Glob(String),
+}
+
+impl PathPattern {
+    /// Wildcard pattern matching every path. Equivalent to
+    /// `PathPattern::Prefix(String::new())`.
+    #[must_use]
+    pub fn any() -> Self {
+        PathPattern::Prefix(String::new())
+    }
+}
+
+/// Operation set for [`Cap::File`]. Each field independently grants
+/// the corresponding host filesystem op.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FileOps {
+    pub read: bool,
+    pub write: bool,
+    pub stat: bool,
+}
+
+impl FileOps {
+    /// `stat` only — guest can check existence but not read or write.
+    pub const STAT: Self = Self { read: false, write: false, stat: true };
+    /// Read + stat.
+    pub const READ: Self = Self { read: true, write: false, stat: true };
+    /// Full filesystem access: read + write + stat.
+    pub const ALL: Self = Self { read: true, write: true, stat: true };
+}
+
+/// Network endpoint for [`Cap::Net`].
+#[derive(Clone, Debug)]
+pub enum NetTarget {
+    /// Specific host (DNS name or literal IP) and port.
+    Host(String, u16),
+    /// CIDR block (e.g. `"10.0.0.0/8"`).
+    Cidr(String),
+    /// Any endpoint — used by [`Caps::permissive_legacy`].
+    Any,
+}
+
+/// Module identity for [`Cap::Spawn`]. SHA-256 of the canonical ELF
+/// bytes; computed by the embedder.
+pub type ModuleHash = [u8; 32];
+
+/// Source of randomness for [`Cap::Rng`].
+#[derive(Clone, Debug)]
+pub enum RngSource {
+    /// Real host entropy (e.g. `/dev/urandom`).
+    HostEntropy,
+    /// Deterministic stream from a fixed seed — for replay-correct
+    /// test runs.
+    Deterministic { seed: u64 },
+}
+
+/// Set of capabilities granted to a plugin at instantiation.
+///
+/// Construct via [`Caps::empty`] (default-deny — the M13.2 endpoint)
+/// or [`Caps::permissive_legacy`] (open — the M13.1 default for
+/// migration). Add individual grants with [`Caps::grant`].
+#[derive(Clone, Debug, Default)]
+pub struct Caps {
+    granted: Vec<Cap>,
+}
+
+impl Caps {
+    /// No capabilities granted. Reserved as the future default-deny
+    /// baseline once M13.2 lands enforcement.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Migration helper: grant every capability with a permissive
+    /// pattern. Existing pre-M13 callers get this implicitly via
+    /// [`RuntimeConfig::default`](crate::RuntimeConfig). New code
+    /// should grant only what's needed.
+    #[must_use]
+    pub fn permissive_legacy() -> Self {
+        Self {
+            granted: vec![
+                Cap::Mem { read: 0..u64::MAX, write: 0..u64::MAX },
+                Cap::File { paths: vec![PathPattern::any()], ops: FileOps::ALL },
+                Cap::Net { dial: vec![NetTarget::Any], listen: vec![] },
+                Cap::Spawn { children: vec![] },
+                Cap::Time { resolution: Duration::from_nanos(1) },
+                Cap::Rng { source: RngSource::HostEntropy },
+                Cap::Cycles { max: u64::MAX },
+            ],
+        }
+    }
+
+    /// Append one grant. Fluent — chain via
+    /// `Caps::empty().grant(...).grant(...)`.
+    #[must_use]
+    pub fn grant(mut self, cap: Cap) -> Self {
+        self.granted.push(cap);
+        self
+    }
+
+    /// Iterate all granted caps in declaration order.
+    pub fn iter(&self) -> impl Iterator<Item = &Cap> {
+        self.granted.iter()
+    }
+
+    /// Number of grants in the set.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.granted.len()
+    }
+
+    /// True if no caps are granted (default-deny baseline).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.granted.is_empty()
+    }
+}

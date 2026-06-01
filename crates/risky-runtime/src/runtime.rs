@@ -1,5 +1,6 @@
 //! Mutable instance state and the M0 run loop.
 
+use crate::caps::Caps;
 use crate::limits::{LimitState, Limits};
 use crate::module::Module;
 use crate::tracer::Tracer;
@@ -95,6 +96,11 @@ pub struct RuntimeConfig {
     /// Optional observability sink. `None` (default) means no tracing
     /// overhead. Set via [`RuntimeConfig::with_tracer`].
     pub tracer: Option<Arc<dyn Tracer>>,
+    /// Capabilities granted to the guest. Default is
+    /// [`Caps::permissive_legacy`] so pre-M13 code keeps working;
+    /// enforcement lands in M13.2. New code should construct via
+    /// [`Caps::empty`] and explicitly grant.
+    pub caps: Caps,
 }
 
 impl std::fmt::Debug for RuntimeConfig {
@@ -112,6 +118,7 @@ impl std::fmt::Debug for RuntimeConfig {
             .field("mode", &self.mode)
             .field("engine", &self.engine)
             .field("tracer", &self.tracer.as_ref().map(|_| "<tracer>"))
+            .field("caps", &self.caps)
             .finish()
     }
 }
@@ -134,6 +141,7 @@ impl Default for RuntimeConfig {
             mode: RunMode::Userspace,
             engine: Engine::best(),
             tracer: None,
+            caps: Caps::permissive_legacy(),
         }
     }
 }
@@ -152,6 +160,14 @@ impl RuntimeConfig {
     #[must_use]
     pub fn with_tracer(mut self, tracer: Arc<dyn Tracer>) -> Self {
         self.tracer = Some(tracer);
+        self
+    }
+
+    /// Fluent setter for the granted [`Caps`]. Default:
+    /// [`Caps::permissive_legacy`] (M13.1; enforcement lands in M13.2).
+    #[must_use]
+    pub fn with_caps(mut self, caps: Caps) -> Self {
+        self.caps = caps;
         self
     }
 
@@ -298,6 +314,16 @@ impl RuntimeBuilder {
     #[must_use]
     pub fn tracer(mut self, t: Arc<dyn Tracer>) -> Self {
         self.cfg.tracer = Some(t);
+        self
+    }
+
+    /// Grant capabilities. Default (M13.1):
+    /// [`Caps::permissive_legacy`]; new code should construct via
+    /// [`Caps::empty`] and grant explicitly. Enforcement lands in
+    /// M13.2.
+    #[must_use]
+    pub fn caps(mut self, caps: Caps) -> Self {
+        self.cfg.caps = caps;
         self
     }
 
