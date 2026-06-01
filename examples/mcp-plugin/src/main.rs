@@ -21,8 +21,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use risky_runtime::{
-    CapCheck, CapDecision, Engine, Limits, Module, ModuleConfig, Runtime, Tracer, TypedCallError,
-    TypedCallResult, declare_calls,
+    Cap, CapCheck, CapDecision, Caps, Engine, Limits, Manifest, Module, ModuleConfig, Runtime,
+    Tracer, TypedCallError, TypedCallResult, declare_calls,
 };
 
 // Declare the plugin's exported ABI on the host side. Each line
@@ -141,6 +141,23 @@ fn main() -> ExitCode {
         .build(&module)
         .unwrap();
     report("square(1_000_000)", square(&mut rt, &module, 1_000_000));
+
+    // 6b. Manifest validation: plugins advertise required caps; the
+    //     host's grant set is checked at instantiate. Missing kinds
+    //     fail fast — the guest never runs.
+    println!("\nmanifest mismatch fails fast (plugin wants Net, host grants empty):");
+    let strict_manifest = Manifest::empty().requires(Cap::Net {
+        dial: vec![],
+        listen: vec![],
+    });
+    match Runtime::builder()
+        .caps(Caps::empty())
+        .manifest(strict_manifest)
+        .build(&module)
+    {
+        Ok(_) => println!("  unexpectedly built"),
+        Err(e) => println!("  refused at build: {e}"),
+    }
 
     // 7. Observability: attach a metering tracer and read back how
     //    much work an invocation cost. Used in production hosts to

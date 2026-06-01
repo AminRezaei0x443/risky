@@ -592,6 +592,37 @@ Default-deny; the host explicitly grants.
     cap allows / denies, demonstrating the safeMCP billing +
     audit pattern in one place.
 
+- **M13.4 — Manifest validation (done).** Plugins declare which
+  capabilities they require; the host's granted caps are
+  cross-checked at `instantiate` and mismatches fail fast — the
+  guest never runs.
+  - New `Manifest` struct + fluent API: `Manifest::empty()`,
+    `.requires(Cap)`, `.required() -> &Caps`, `.is_empty()`.
+  - `Manifest::validate(&Caps) -> Result<(), ManifestError>`.
+    **v1: kind-only check** — required cap variant must appear
+    in granted caps. Inner-scope subsumption (path-prefix
+    overlap, address-range containment) is banked for M13.x
+    once gating implementations need it.
+  - New `ManifestError::Unsatisfied { cap_kind }` + display
+    impl. Bubbles up as `RuntimeError::ManifestUnsatisfied`
+    from both `instantiate_with` and `instantiate_sparse_with`.
+  - `RuntimeConfig.manifest: Manifest` (default empty),
+    `RuntimeConfig::with_manifest`, `RuntimeBuilder::manifest`.
+  - `tests/manifest.rs` (7 cases): empty validates against
+    empty; missing kind fails with right cap_kind; kind-only
+    check passes a scope mismatch (documented limitation);
+    multi-requirement validation; `instantiate` fails fast on
+    mismatch; succeeds when satisfied; default-empty manifest
+    doesn't block pre-M13 callers.
+  - `mcp-plugin` example demonstrates fail-fast: plugin
+    requires `Cap::Net`, host grants `Caps::empty()` → `build`
+    returns `manifest requires \`Cap::Net\` but it was not granted`
+    before any guest code runs.
+  - **Banked**: TOML sidecar / ELF-embedded manifests (would
+    add `toml` dep; defer until concrete use case). Scope
+    subsumption (path/range/port overlap) — needed once
+    relevant gates land.
+
 **Deliverables:**
 
 - **Capability vocabulary.** A small, complete set of

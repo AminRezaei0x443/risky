@@ -286,3 +286,115 @@ impl Mediator for CapMediator {
         }
     }
 }
+
+/// Declaration of the capabilities a plugin requires.
+///
+/// At [`Runtime::instantiate`](crate::Runtime::instantiate) the host's
+/// granted [`Caps`] are validated against the manifest — if the
+/// plugin requires `Cap::File` but the host hasn't granted any
+/// `Cap::File`, instantiation fails fast with a clear error instead
+/// of the guest hitting a denial mid-execution.
+///
+/// **M13.4 v1**: kind-only check. Future M13.x will tighten to
+/// scope subsumption (e.g. required path prefix is covered by the
+/// granted prefix).
+///
+/// Currently constructed inline via the fluent API:
+///
+/// ```
+/// # use risky_runtime::{Cap, FileOps, Manifest, PathPattern};
+/// let m = Manifest::empty()
+///     .requires(Cap::Cycles { max: 10_000_000 })
+///     .requires(Cap::File {
+///         paths: vec![PathPattern::Prefix("/tmp/safe/".into())],
+///         ops: FileOps::READ,
+///     });
+/// ```
+///
+/// Sidecar TOML loading and ELF-embedded manifests are tracked as
+/// M13.x follow-ups — they're sugar over this core API.
+#[derive(Clone, Debug, Default)]
+pub struct Manifest {
+    required: Caps,
+}
+
+impl Manifest {
+    /// Empty manifest — the plugin requires no capabilities. The
+    /// default; validation against any granted [`Caps`] succeeds.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Declare that the plugin requires this capability. Chains
+    /// fluently.
+    #[must_use]
+    pub fn requires(mut self, cap: Cap) -> Self {
+        self.required = self.required.grant(cap);
+        self
+    }
+
+    /// View the required-caps set.
+    #[must_use]
+    pub fn required(&self) -> &Caps {
+        &self.required
+    }
+
+    /// True if no requirements are declared.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.required.is_empty()
+    }
+
+    /// Verify the granted [`Caps`] satisfy every requirement. v1
+    /// check is **kind-only**: each required cap variant must
+    /// appear in `granted` at least once; inner-scope subsumption
+    /// (path prefix, address range) is not yet enforced.
+    pub fn validate(&self, granted: &Caps) -> Result<(), ManifestError> {
+        for req in self.required.iter() {
+            let satisfied = granted
+                .iter()
+                .any(|g| std::mem::discriminant(g) == std::mem::discriminant(req));
+            if !satisfied {
+                return Err(ManifestError::Unsatisfied {
+                    cap_kind: cap_kind_name(req),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Why a [`Manifest::validate`] check failed.
+#[derive(Debug, Clone)]
+pub enum ManifestError {
+    /// A required capability kind was not present in the granted
+    /// set. (Inner-scope mismatches will get a more specific variant
+    /// once subsumption checking lands.)
+    Unsatisfied { cap_kind: &'static str },
+}
+
+impl std::fmt::Display for ManifestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ManifestError::Unsatisfied { cap_kind } => {
+                write!(f, "manifest requires `Cap::{cap_kind}` but it was not granted")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ManifestError {}
+
+/// String name of a [`Cap`] variant for diagnostic output.
+fn cap_kind_name(c: &Cap) -> &'static str {
+    match c {
+        Cap::Mem { .. } => "Mem",
+        Cap::File { .. } => "File",
+        Cap::Net { .. } => "Net",
+        Cap::Spawn { .. } => "Spawn",
+        Cap::Time { .. } => "Time",
+        Cap::Rng { .. } => "Rng",
+        Cap::Cycles { .. } => "Cycles",
+    }
+}

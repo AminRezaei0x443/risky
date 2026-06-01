@@ -1,6 +1,6 @@
 //! Mutable instance state and the M0 run loop.
 
-use crate::caps::{CapCheck, CapDecision, CapMediator, Caps, Mediator};
+use crate::caps::{CapCheck, CapDecision, CapMediator, Caps, Manifest, ManifestError, Mediator};
 use crate::limits::{LimitState, Limits};
 use crate::module::Module;
 use crate::tracer::Tracer;
@@ -101,6 +101,11 @@ pub struct RuntimeConfig {
     /// enforcement lands in M13.2. New code should construct via
     /// [`Caps::empty`] and explicitly grant.
     pub caps: Caps,
+    /// Plugin manifest — declares the capabilities the plugin requires.
+    /// Validated against `caps` at instantiate time; mismatches fail
+    /// fast with [`RuntimeError::ManifestUnsatisfied`]. Default is
+    /// [`Manifest::empty`] (no requirements, no validation).
+    pub manifest: Manifest,
 }
 
 impl std::fmt::Debug for RuntimeConfig {
@@ -119,6 +124,7 @@ impl std::fmt::Debug for RuntimeConfig {
             .field("engine", &self.engine)
             .field("tracer", &self.tracer.as_ref().map(|_| "<tracer>"))
             .field("caps", &self.caps)
+            .field("manifest", &self.manifest)
             .finish()
     }
 }
@@ -142,6 +148,7 @@ impl Default for RuntimeConfig {
             engine: Engine::best(),
             tracer: None,
             caps: Caps::permissive_legacy(),
+            manifest: Manifest::empty(),
         }
     }
 }
@@ -168,6 +175,15 @@ impl RuntimeConfig {
     #[must_use]
     pub fn with_caps(mut self, caps: Caps) -> Self {
         self.caps = caps;
+        self
+    }
+
+    /// Fluent setter for the plugin [`Manifest`]. Validated against
+    /// `caps` at instantiate. Default: [`Manifest::empty`] (no
+    /// requirements declared).
+    #[must_use]
+    pub fn with_manifest(mut self, manifest: Manifest) -> Self {
+        self.manifest = manifest;
         self
     }
 
@@ -217,15 +233,9 @@ impl RuntimeConfig {
 /// Each setter consumes and returns `self` so calls chain. The
 /// terminal `.build(&module)` (or `.build_with` / `.build_sparse`)
 /// constructs the runtime and returns ownership.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct RuntimeBuilder {
     cfg: RuntimeConfig,
-}
-
-impl Default for RuntimeBuilder {
-    fn default() -> Self {
-        Self { cfg: RuntimeConfig::default() }
-    }
 }
 
 impl RuntimeBuilder {
@@ -324,6 +334,16 @@ impl RuntimeBuilder {
     #[must_use]
     pub fn caps(mut self, caps: Caps) -> Self {
         self.cfg.caps = caps;
+        self
+    }
+
+    /// Declare the plugin [`Manifest`] (required capabilities). The
+    /// granted caps are validated against this at `.build()` —
+    /// missing kinds fail fast with
+    /// [`RuntimeError::ManifestUnsatisfied`].
+    #[must_use]
+    pub fn manifest(mut self, manifest: Manifest) -> Self {
+        self.cfg.manifest = manifest;
         self
     }
 
@@ -445,6 +465,10 @@ pub enum RuntimeError {
     Load(#[from] risky_elf::LoadError),
     #[error("stack top {stack_top:#x} above arena end {arena_end:#x}")]
     StackOutOfRange { stack_top: u64, arena_end: u64 },
+    /// Plugin manifest required a capability the host didn't grant.
+    /// Caught at `instantiate` — the guest never runs.
+    #[error("manifest unsatisfied: {0}")]
+    ManifestUnsatisfied(#[from] ManifestError),
 }
 
 impl<H: SyscallHandler> Runtime<H, ContigArena> {
@@ -456,6 +480,7 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
         cfg: RuntimeConfig,
         syscalls: H,
     ) -> Result<Self, RuntimeError> {
+        cfg.manifest.validate(&cfg.caps)?;
         let arena_end = cfg.mem_base + cfg.mem_size as u64;
         if cfg.linux_stack && cfg.stack_top > arena_end {
             return Err(RuntimeError::StackOutOfRange {
@@ -554,6 +579,7 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
         cfg: RuntimeConfig,
         syscalls: H,
     ) -> Result<Self, RuntimeError> {
+        cfg.manifest.validate(&cfg.caps)?;
         let mut mem = SparsePages::new();
         let opts = LoadOptions {
             page_size: module.page_size,
@@ -750,7 +776,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                         None
                     }
                     SyscallOutcome::Exit(code) => {
-                        self.finalize_run_state(&state);
+                        self.finalize_run_state(state);
                         Some(RunOutcome::Exited(code))
                     }
                 }
