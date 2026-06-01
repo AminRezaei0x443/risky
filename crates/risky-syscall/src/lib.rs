@@ -27,6 +27,9 @@ pub enum AllocError {
     /// [`SyscallHandler`] default returns this; concrete handlers like
     /// [`LinuxLike`] override to do real mmap-backed allocation.
     Unsupported,
+    /// Allocation denied by the runtime's capability mediator. The
+    /// embedder hasn't granted the required `Cap::Mem`.
+    Denied,
 }
 
 impl std::fmt::Display for AllocError {
@@ -34,6 +37,7 @@ impl std::fmt::Display for AllocError {
         match self {
             AllocError::OutOfMemory => write!(f, "guest mmap region is full"),
             AllocError::Unsupported => write!(f, "handler does not support host_alloc"),
+            AllocError::Denied => write!(f, "denied by capability mediator"),
         }
     }
 }

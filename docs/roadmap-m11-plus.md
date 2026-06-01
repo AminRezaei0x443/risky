@@ -541,9 +541,38 @@ Default-deny; the host explicitly grants.
   - Embedders can already write `.caps(Caps::empty().grant(...))`
     against the API; M13.2 will start enforcing.
 
-  M13.2 will flip the default to `Caps::empty()` and existing
-  call sites will need to migrate (the migration is just adding
-  `.caps(Caps::permissive_legacy())` to keep current behavior).
+- **M13.2 — Mediator trait + first gate (done).** Establishes the
+  gating pattern. One end-to-end gate (`host_alloc` against
+  `Cap::Mem`) lives in the codebase; future M13.x adds more gates
+  per syscall as the surface grows.
+  - `Mediator` trait — `fn check(&self, op: CapCheck) -> CapDecision`.
+    Pluggable for embedders that want custom policy.
+  - `CapCheck` enum — variants per cap-checked operation. M13.2
+    ships `MemAlloc { len }` only.
+  - `CapDecision { Allow, Deny(DenyReason) }` + `DenyReason`
+    (`NotGranted { cap_kind }` / `OutOfScope { detail }`).
+  - `CapMediator { caps }` — default impl that interprets a
+    granted `Caps` set. `MemAlloc` is allowed iff a `Cap::Mem`
+    grant exists (post-hoc range checking deferred).
+  - `Runtime` gains a private `mediator: Arc<dyn Mediator>` built
+    from `cfg.caps` at instantiate. All three constructors
+    (`instantiate_with`, `instantiate_sparse_with`,
+    `instantiate_from`) initialize it.
+  - **`Runtime::host_alloc` now consults the mediator** before
+    forwarding to the syscall handler — denial surfaces as
+    `AllocError::Denied`. Buffer args in `declare_calls!`-typed
+    calls propagate up as `TypedCallError::HostAlloc(Denied)`.
+  - New `AllocError::Denied` variant.
+  - `tests/cap_gating.rs` (6 cases): host_alloc allowed with
+    Cap::Mem; denied without; typed_call with `&[u8]` denied
+    without Cap::Mem; permissive_legacy default keeps backwards
+    compat; `CapMediator` direct unit test.
+  - **Default still `permissive_legacy`** — flipping to
+    `Caps::empty()` is its own follow-up (M13.x) once enough gates
+    are wired that the migration burden is meaningful. For now,
+    pre-M13 callers continue working unchanged; new callers
+    explicitly `.caps(Caps::empty().grant(...))` to opt into
+    enforcement.
 
 **Deliverables:**
 

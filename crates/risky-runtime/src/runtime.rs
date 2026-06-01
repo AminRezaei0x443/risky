@@ -1,6 +1,6 @@
 //! Mutable instance state and the M0 run loop.
 
-use crate::caps::Caps;
+use crate::caps::{CapCheck, CapDecision, CapMediator, Caps, Mediator};
 use crate::limits::{LimitState, Limits};
 use crate::module::Module;
 use crate::tracer::Tracer;
@@ -391,6 +391,10 @@ pub struct Runtime<H: SyscallHandler = LinuxLike, M: LoaderMemory = ContigArena>
     /// its lifetime, not per call. Reset via [`Runtime::reset_limits`] or
     /// [`Runtime::reset`].
     limit_state: LimitState,
+    /// Capability mediator built from [`RuntimeConfig::caps`] at
+    /// instantiate time. Consulted by [`Runtime::host_alloc`] (M13.2);
+    /// future M13.x will also gate syscalls through it.
+    mediator: Arc<dyn Mediator>,
     /// Shared predecoded ops; cloned cheaply (Arc) per instance.
     predecoded: Arc<Predecoded>,
     /// Shared JIT block cache (per-Module). All Runtimes derived from
@@ -526,9 +530,10 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
             cpu,
             mem,
             syscalls,
-            cfg,
             tohost_addr,
             layout,
+            mediator: Arc::new(CapMediator::new(cfg.caps.clone())),
+            cfg,
             limit_state: LimitState::new(),
             predecoded: module.predecoded.clone(),
             #[cfg(target_arch = "aarch64")]
@@ -610,7 +615,9 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
         };
 
         Ok(Self {
-            cpu, mem, syscalls, cfg, tohost_addr, layout,
+            cpu, mem, syscalls, tohost_addr, layout,
+            mediator: Arc::new(CapMediator::new(cfg.caps.clone())),
+            cfg,
             limit_state: LimitState::new(),
             predecoded: module.predecoded.clone(),
             // SparsePages JIT (M10.6): use a private cache, not the
@@ -647,10 +654,17 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     /// longer needed. LIFO frees fully reclaim the address space; out-
     /// of-order frees leak until the runtime is reset.
     ///
+    /// **M13.2 gating:** consults the capability [`Mediator`] before
+    /// allocating. Returns [`AllocError::Denied`] when `Cap::Mem` is
+    /// not granted by the runtime's [`Caps`].
+    ///
     /// Custom handlers without an mmap-equivalent return
     /// [`AllocError::Unsupported`].
     pub fn host_alloc(&mut self, len: u64) -> Result<u64, AllocError> {
-        self.syscalls.host_alloc(len)
+        match self.mediator.check(CapCheck::MemAlloc { len }) {
+            CapDecision::Allow => self.syscalls.host_alloc(len),
+            CapDecision::Deny(_) => Err(AllocError::Denied),
+        }
     }
 
     /// Release an allocation made via [`host_alloc`](Self::host_alloc).
@@ -1354,9 +1368,10 @@ impl Runtime<LinuxLike> {
             cpu: snapshot.cpu.clone(),
             mem,
             syscalls,
-            cfg,
             tohost_addr: snapshot.tohost_addr,
             layout: snapshot.layout,
+            mediator: Arc::new(CapMediator::new(cfg.caps.clone())),
+            cfg,
             limit_state: LimitState::new(),
             predecoded: module.predecoded.clone(),
             #[cfg(target_arch = "aarch64")]

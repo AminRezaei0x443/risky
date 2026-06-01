@@ -183,3 +183,106 @@ impl Caps {
         self.granted.is_empty()
     }
 }
+
+/// A capability check the host performs before crossing the trust
+/// boundary. Each variant names the action and supplies the context
+/// the mediator needs to decide.
+///
+/// **M13.2:** only `MemAlloc` is wired today (gates
+/// [`Runtime::host_alloc`](crate::Runtime::host_alloc)). Future
+/// M13.x adds variants per syscall as they're implemented.
+#[derive(Debug, Clone, Copy)]
+pub enum CapCheck {
+    /// Host wants to carve `len` bytes from the guest mmap region
+    /// (via `Runtime::host_alloc`). Gated on [`Cap::Mem`].
+    MemAlloc { len: u64 },
+}
+
+/// Mediator verdict for a [`CapCheck`].
+#[derive(Debug, Clone)]
+pub enum CapDecision {
+    /// Action allowed.
+    Allow,
+    /// Action denied with the given reason. The caller is
+    /// responsible for surfacing the denial to the guest (e.g.,
+    /// returning `-EPERM` from a syscall, or an alloc error from
+    /// `host_alloc`).
+    Deny(DenyReason),
+}
+
+/// Why a [`CapDecision::Deny`] was returned.
+#[derive(Debug, Clone)]
+pub enum DenyReason {
+    /// The required capability kind was not in the granted set.
+    NotGranted { cap_kind: &'static str },
+    /// The capability was granted, but the specific request fell
+    /// outside its bounds (e.g., path didn't match, addr range
+    /// outside Cap::Mem's spans).
+    OutOfScope { detail: String },
+}
+
+impl std::fmt::Display for DenyReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DenyReason::NotGranted { cap_kind } => {
+                write!(f, "capability `{cap_kind}` not granted")
+            }
+            DenyReason::OutOfScope { detail } => {
+                write!(f, "out of granted scope: {detail}")
+            }
+        }
+    }
+}
+
+/// Decides whether an operation is permitted, given the granted
+/// [`Caps`]. The default impl is [`CapMediator`], which interprets
+/// the granted Caps directly. Embedders that need richer policy
+/// (custom audit, decision logging, per-syscall denials) can ship
+/// their own `Mediator`.
+///
+/// **M13.2:** the mediator is currently consulted only by
+/// `Runtime::host_alloc`. Future M13.x will route syscall gating
+/// through it.
+pub trait Mediator: Send + Sync {
+    fn check(&self, op: CapCheck) -> CapDecision;
+}
+
+/// Default [`Mediator`] — interprets a [`Caps`] set directly.
+///
+/// `MemAlloc` is allowed iff at least one [`Cap::Mem`] grant exists.
+/// (M13.2 simplification: doesn't yet verify the returned address
+/// falls inside the granted range — `mmap` chooses the address, so
+/// the check would have to be post-hoc.)
+#[derive(Debug, Clone)]
+pub struct CapMediator {
+    caps: Caps,
+}
+
+impl CapMediator {
+    /// Build a mediator from a granted [`Caps`] set.
+    #[must_use]
+    pub fn new(caps: Caps) -> Self {
+        Self { caps }
+    }
+
+    /// Inspect the underlying caps.
+    #[must_use]
+    pub fn caps(&self) -> &Caps {
+        &self.caps
+    }
+}
+
+impl Mediator for CapMediator {
+    fn check(&self, op: CapCheck) -> CapDecision {
+        match op {
+            CapCheck::MemAlloc { .. } => {
+                let granted = self.caps.iter().any(|c| matches!(c, Cap::Mem { .. }));
+                if granted {
+                    CapDecision::Allow
+                } else {
+                    CapDecision::Deny(DenyReason::NotGranted { cap_kind: "Mem" })
+                }
+            }
+        }
+    }
+}

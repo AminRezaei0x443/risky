@@ -38,7 +38,10 @@ mod typed;
 
 #[cfg(feature = "experimental-async")]
 pub use async_run::Slice;
-pub use caps::{Cap, Caps, FileOps, ModuleHash, NetTarget, PathPattern, RngSource};
+pub use caps::{
+    Cap, CapCheck, CapDecision, CapMediator, Caps, DenyReason, FileOps, Mediator, ModuleHash,
+    NetTarget, PathPattern, RngSource,
+};
 pub use limits::{CancelToken, LimitState, Limits};
 pub use module::{Module, ModuleConfig};
 pub use runtime::{
