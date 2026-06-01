@@ -193,6 +193,12 @@ pub struct Runtime<H: SyscallHandler = LinuxLike, M: LoaderMemory = ContigArena>
     tohost_addr: Option<u64>,
     /// Heap region layout for the LinuxLike handler. Computed once at load.
     pub layout: HeapLayout,
+    /// Cumulative limit counters (retired/syscalls/output_bytes/wall_start).
+    /// Persists across `run` / `run_slice` invocations so a budget set on
+    /// [`RuntimeConfig::limits`] caps the total work the runtime does over
+    /// its lifetime, not per call. Reset via [`Runtime::reset_limits`] or
+    /// [`Runtime::reset`].
+    limit_state: LimitState,
     /// Shared predecoded ops; cloned cheaply (Arc) per instance.
     predecoded: Arc<Predecoded>,
     /// Shared JIT block cache (per-Module). All Runtimes derived from
@@ -331,6 +337,7 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
             cfg,
             tohost_addr,
             layout,
+            limit_state: LimitState::new(),
             predecoded: module.predecoded.clone(),
             #[cfg(target_arch = "aarch64")]
             jit_cache: module.jit_cache.clone(),
@@ -412,6 +419,7 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
 
         Ok(Self {
             cpu, mem, syscalls, cfg, tohost_addr, layout,
+            limit_state: LimitState::new(),
             predecoded: module.predecoded.clone(),
             // SparsePages JIT (M10.6): use a private cache, not the
             // Module's. The Module's cache holds blocks compiled for
@@ -531,12 +539,38 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                         None
                     }
                     SyscallOutcome::Exit(code) => {
-                        self.cpu.instret = state.retired;
+                        self.finalize_run_state(&state);
                         Some(RunOutcome::Exited(code))
                     }
                 }
             }
         }
+    }
+
+    /// Persist a run-loop's [`LimitState`] back to the Runtime and
+    /// update `cpu.instret` to match. Called at every exit point from
+    /// `run` / `run_fast` / `run_jit` so cumulative counters carry
+    /// across calls.
+    #[inline]
+    fn finalize_run_state(&mut self, state: &LimitState) {
+        self.cpu.instret = state.retired;
+        self.limit_state = state.clone();
+    }
+
+    /// Read-only view of the cumulative limit counters
+    /// (retired/syscalls/output bytes/wall start). Updates after each
+    /// `run` / `run_slice` invocation.
+    pub fn limit_state(&self) -> &LimitState {
+        &self.limit_state
+    }
+
+    /// Restart the budget without touching CPU or memory. Resets
+    /// retired/syscalls/output_bytes to 0 and `wall_start` to now.
+    /// Useful when an embedder wants to continue a guest past a hit
+    /// `LimitReached` (e.g. with a freshly-granted budget) without
+    /// snapshotting.
+    pub fn reset_limits(&mut self) {
+        self.limit_state = LimitState::new();
     }
 
     /// Fire the tracer's `on_limit` hook, if a tracer is attached.
@@ -569,12 +603,12 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
         // budget (~µs at MIPS rates) and adds <1% overhead to small loops.
         const BATCH: u64 = 256;
 
-        let mut state = LimitState::new();
+        let mut state = self.limit_state.clone();
         let pre = self.predecoded.clone();
         let has_tohost = self.tohost_addr.is_some();
         loop {
             if let Some(name) = state.check(&self.cfg.limits) {
-                self.cpu.instret = state.retired;
+                self.finalize_run_state(&state);
                 self.trace_limit(name);
                 return RunOutcome::LimitReached(name);
             }
@@ -583,7 +617,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                 && let Ok(v) = self.mem.read_u64(addr)
                 && v != 0
             {
-                self.cpu.instret = state.retired;
+                self.finalize_run_state(&state);
                 return RunOutcome::TestSignal { raw: v };
             }
 
@@ -640,7 +674,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                                     state.retired += 1;
                                 }
                                 SyscallOutcome::Exit(code) => {
-                                    self.cpu.instret = state.retired;
+                                    self.finalize_run_state(&state);
                                     return RunOutcome::Exited(code);
                                 }
                             }
@@ -648,7 +682,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                     }
                 }
                 StepOutcome::Trapped(t) => {
-                    self.cpu.instret = state.retired;
+                    self.finalize_run_state(&state);
                     return RunOutcome::Trapped(t);
                 }
             }
@@ -657,10 +691,10 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
 
     /// Run until exit, trap, limit, or test signal.
     pub fn run(&mut self) -> RunOutcome {
-        let mut state = LimitState::new();
+        let mut state = self.limit_state.clone();
         loop {
             if let Some(name) = state.check(&self.cfg.limits) {
-                self.cpu.instret = state.retired;
+                self.finalize_run_state(&state);
                 self.trace_limit(name);
                 return RunOutcome::LimitReached(name);
             }
@@ -671,7 +705,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                         && let Ok(v) = self.mem.read_u64(addr)
                         && v != 0
                     {
-                        self.cpu.instret = state.retired;
+                        self.finalize_run_state(&state);
                         return RunOutcome::TestSignal { raw: v };
                     }
                 }
@@ -706,7 +740,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                                     state.retired += 1;
                                 }
                                 SyscallOutcome::Exit(code) => {
-                                    self.cpu.instret = state.retired;
+                                    self.finalize_run_state(&state);
                                     return RunOutcome::Exited(code);
                                 }
                             }
@@ -714,7 +748,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                     }
                 }
                 StepOutcome::Trapped(t) => {
-                    self.cpu.instret = state.retired;
+                    self.finalize_run_state(&state);
                     return RunOutcome::Trapped(t);
                 }
             }
@@ -783,11 +817,11 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
     /// AArch64 + ContigArena only. Other backends should use
     /// [`run_fast`](Self::run_fast).
     pub fn run_jit(&mut self) -> RunOutcome {
-        let mut state = LimitState::new();
+        let mut state = self.limit_state.clone();
         let pre = self.predecoded.clone();
         loop {
             if let Some(name) = state.check(&self.cfg.limits) {
-                self.cpu.instret = state.retired;
+                self.finalize_run_state(&state);
                 self.trace_limit(name);
                 return RunOutcome::LimitReached(name);
             }
@@ -795,7 +829,7 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
                 && let Ok(v) = self.mem.read_u64(addr)
                 && v != 0
             {
-                self.cpu.instret = state.retired;
+                self.finalize_run_state(&state);
                 return RunOutcome::TestSignal { raw: v };
             }
 
@@ -814,7 +848,7 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
                         .cpu
                         .take_pending_trap()
                         .expect("STOP_FAULT without pending_trap");
-                    self.cpu.instret = state.retired;
+                    self.finalize_run_state(&state);
                     return RunOutcome::Trapped(trap);
                 }
                 Some(risky_jit::STOP_UNSUPPORTED) | None => {
@@ -828,7 +862,7 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
                             }
                         }
                         StepOutcome::Trapped(t) => {
-                            self.cpu.instret = state.retired;
+                            self.finalize_run_state(&state);
                             return RunOutcome::Trapped(t);
                         }
                     }
@@ -900,11 +934,11 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
     /// Falls back to the interpreter on unsupported instructions
     /// (same shape as the `ContigArena` flavor).
     pub fn run_jit(&mut self) -> RunOutcome {
-        let mut state = LimitState::new();
+        let mut state = self.limit_state.clone();
         let pre = self.predecoded.clone();
         loop {
             if let Some(name) = state.check(&self.cfg.limits) {
-                self.cpu.instret = state.retired;
+                self.finalize_run_state(&state);
                 self.trace_limit(name);
                 return RunOutcome::LimitReached(name);
             }
@@ -912,7 +946,7 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
                 && let Ok(v) = self.mem.read_u64(addr)
                 && v != 0
             {
-                self.cpu.instret = state.retired;
+                self.finalize_run_state(&state);
                 return RunOutcome::TestSignal { raw: v };
             }
 
@@ -929,7 +963,7 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
                         .cpu
                         .take_pending_trap()
                         .expect("STOP_FAULT without pending_trap");
-                    self.cpu.instret = state.retired;
+                    self.finalize_run_state(&state);
                     return RunOutcome::Trapped(trap);
                 }
                 Some(risky_jit::STOP_UNSUPPORTED) | None => {
@@ -943,7 +977,7 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
                             }
                         }
                         StepOutcome::Trapped(t) => {
-                            self.cpu.instret = state.retired;
+                            self.finalize_run_state(&state);
                             return RunOutcome::Trapped(t);
                         }
                     }
@@ -1124,6 +1158,7 @@ impl Runtime<LinuxLike> {
             cfg,
             tohost_addr: snapshot.tohost_addr,
             layout: snapshot.layout,
+            limit_state: LimitState::new(),
             predecoded: module.predecoded.clone(),
             #[cfg(target_arch = "aarch64")]
             jit_cache: module.jit_cache.clone(),
@@ -1150,12 +1185,15 @@ impl Runtime<LinuxLike> {
 
     /// Restore from a snapshot taken from a Runtime of the same Module +
     /// arena geometry. Returns `Err` if the arena base/size don't match.
+    /// Also clears the cumulative [`LimitState`] — a reset starts a
+    /// fresh budget.
     pub fn reset(&mut self, snap: &Snapshot) -> Result<(), RuntimeError> {
         self.mem.restore_from(&snap.arena).map_err(RuntimeError::Mem)?;
         self.cpu = snap.cpu.clone();
         self.tohost_addr = snap.tohost_addr;
         self.layout = snap.layout;
         self.syscalls.restore_from(&snap.syscalls);
+        self.limit_state = LimitState::new();
         Ok(())
     }
 }

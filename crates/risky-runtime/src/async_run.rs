@@ -1,16 +1,10 @@
 //! Cooperative slicing + a runtime-agnostic async wrapper.
 //!
 //! **Experimental** — gated behind the `experimental-async` feature.
-//! Not enabled by default and **not yet stable**:
-//!   * The limit accounting is per-call (a `LimitState` is constructed
-//!     per inner `run` invocation), so `instruction_limit` and
-//!     `wall_deadline` reset between slices. Use `CancelToken` for
-//!     cumulative bounds across an async run.
-//!   * The exact shape of `Slice`, `run_slice`, `run_async`, and
-//!     `call_async` may change before this stabilizes.
-//!
-//! Enable with `features = ["experimental-async"]` and brace for
-//! breaking changes until the gap above is closed.
+//! Not enabled by default; the public surface (`Slice`, `run_slice`,
+//! `run_async`, `call_async`) is not yet stable and may change before
+//! it graduates. Enable with `features = ["experimental-async"]` and
+//! brace for breaking changes.
 //!
 //! [`Runtime::run_slice`] runs for at most `budget` retired
 //! instructions and then returns control to the caller, so an async
@@ -23,20 +17,13 @@
 //!
 //! # Limit semantics under slicing
 //!
-//! `run_slice` temporarily replaces
-//! [`Limits::instruction_limit`](crate::Limits::instruction_limit)
-//! with the `min(saved, slice_budget)` for the duration of one slice.
-//! A trip on the slice cap becomes [`Slice::BudgetExhausted`]; a trip
-//! on the user's tighter limit becomes [`Slice::Done`].
-//!
-//! Cumulative tracking across slices is **not** preserved for
-//! `instruction_limit` or `wall_deadline` — each slice's
-//! [`LimitState`](crate::LimitState) starts fresh. For cumulative
-//! bounds across an async run, use a shared
-//! [`CancelToken`](crate::CancelToken) (whose state lives outside
-//! `LimitState`) or check the bound yourself between
-//! [`run_slice`](Runtime::run_slice) calls. Making the built-in
-//! limits cumulative-correct is tracked as a M12 follow-up.
+//! `run_slice` temporarily caps `Limits::instruction_limit` at
+//! `min(user_limit, cumulative_retired + slice_budget)` for the
+//! duration of one slice. A trip on the slice cap becomes
+//! [`Slice::BudgetExhausted`]; a trip on the user's overall cap
+//! becomes [`Slice::Done`]. The cumulative counters live on
+//! [`Runtime`] (see [`Runtime::limit_state`]), so every limit the
+//! user configures applies across slices, not per-slice.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -144,19 +131,24 @@ where
         return Slice::BudgetExhausted;
     }
     let saved = rt.cfg.limits.instruction_limit;
-    // Tighter of: user's per-call limit, this slice's budget. `0`
-    // means "unlimited" in `Limits`.
-    let effective = if saved == 0 { budget } else { saved.min(budget) };
+    // `instruction_limit` caps cumulative retired across the Runtime's
+    // lifetime (M12.7). Bound this slice's cumulative cap to the
+    // smaller of the user's overall cap and "current retired + slice
+    // budget."  `0` means "unlimited" in `Limits`.
+    let cumulative_now = rt.limit_state().retired;
+    let slice_cap = cumulative_now.saturating_add(budget);
+    let effective = if saved == 0 { slice_cap } else { saved.min(slice_cap) };
     rt.cfg.limits.instruction_limit = effective;
     let outcome = run(rt);
     rt.cfg.limits.instruction_limit = saved;
 
     match outcome {
         RunOutcome::LimitReached("instruction_limit") => {
-            // If the user's configured limit was the tighter one, the
-            // trip is the user's limit firing — surface it as Done so
-            // the async loop stops resuming.
-            if saved != 0 && saved <= budget {
+            // The trip was the user's overall cap iff the cumulative
+            // retired reached `saved`. Otherwise it was the slice's
+            // local cap firing — async loop resumes.
+            let cumulative_after = rt.limit_state().retired;
+            if saved != 0 && cumulative_after >= saved {
                 Slice::Done(RunOutcome::LimitReached("instruction_limit"))
             } else {
                 Slice::BudgetExhausted

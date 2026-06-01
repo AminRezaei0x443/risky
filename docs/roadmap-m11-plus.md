@@ -237,13 +237,11 @@ prioritizes that use case.
     two runtimes multiplex on one thread via a hand-rolled
     round-robin poll loop (no `futures` dep — uses `std::pin::pin!`
     + `Waker::noop`).
-  - Known limit-semantics gap (documented + tracked as M12 follow-
-    up): `instruction_limit` and `wall_deadline` are interpreted
-    per-call by the run loops, so they don't carry across slices.
-    For cumulative bounds across an async run, use `CancelToken`
-    (whose state lives outside `LimitState`) or check externally
-    between `run_slice` calls. Making the built-in limits
-    cumulative-correct is the follow-up.
+  - Cumulative-limits gap closed by M12.7 — `instruction_limit`,
+    `syscall_limit`, `output_byte_limit`, and `wall_deadline` now
+    apply across slices via the cumulative `LimitState` on
+    `Runtime`. Still feature-gated as `experimental-async` because
+    the public surface isn't locked yet.
 
 - **M12.5 — Typed call API + `declare_calls!` macro (done).**
   - `HostInt` trait covers `u8`/`u16`/`u32`/`u64`, `i8`/`i16`/`i32`/
@@ -354,62 +352,75 @@ prioritizes that use case.
   drive the guest's own `malloc`/`free` symbols by name via
   `typed_call` — no new ABI needed.
 
+- **M12.7 — Cumulative limits across `run_slice` calls (done).**
+  Every `Limits` field (`instruction_limit`, `syscall_limit`,
+  `output_byte_limit`, `wall_deadline`) now applies cumulatively
+  across the Runtime's lifetime instead of resetting per call.
+  - Added `limit_state: LimitState` field on `Runtime`. All four
+    run loops (`run` / `run_fast` / `run_jit` x2) start their
+    `state` from `self.limit_state.clone()` and persist back at
+    every exit via a private `finalize_run_state` helper. 17
+    exit sites collapsed onto the helper via replace_all.
+  - `LimitState::start` (the wall-clock anchor) is set once at
+    instantiate, so `wall_deadline` counts from the Runtime's
+    construction across any number of `run_*` calls.
+  - `Runtime::limit_state(&self) -> &LimitState` — read-only
+    accessor for embedders to inspect cumulative counters.
+  - `Runtime::reset_limits(&mut self)` — restart the budget
+    without touching CPU/memory (lets you continue past a hit
+    `LimitReached` with a freshly-granted budget). `reset(&snap)`
+    also resets `limit_state`.
+  - `async_run::run_slice_inner` updated for cumulative
+    semantics: `slice_cap = cumulative_now + budget`, capped by
+    user's overall limit. Done vs BudgetExhausted distinguished
+    by `cumulative_after >= user_limit` instead of comparing
+    against per-call budget.
+  - `tests/cumulative_limits.rs` (3 cases): `retired` persists
+    across `run()` calls; `reset_limits()` clears and lets the
+    runtime continue; slice loop binds at the user's overall
+    cap (~31 slices for a 1000-insn cap with 32-insn budget,
+    not infinite).
+  - Lifted the cumulative-limits warning from the
+    `experimental-async` module docstring; the feature gate
+    stays until the public surface settles.
+
 ### Remaining M12 sub-steps
 
-Designed but not yet shipped, in rough priority order:
-
-- **M12.7 — Multiple memory backend types.** Designed in chat.
-  Three layered moves:
-  1. **Type-erase the backend choice** (Approach 4). Replace
-     `Runtime<H, M: LoaderMemory>` with `Runtime<H>` holding
-     `mem` behind a runtime-selectable kind (enum dispatch or
-     `Box<dyn LoaderMemory>`). Pick at instantiate via
-     `RuntimeConfig::with_memory(MemoryKind::…)`. The JIT
-     already keys on `BackendKind` so its codegen is unchanged;
-     this is purely a Runtime-surface refactor. Removes a real
-     ergonomic wart and unblocks (2) below.
-  2. **Add backing types incrementally** (Approach 1) as use
-     cases land:
-     - `LazyContigArena` — ContigArena fast path, but
-       `mmap(PROT_NONE)` the whole reservation and `mprotect`
-       on first touch. Same JIT codegen as ContigArena, no
-       upfront host RSS. Right answer for "want ContigArena
-       speed without the 64 MiB-per-instance footprint."
-     - `MmapFileRo` — read-only segment backed by a host file.
-       For plugins that consume large datasets / model weights
-       without copying.
-     - `CowSparsePages` — shared RO pages across instances of
-       the same Module (already on the roadmap as M17; pulls
-       into M12 once Approach 4 is in).
-  3. **Hold the segmented-address-space design** (Approach 2)
-     in reserve. Per-segment backings in *one* VM is genuinely
-     useful (ContigArena hot region + SparsePages lazy tail in
-     one address space) but costs ~1-2 cycles per variable-
-     address memory op for the segment dispatch and ~30% more
-     LOC in `codegen.rs`. Don't build until a real workload
-     demands it; the layered-overlay variant (Approach 3) is
-     not worth doing — it's Approach 2 with less generality.
-
-- **M12.8 — Cumulative limits across `run_slice` calls.** From
-  M12.4: each `run_slice` constructs a fresh `LimitState`, so
-  `instruction_limit` and `wall_deadline` reset per slice. Move
-  the cumulative state to the Runtime (instret + wall_start),
-  so async multiplexing respects the user's overall caps. Lifts
-  the M12.4 "experimental" warning.
-
-- **M12.9 — `Runtime::builder()` chain.** Replace the current
+- **M12.8 — `Runtime::builder()` chain.** Replace the current
   `RuntimeConfig::default().with_*(…)` chain with a builder
   type that accumulates and validates at `.build()`. Goal:
   `Runtime::builder().module(m).engine(Engine::Jit).limits(l).build()?`.
   Doesn't change semantics, just the public ergonomic shape.
 
-- **M12.10 — Stable-surface `cargo doc` pass.** Audit every
+- **M12.9 — Stable-surface `cargo doc` pass.** Audit every
   `pub` item, document with `#[doc]`, tighten `pub` vs
   `pub(crate)` where internals leaked. Add a stability
   statement to crate-level docs. Lock the embedding API at
   v0.1.
 
 **Banked items** (smaller follow-ups; pick up opportunistically):
+
+- **Multiple memory backend types** (was M12.7, banked).
+  Designed in chat — three layered moves:
+  1. **Type-erase the backend choice**. Replace
+     `Runtime<H, M: LoaderMemory>` with `Runtime<H>` holding
+     `mem` behind a runtime-selectable kind (enum dispatch or
+     `Box<dyn LoaderMemory>`). Pick at instantiate via
+     `RuntimeConfig::with_memory(MemoryKind::…)`. JIT already
+     keys on `BackendKind` so its codegen is unchanged.
+  2. **Add backing types incrementally** as use cases land:
+     `LazyContigArena` (ContigArena speed without upfront
+     RSS), `MmapFileRo` (read-only file-backed segment), and
+     `CowSparsePages` (shared RO pages across instances —
+     already on roadmap as M17).
+  3. **Hold the segmented-address-space design** in reserve.
+     Per-segment backings in one VM are genuinely useful but
+     cost ~1-2 cycles per variable-address memory op for the
+     segment dispatch. Don't build until a workload demands it.
+
+  Pulls back in when a concrete workload (tiny JS, tiny
+  Python, or a many-instance host) needs a different memory
+  shape than the current ContigArena/SparsePages duo offers.
 
 - M12.2-banks: syscall args in `on_syscall(nr, &args)`; halt
   return for capability gates (design with M13); const-generic
