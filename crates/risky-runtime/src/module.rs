@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use thiserror::Error;
 
+/// Options for parsing an ELF into a [`Module`].
 #[derive(Clone, Debug, Default)]
 pub struct ModuleConfig {
     /// 4 KiB on RISC-V psABI.
@@ -14,6 +15,8 @@ pub struct ModuleConfig {
 }
 
 impl ModuleConfig {
+    /// Defaults: 4 KiB page size.
+    #[must_use]
     pub fn new() -> Self {
         Self { page_size: 0x1000 }
     }
@@ -62,6 +65,8 @@ pub enum ModuleError {
 }
 
 impl Module {
+    /// Parse an ELF into a Module — the immutable code cache that
+    /// every [`Runtime`](crate::Runtime) instantiates from.
     pub fn from_elf(bytes: impl Into<Arc<[u8]>>, cfg: &ModuleConfig) -> Result<Self, ModuleError> {
         let bytes: Arc<[u8]> = bytes.into();
         let elf = Elf64::parse(&bytes)?;
@@ -102,10 +107,15 @@ impl Module {
         })
     }
 
+    /// Address of the ELF entry point (the guest `_start`).
+    #[must_use]
     pub fn entry(&self) -> u64 {
         self.entry
     }
 
+    /// Resolve an exported symbol by name to its guest address.
+    /// Returns `None` if the symbol isn't in the table.
+    #[must_use]
     pub fn symbol(&self, name: &str) -> Option<u64> {
         self.symbols.get(name).copied()
     }

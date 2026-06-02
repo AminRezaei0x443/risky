@@ -56,9 +56,10 @@ pub(crate) struct JitEntry {
     pub(crate) instr_count: u32,
 }
 
-/// One row of [`JitBlockCache::stats`] — describes a compiled block
-/// for diagnostic dumps (used by the M8 profiling spike to inspect
-/// host-ops-per-guest-op ratios).
+/// One row of the per-Module JIT block cache stats — describes a
+/// compiled block for diagnostic dumps (used by the M8 profiling
+/// spike to inspect host-ops-per-guest-op ratios). Retrieve a list
+/// of these via [`Module::jit_stats`](crate::Module::jit_stats).
 #[derive(Clone, Debug)]
 pub struct BlockStat {
     /// Guest start PC.

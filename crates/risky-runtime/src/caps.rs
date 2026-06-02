@@ -35,25 +35,53 @@ pub enum Cap {
     /// arena itself is bounded by `mem_size`; this further restricts
     /// what guest code can touch via the typed-call buffer ABI or
     /// direct memory ops.
-    Mem { read: Range<u64>, write: Range<u64> },
+    Mem {
+        /// Guest address range readable by the plugin.
+        read: Range<u64>,
+        /// Guest address range writable by the plugin.
+        write: Range<u64>,
+    },
     /// Guest may open host files matching these patterns, with the
     /// given operation set.
-    File { paths: Vec<PathPattern>, ops: FileOps },
+    File {
+        /// Host paths the plugin can open.
+        paths: Vec<PathPattern>,
+        /// Operations (read / write / stat) the plugin can perform on
+        /// matching paths.
+        ops: FileOps,
+    },
     /// Guest may dial these network endpoints and listen on these
     /// host ports.
-    Net { dial: Vec<NetTarget>, listen: Vec<u16> },
+    Net {
+        /// Remote endpoints the plugin can dial.
+        dial: Vec<NetTarget>,
+        /// Host ports the plugin can bind / listen on.
+        listen: Vec<u16>,
+    },
     /// Guest may invoke sub-plugins whose module hash matches.
     /// Empty `Vec` = no children allowed.
-    Spawn { children: Vec<ModuleHash> },
+    Spawn {
+        /// Hash-allowlist of sub-plugin modules the plugin may invoke.
+        children: Vec<ModuleHash>,
+    },
     /// Clock precision the guest sees (coarse for side-channel
     /// mitigation; finer for plugins that need real timing).
-    Time { resolution: Duration },
+    Time {
+        /// Granularity at which the plugin sees the clock.
+        resolution: Duration,
+    },
     /// Randomness source — host entropy or a deterministic seed for
     /// replayable test runs.
-    Rng { source: RngSource },
+    Rng {
+        /// Underlying randomness source the host exposes.
+        source: RngSource,
+    },
     /// Instruction budget per invocation. `0` = unlimited (matches
     /// the [`Limits`](crate::Limits) convention).
-    Cycles { max: u64 },
+    Cycles {
+        /// Maximum retired instructions; `0` = unlimited.
+        max: u64,
+    },
 }
 
 /// File path matching for [`Cap::File`].
@@ -82,8 +110,11 @@ impl PathPattern {
 /// the corresponding host filesystem op.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct FileOps {
+    /// Permit reading file contents (`read`, `pread`, `readv`, …).
     pub read: bool,
+    /// Permit writing file contents (`write`, `pwrite`, `writev`, …).
     pub write: bool,
+    /// Permit metadata queries (`stat`, `fstat`, `access`, …).
     pub stat: bool,
 }
 
@@ -118,7 +149,10 @@ pub enum RngSource {
     HostEntropy,
     /// Deterministic stream from a fixed seed — for replay-correct
     /// test runs.
-    Deterministic { seed: u64 },
+    Deterministic {
+        /// Seed initializing the deterministic PRNG.
+        seed: u64,
+    },
 }
 
 /// Set of capabilities granted to a plugin at instantiation.
@@ -195,7 +229,10 @@ impl Caps {
 pub enum CapCheck {
     /// Host wants to carve `len` bytes from the guest mmap region
     /// (via `Runtime::host_alloc`). Gated on [`Cap::Mem`].
-    MemAlloc { len: u64 },
+    MemAlloc {
+        /// Requested allocation length in bytes.
+        len: u64,
+    },
 }
 
 /// Mediator verdict for a [`CapCheck`].
@@ -214,11 +251,17 @@ pub enum CapDecision {
 #[derive(Debug, Clone)]
 pub enum DenyReason {
     /// The required capability kind was not in the granted set.
-    NotGranted { cap_kind: &'static str },
+    NotGranted {
+        /// Name of the missing cap kind (`"Mem"`, `"File"`, …).
+        cap_kind: &'static str,
+    },
     /// The capability was granted, but the specific request fell
     /// outside its bounds (e.g., path didn't match, addr range
     /// outside Cap::Mem's spans).
-    OutOfScope { detail: String },
+    OutOfScope {
+        /// Human-readable description of the scope mismatch.
+        detail: String,
+    },
 }
 
 impl std::fmt::Display for DenyReason {
@@ -244,6 +287,8 @@ impl std::fmt::Display for DenyReason {
 /// `Runtime::host_alloc`. Future M13.x will route syscall gating
 /// through it.
 pub trait Mediator: Send + Sync {
+    /// Return whether `op` is permitted, given the policy this
+    /// mediator encodes.
     fn check(&self, op: CapCheck) -> CapDecision;
 }
 
@@ -371,7 +416,10 @@ pub enum ManifestError {
     /// A required capability kind was not present in the granted
     /// set. (Inner-scope mismatches will get a more specific variant
     /// once subsumption checking lands.)
-    Unsatisfied { cap_kind: &'static str },
+    Unsatisfied {
+        /// Name of the missing cap kind (`"Mem"`, `"File"`, …).
+        cap_kind: &'static str,
+    },
 }
 
 impl std::fmt::Display for ManifestError {

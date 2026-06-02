@@ -413,11 +413,28 @@ prioritizes that use case.
 
 ### Remaining M12 sub-steps
 
-- **M12.9 — Stable-surface `cargo doc` pass.** Audit every
-  `pub` item, document with `#[doc]`, tighten `pub` vs
-  `pub(crate)` where internals leaked. Add a stability
-  statement to crate-level docs. Lock the embedding API at
-  v0.1.
+- **M12.9 — Stable-surface `cargo doc` pass (done).** Locked the
+  v0.1 embedding surface.
+  - Fixed all 7 pre-existing doc warnings (broken intra-doc
+    links to private items, dangling `[`run`]` / `[`module
+    docs`](self)` references).
+  - Enabled `#![warn(missing_docs)]` at the crate root and added
+    docs for **every** remaining `pub` item — fields, enum
+    variants, methods, free functions, traits. 73 missing-doc
+    warnings drained to zero. Both default and
+    `experimental-async` feature configurations pass strict
+    `RUSTDOCFLAGS="-Dwarnings" cargo doc`.
+  - Rewrote `lib.rs` crate-level docstring with a quick-start
+    example (compiles via doctest), a **Stability** section
+    listing what's stable / experimental / internal-but-pub,
+    and a Threading model section. The Stability section is the
+    intended v0.1 commitment.
+  - No `pub` → `pub(crate)` tightening was needed in this pass —
+    the M12 surface stayed clean.
+
+  Surface is now locked enough that breaking changes should bump
+  the (still-pre-1.0) minor version. The experimental-async
+  module retains its experimental marker.
 
 **Banked items** (smaller follow-ups; pick up opportunistically):
 

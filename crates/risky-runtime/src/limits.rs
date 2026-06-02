@@ -42,14 +42,18 @@ impl Default for Limits {
 pub struct CancelToken(Arc<AtomicBool>);
 
 impl CancelToken {
+    /// Build a fresh, not-yet-cancelled token.
+    #[must_use]
     pub fn new() -> Self {
         Self(Arc::new(AtomicBool::new(false)))
     }
 
+    /// Mark the token as cancelled. Visible to every clone.
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Relaxed);
     }
 
+    /// Has the token been cancelled?
     #[inline]
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Relaxed)
@@ -59,13 +63,19 @@ impl CancelToken {
 /// Running totals tracked by the run loop; compared against [`Limits`].
 #[derive(Clone, Debug)]
 pub struct LimitState {
+    /// Retired guest instructions.
     pub retired: u64,
+    /// Syscalls dispatched.
     pub syscalls: u64,
+    /// Bytes written via `write`/`writev`.
     pub output_bytes: u64,
+    /// Wall-clock start for `wall_deadline` accounting.
     pub start: Instant,
 }
 
 impl LimitState {
+    /// Fresh state — all counters zero, `start` set to `Instant::now()`.
+    #[must_use]
     pub fn new() -> Self {
         Self { retired: 0, syscalls: 0, output_bytes: 0, start: Instant::now() }
     }

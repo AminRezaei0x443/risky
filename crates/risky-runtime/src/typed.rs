@@ -46,9 +46,10 @@ use crate::Module;
 use risky_core::{LoaderMemory, Trap};
 use risky_syscall::{AllocError, SyscallHandler};
 
-/// Outcome of [`Runtime::typed_call`] / a [`declare_calls!`]-generated
-/// wrapper. Mirrors [`CallResult`] but with `Returned` carrying a
-/// value of the requested host type.
+/// Outcome of [`Runtime::typed_call`] / a
+/// [`declare_calls!`](crate::declare_calls)-generated wrapper.
+/// Mirrors [`CallResult`] but with `Returned` carrying a value of
+/// the requested host type.
 #[derive(Debug, Clone)]
 pub enum TypedCallResult<T> {
     /// Guest returned. `Returned(T)` is the typed unpacking of `a0`.
@@ -74,7 +75,10 @@ pub enum TypedCallError {
     GuestMem(Trap),
     /// More than 8 register slots were requested (RV64 register-only
     /// fast path tops out at a0..a7).
-    TooManyArgs { requested: usize },
+    TooManyArgs {
+        /// Total register-slot count the caller tried to pack.
+        requested: usize,
+    },
 }
 
 impl std::fmt::Display for TypedCallError {
@@ -102,7 +106,9 @@ impl From<CallError> for TypedCallError {
 
 /// Host types that fit in a single RISC-V register. See module docs.
 pub trait HostInt: Sized {
+    /// Pack `self` into a single u64 register slot.
     fn into_arg(self) -> u64;
+    /// Unpack a u64 register value back into `Self`.
     fn from_ret(v: u64) -> Self;
 }
 
@@ -257,6 +263,8 @@ impl HostArg for &str {
 
 /// Tuple of [`HostArg`]s. Implemented for arities 0–8.
 pub trait HostArgs: Sized {
+    /// Stage every arg in the tuple into a fresh [`StagedArgs`],
+    /// allocating guest memory for buffer args.
     fn stage<H: SyscallHandler, M: LoaderMemory>(
         self,
         rt: &mut Runtime<H, M>,

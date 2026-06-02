@@ -20,21 +20,33 @@ use thiserror::Error;
 /// How the run loop terminates.
 #[derive(Clone, Debug)]
 pub enum RunOutcome {
+    /// Guest called the `exit` syscall with the carried code.
     Exited(i32),
+    /// Guest hit a trap the runtime doesn't translate (illegal
+    /// instruction, misaligned access, page fault, ECALL outside of
+    /// userspace mode).
     Trapped(Trap),
+    /// A [`Limits`] cap fired; the static string names which one.
     LimitReached(&'static str),
     /// Set only when running in test-runner mode: guest signalled via
     /// `tohost` magic memory location. Payload 1 = pass; otherwise the
     /// `(code >> 1)` failcode (where the spec encodes `(n << 1) | 1`).
-    TestSignal { raw: u64 },
+    TestSignal {
+        /// Raw `tohost` payload — encoded `(failcode << 1) | 1`; 1 == pass.
+        raw: u64,
+    },
 }
 
+/// How the run loop interprets `ECALL` and the `tohost` poll.
 #[derive(Clone, Debug)]
 pub enum RunMode {
     /// Linux-style userspace: ECALL goes to the syscall handler.
     Userspace,
     /// riscv-tests style: poll `tohost_addr` after each step; exit on non-zero.
-    TestRunner { tohost_addr: u64 },
+    TestRunner {
+        /// Guest address polled for the `tohost` payload.
+        tohost_addr: u64,
+    },
 }
 
 /// Which execution engine the high-level [`Runtime::run`] /
@@ -69,16 +81,21 @@ impl Engine {
     }
 }
 
+/// Per-instance configuration for [`Runtime`]. Build via
+/// [`RuntimeConfig::default`] + `with_*` setters, or use the
+/// [`RuntimeBuilder`] chain (`Runtime::builder()`).
 #[derive(Clone)]
 pub struct RuntimeConfig {
     /// Total guest memory window. `[mem_base, mem_base + mem_size)`.
     pub mem_base: u64,
+    /// Size of the guest memory window, in bytes.
     pub mem_size: usize,
     /// Resource limits (instruction count, syscall count, output bytes,
     /// wall deadline, cancellation token).
     pub limits: Limits,
     /// Stack region. Used only when `linux_stack` is true.
     pub stack_top: u64,
+    /// Size of the stack region (descending from `stack_top`).
     pub stack_size: u64,
     /// Build a Linux-like initial stack with argv/envp/auxv.
     pub linux_stack: bool,
@@ -88,6 +105,7 @@ pub struct RuntimeConfig {
     pub envp: Vec<Vec<u8>>,
     /// HWCAP bits advertised via AT_HWCAP. Default: RV64IMAC.
     pub hwcap: u64,
+    /// How the run loop interprets `ECALL` / `tohost` polling.
     pub mode: RunMode,
     /// Execution engine for the ergonomic [`Runtime::run`] /
     /// [`Runtime::call`] entry points. Default: [`Engine::best`]
@@ -397,9 +415,16 @@ impl RuntimeBuilder {
     }
 }
 
+/// A live guest instance. Holds CPU state, the memory backend `M`,
+/// the syscall handler `H`, and per-Runtime caches (limit state,
+/// JIT mirror, capability mediator). Construct via
+/// [`Runtime::builder`] or the lower-level `instantiate*` constructors.
 pub struct Runtime<H: SyscallHandler = LinuxLike, M: LoaderMemory = ContigArena> {
     cpu: Cpu64,
     mem: M,
+    /// Syscall handler — `LinuxLike` by default. Exposed so embedders
+    /// can read handler-specific state (e.g. captured stdout from
+    /// `LinuxLike`) after a run.
     pub syscalls: H,
     pub(crate) cfg: RuntimeConfig,
     tohost_addr: Option<u64>,
@@ -449,22 +474,37 @@ struct JitLocalEntry {
 /// Where the heap, mmap region, and stack live in the arena.
 #[derive(Clone, Copy, Debug)]
 pub struct HeapLayout {
+    /// Initial program break (top of `.bss`, page-aligned).
     pub program_break: u64,
+    /// Upper bound for `brk` growth.
     pub brk_max: u64,
+    /// Lower bound of the mmap bump region (== `brk_max`).
     pub mmap_floor: u64,
+    /// Upper bound of the mmap bump region; `mmap` carves down from here.
     pub mmap_top: u64,
+    /// Lowest address of the stack region.
     pub stack_base: u64,
+    /// Top of the stack (initial `sp`).
     pub stack_top: u64,
 }
 
+/// Errors from `instantiate*` constructors.
 #[derive(Debug, Error)]
 pub enum RuntimeError {
+    /// Memory-backend error (mapping, permission, bounds).
     #[error("memory: {0:?}")]
     Mem(risky_core::MemFault),
+    /// ELF loader error.
     #[error("load: {0}")]
     Load(#[from] risky_elf::LoadError),
+    /// `stack_top` falls outside the configured memory window.
     #[error("stack top {stack_top:#x} above arena end {arena_end:#x}")]
-    StackOutOfRange { stack_top: u64, arena_end: u64 },
+    StackOutOfRange {
+        /// Configured `stack_top`.
+        stack_top: u64,
+        /// Computed `mem_base + mem_size`.
+        arena_end: u64,
+    },
     /// Plugin manifest required a capability the host didn't grant.
     /// Caught at `instantiate` — the guest never runs.
     #[error("manifest unsatisfied: {0}")]
@@ -706,14 +746,21 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
 }
 
 impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
+    /// Read-only view of the guest CPU state (`x`/`f` registers, PC,
+    /// CSRs, instret counter).
     pub fn cpu(&self) -> &Cpu64 {
         &self.cpu
     }
 
+    /// Mutable view of the guest CPU state. Useful for setting up
+    /// custom entry conditions before `run` / `run_slice`.
     pub fn cpu_mut(&mut self) -> &mut Cpu64 {
         &mut self.cpu
     }
 
+    /// Mutable access to the backing memory. Embedders can scribble
+    /// into guest memory directly with this — pair with `read_guest`
+    /// / `write_guest` for permission-checked bulk ops.
     pub fn mem(&mut self) -> &mut M {
         &mut self.mem
     }
@@ -739,6 +786,9 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
         })
     }
 
+    /// Mutate the resource [`Limits`] in-place. Embedders use this to
+    /// tighten or relax bounds between runs without rebuilding the
+    /// whole `RuntimeConfig`.
     pub fn limits_mut(&mut self) -> &mut Limits {
         &mut self.cfg.limits
     }
@@ -828,7 +878,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
 
     /// Run using the predecoded fast interpreter.
     ///
-    /// Semantics are identical to [`run`]; the only difference is the
+    /// Semantics are identical to [`Self::run`]; the only difference is the
     /// hot-path uses pre-decoded `Instr` slots and amortizes the limit /
     /// `tohost` checks across batches of `BATCH` retired instructions.
     /// Falls back to per-instruction `step_fast` (and ultimately `step`)
@@ -1165,7 +1215,7 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
 #[cfg(target_arch = "aarch64")]
 impl<H: SyscallHandler> Runtime<H, SparsePages> {
     /// M10.6: SparsePages-backed JIT. Uses a private (per-Runtime)
-    /// JIT cache compiled with [`BackendKind::SparsePages`]. Memory
+    /// JIT cache compiled with `BackendKind::SparsePages`. Memory
     /// ops route through helpers — no inline fast path until M10.6b.
     ///
     /// Falls back to the interpreter on unsupported instructions
@@ -1445,13 +1495,18 @@ impl Runtime<LinuxLike> {
 
 /// Captured Runtime state suitable for restore. Created via
 /// [`Runtime::snapshot`], replayed via [`Runtime::reset`] or
-/// [`Module::instantiate_from`].
+/// [`Runtime::instantiate_from`].
 #[derive(Clone, Debug)]
 pub struct Snapshot {
+    /// CPU state at the snapshot point.
     pub cpu: Cpu64,
+    /// Memory contents.
     pub arena: ArenaSnapshot,
+    /// `LinuxLike` handler state (program break, mmap pointer, fd table).
     pub syscalls: LinuxLikeSnapshot,
+    /// Configured `tohost` poll address, if any.
     pub tohost_addr: Option<u64>,
+    /// Resolved heap layout.
     pub layout: HeapLayout,
 }
 
@@ -1476,7 +1531,12 @@ pub const CALL_RETURN_SENTINEL: u64 = 0xdead_beef_dead_be00;
 pub enum CallResult {
     /// Guest returned. `a0`/`a1` carry the return values per the RISC-V
     /// calling convention.
-    Returned { a0: u64, a1: u64 },
+    Returned {
+        /// First return-value register.
+        a0: u64,
+        /// Second return-value register (used for tuple returns).
+        a1: u64,
+    },
     /// Guest called `exit` mid-function.
     Exited(i32),
     /// Guest tripped a trap we don't translate to a return — illegal
@@ -1486,8 +1546,12 @@ pub enum CallResult {
     LimitReached(&'static str),
 }
 
+/// Errors from [`Runtime::call`] before the guest runs (e.g. symbol
+/// lookup). For runtime outcomes (`Exited`/`Trapped`/`LimitReached`),
+/// see [`CallResult`].
 #[derive(Debug, thiserror::Error)]
 pub enum CallError {
+    /// The requested symbol wasn't in the module's export table.
     #[error("symbol `{0}` not found in module")]
     UnknownSymbol(String),
 }

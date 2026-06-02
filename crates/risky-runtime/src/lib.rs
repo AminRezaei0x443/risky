@@ -1,9 +1,48 @@
-//! risky-runtime: Module, Runtime, builder, run loop.
+//! Embed [`Runtime`] and run user-space RV64GC plugins under a
+//! sandbox.
 //!
-//! M0 wires the reference interpreter ([`risky_core::step`]) to
-//! [`risky_memory::ContigArena`] and [`risky_syscall::SyscallHandler`].
-//! Engines, sparse pages, snapshots, and cancellation land in later
-//! milestones.
+//! # Quick start
+//!
+//! ```no_run
+//! use risky_runtime::{Engine, Limits, Module, ModuleConfig, Runtime};
+//!
+//! let bytes = std::fs::read("plugin.elf")?;
+//! let module = Module::from_elf(bytes, &ModuleConfig::new())?;
+//! let mut rt = Runtime::builder()
+//!     .engine(Engine::best())
+//!     .limits(Limits { instruction_limit: 10_000_000, ..Limits::default() })
+//!     .build(&module)?;
+//! let outcome = rt.run();
+//! println!("{outcome:?}");
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! See [`declare_calls!`] for typed function calls, [`Tracer`] for
+//! observability, [`Caps`] and [`Manifest`] for capability-based
+//! sandboxing.
+//!
+//! # Stability
+//!
+//! This crate is pre-`0.1` and the public surface may still shift —
+//! treat it as `0.0.x`-style unstable. The intent at `0.1.0` is:
+//!
+//! - **Stable**: `Module`, `Runtime`, `RuntimeBuilder`,
+//!   `RuntimeConfig`, `Limits`, `Engine`, `CallResult`,
+//!   `TypedCallResult`, `declare_calls!`, the `Tracer` hooks, the
+//!   `Caps` / `Cap` / `Manifest` / `Mediator` surface. Breaking
+//!   changes here will bump the minor version.
+//! - **Experimental** (gated behind the `experimental-async`
+//!   feature): `Slice`, `Runtime::run_slice`, `Runtime::run_async`,
+//!   `Runtime::call_async`. Public surface and limit semantics may
+//!   change before this stabilizes.
+//! - **Internal but `pub`**: items in `risky_jit::*` are re-exported
+//!   for the diagnostic surface (e.g. [`BlockStat`]); they're not
+//!   considered part of the embedding API.
+//!
+//! Re-exports from `risky-core` and `risky-syscall` (`Trap`,
+//! `ExitReason`, `LinuxLike`, `SyscallContext`, `SyscallHandler`,
+//! `SyscallOutcome`) are stable to the same extent as the crates
+//! that own them.
 //!
 //! # Threading model
 //!
@@ -24,6 +63,8 @@
 //! These bounds are pinned by `tests/send_sync.rs`; the
 //! `tests/multi_instance.rs` stress test exercises the shared JIT
 //! cache from multiple threads.
+
+#![warn(missing_docs)]
 
 #[cfg(feature = "experimental-async")]
 mod async_run;

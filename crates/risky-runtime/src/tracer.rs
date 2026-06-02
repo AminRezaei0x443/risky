@@ -18,7 +18,14 @@
 
 use crate::caps::{CapCheck, CapDecision};
 
-/// Observability callback sink. See the [module docs](self).
+/// Observability callback sink. Implementations should be cheap on
+/// the hot path; when no tracer is attached the cost is a single
+/// `Option` check per event site.
+///
+/// Implementors get a no-op default for every method, so a tracer
+/// only overrides the events it cares about. Returned tracers are
+/// `Arc`'d and shared across runtimes via
+/// [`RuntimeBuilder::tracer`](crate::RuntimeBuilder::tracer).
 pub trait Tracer: Send + Sync {
     /// A basic block was freshly compiled to native code and installed
     /// in the shared JIT cache. `ops` is the guest instruction count
