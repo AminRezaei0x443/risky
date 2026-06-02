@@ -26,12 +26,12 @@ pub struct Cpu64 {
     /// a fault during the current block. JIT-emitted code polls this
     /// after every helper call (`ldrb + cbnz`) and branches to the
     /// block's fault-exit when set. Cleared by the runtime after
-    /// consuming [`pending_trap`].
+    /// consuming [`Self::pending_trap`].
     pub jit_fault: u64,
-    /// Full trap data accompanying [`jit_fault`]. The flag is a cheap
-    /// host-readable bool; this carries the variant + pc + addr. The
-    /// pair is set together by the helper and consumed atomically by
-    /// the runtime.
+    /// Full trap data accompanying [`Self::jit_fault`]. The flag is a
+    /// cheap host-readable bool; this carries the variant + pc + addr.
+    /// The pair is set together by the helper and consumed atomically
+    /// by the runtime.
     pub pending_trap: Option<Trap>,
     /// JIT block-linking budget. Decremented once per linked-block
     /// invocation (in the prologue). When it goes negative the block's

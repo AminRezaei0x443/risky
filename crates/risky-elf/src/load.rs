@@ -12,7 +12,7 @@ pub struct LoadOptions {
     pub setup_linux_stack: bool,
     pub stack_top: u64,
     pub stack_size: u64,
-    /// argv passed to the guest. argv[0] is the program name.
+    /// argv passed to the guest. The first element is the program name.
     pub argv: Vec<Vec<u8>>,
     /// envp passed to the guest as "KEY=VAL" byte strings.
     pub envp: Vec<Vec<u8>>,

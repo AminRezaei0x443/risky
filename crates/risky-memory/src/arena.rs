@@ -56,12 +56,14 @@ pub struct ContigArena {
     /// JIT inline-LOAD fast path — describes the *largest contiguous*
     /// R-readable mapped region (any region whose perm includes `R`,
     /// including RX `.text`+`.rodata`, RW heap/stack, etc.).
-    /// Covers more of the address space than [`jit_fast_base`] (which
+    /// Covers more of the address space than `jit_fast_base` (which
     /// is RW-only) so loads from read-only data like a SHA-256 K[]
     /// table can hit the inline path instead of dispatching the
-    /// helper. Stores still use [`jit_fast_base`].
+    /// helper. Stores still use `jit_fast_base`.
     pub jit_load_base: u64,
+    /// Length of the load-region cache; 0 = invalid.
     pub jit_load_size: u64,
+    /// Host pointer for the start of the load-region cache.
     pub jit_load_host_ptr: *mut u8,
 }
 

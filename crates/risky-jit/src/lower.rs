@@ -2,8 +2,8 @@
 //!
 //! The caller pre-parses the block's terminator op (branch / Jal) into
 //! a [`TerminatorSpec`], hands the body and terminator to
-//! [`lower_to_ir`], and gets back an [`ir::Block`] — or `None` if any
-//! op is outside the current IR subset.
+//! [`lower_to_ir`], and gets back an [`crate::ir::Block`] — or `None`
+//! if any op is outside the current IR subset.
 //!
 //! Coverage:
 //! - **Body ops:** `Lui`, `Auipc`, `FusedLuiAddi`, `FusedAuipcAddi`,

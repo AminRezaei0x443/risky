@@ -429,7 +429,7 @@ impl Emit {
     pub fn asrv64(&mut self, rd: Reg, rn: Reg, rm: Reg) {
         self.raw(0x9ac0_2800 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
     }
-    /// `LSLV Wd, Wn, Wm` — W form (shift amount = Wm[4:0]).
+    /// `LSLV Wd, Wn, Wm` — W form (shift amount = `Wm` bits 4..=0).
     pub fn lslv32(&mut self, rd: Reg, rn: Reg, rm: Reg) {
         self.raw(0x1ac0_2000 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
     }

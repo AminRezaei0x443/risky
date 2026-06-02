@@ -414,16 +414,19 @@ prioritizes that use case.
 ### Remaining M12 sub-steps
 
 - **M12.9 — Stable-surface `cargo doc` pass (done).** Locked the
-  v0.1 embedding surface.
-  - Fixed all 7 pre-existing doc warnings (broken intra-doc
-    links to private items, dangling `[`run`]` / `[`module
-    docs`](self)` references).
-  - Enabled `#![warn(missing_docs)]` at the crate root and added
-    docs for **every** remaining `pub` item — fields, enum
-    variants, methods, free functions, traits. 73 missing-doc
-    warnings drained to zero. Both default and
-    `experimental-async` feature configurations pass strict
-    `RUSTDOCFLAGS="-Dwarnings" cargo doc`.
+  v0.1 embedding surface across the whole workspace.
+  - **risky-runtime**: fixed all 7 pre-existing intra-doc-link
+    warnings; enabled `#![warn(missing_docs)]` at the crate root
+    and added docs for **every** remaining `pub` item — fields,
+    enum variants, methods, free functions, traits. 73
+    missing-doc warnings drained to zero.
+  - **All other workspace crates** (risky-core, risky-memory,
+    risky-elf, risky-jit) had 9 leftover intra-doc warnings
+    (`pending_trap` / `jit_fault` / `jit_fast_base` / `ir::Block`
+    references, ambiguous `crate::decode`, etc.). All fixed.
+  - **`RUSTDOCFLAGS="-Dwarnings" cargo doc --no-deps --workspace`**
+    now passes in both default and `experimental-async` feature
+    configurations.
   - Rewrote `lib.rs` crate-level docstring with a quick-start
     example (compiles via doctest), a **Stability** section
     listing what's stable / experimental / internal-but-pub,

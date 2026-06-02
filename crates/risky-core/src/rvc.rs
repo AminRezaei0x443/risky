@@ -1,6 +1,6 @@
 //! RVC (compressed) decoder. Each compressed instruction maps to a
-//! canonical 32-bit RV64IMC form per the spec; we emit that form and let
-//! the existing [`crate::decode`] handle execution semantics.
+//! canonical 32-bit RV64IMC form per the spec; we emit that form and
+//! let the existing `decode` fn handle execution semantics.
 //!
 //! Returns `0` for reserved/illegal encodings — `0` is `Illegal` to the
 //! base decoder.
