@@ -1711,16 +1711,22 @@ impl Emit {
     }
 
     fn sub_rsp_imm(&mut self, imm: i32) {
-        if let Ok(imm8) = u8::try_from(imm) {
-            self.sub_rsp_imm8(imm8);
+        // `83 /5 ib` sign-extends the imm8, so the short form is only valid
+        // for sizes that fit in a *signed* byte (-128..=127). Selecting on
+        // `u8` let 128..=255 through as an 8-bit form where e.g. 136 (0x88)
+        // sign-extends to -120 — `sub rsp, -120` moved RSP the wrong way and
+        // corrupted the caller's stack (release-only crash; guest state stayed
+        // correct so it slipped past the differential test). Select on `i8`.
+        if let Ok(imm8) = i8::try_from(imm) {
+            self.sub_rsp_imm8(imm8 as u8);
         } else {
             self.sub_rsp_imm32(imm);
         }
     }
 
     fn add_rsp_imm(&mut self, imm: i32) {
-        if let Ok(imm8) = u8::try_from(imm) {
-            self.add_rsp_imm8(imm8);
+        if let Ok(imm8) = i8::try_from(imm) {
+            self.add_rsp_imm8(imm8 as u8);
         } else {
             self.add_rsp_imm32(imm);
         }
@@ -2090,5 +2096,38 @@ mod tests {
         assert_eq!(arena.read_u64(128).unwrap(), 42);
         assert_eq!(cpu.pc, 0x1010);
         assert_eq!(cpu.instret, 4);
+    }
+
+    /// Regression: an IR frame larger than a signed byte must be allocated
+    /// with `sub rsp, imm32` (48 81 ec ..), not the sign-extending imm8 form
+    /// (48 83 ec 88). The latter decoded as `sub rsp, -120`, moving RSP up
+    /// into the caller's frame and corrupting the host stack — a release-only
+    /// crash that still left guest state correct (so it passed differential
+    /// testing). Hit by rv64ui-p-or, whose constant-building blocks need a
+    /// 136-byte frame.
+    #[test]
+    fn rsp_frame_above_signed_byte_uses_imm32() {
+        fn sub(n: i32) -> Vec<u8> {
+            let mut e = Emit::new();
+            e.sub_rsp_imm(n);
+            e.into_bytes()
+        }
+        fn add(n: i32) -> Vec<u8> {
+            let mut e = Emit::new();
+            e.add_rsp_imm(n);
+            e.into_bytes()
+        }
+
+        let mut want_sub = vec![0x48u8, 0x81, 0xec];
+        want_sub.extend_from_slice(&136i32.to_le_bytes());
+        assert_eq!(sub(136), want_sub, "136-byte frame must use imm32 sub");
+
+        let mut want_add = vec![0x48u8, 0x81, 0xc4];
+        want_add.extend_from_slice(&200i32.to_le_bytes());
+        assert_eq!(add(200), want_add, "200-byte frame must use imm32 add");
+
+        // Frames that fit a signed byte keep the compact, correct imm8 form.
+        assert_eq!(sub(24), vec![0x48, 0x83, 0xec, 24]);
+        assert_eq!(sub(127), vec![0x48, 0x83, 0xec, 127]);
     }
 }
