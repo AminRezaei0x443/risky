@@ -1,9 +1,9 @@
 //! x86_64 machine-code emission and baseline RV64I codegen.
 //!
-//! M11.2 brings up the integer/control-flow baseline for SysV x86_64
-//! hosts. Memory, atomics, FP, and CSR helper parity lands in M11.3;
-//! until then the compiler stops before those ops and the runtime takes
-//! the existing interpreter fallback path.
+//! The backend uses the SysV ABI: entry arguments are `cpu` in RDI and
+//! memory in RSI. Blocks save both in a small stack frame so helper
+//! calls have aligned stacks and linked tail-calls can restore the
+//! original arguments before jumping into another block.
 
 use risky_core::decode::Instr;
 use risky_core::{Cpu64, Predecoded};
@@ -13,7 +13,7 @@ use risky_core::{Cpu64, Predecoded};
 pub const STOP_NEXT_BLOCK: u64 = 0;
 /// JIT stopped before an unsupported instruction. `cpu.pc` points at it.
 pub const STOP_UNSUPPORTED: u64 = 1;
-/// JIT memory helper fault. M11.2 does not emit memory helpers yet.
+/// JIT memory/helper fault. `cpu.pending_trap` carries the precise trap.
 pub const STOP_FAULT: u64 = 2;
 
 /// Recorded location of a block-linking literal-pool entry.
@@ -39,9 +39,9 @@ pub extern "C" fn jit_exit_to_runtime(
 /// Memory backend the JIT is compiling for.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum BackendKind {
-    /// Single contiguous arena. M11.2 supports this for integer blocks.
+    /// Single contiguous arena.
     ContigArena,
-    /// Sparse page-table backend. x86_64 support lands in M11.3.
+    /// Sparse page-table backend.
     SparsePages,
 }
 
@@ -61,6 +61,9 @@ pub struct CompiledBlock {
 }
 
 const MAX_BLOCK_INSTS: u32 = 256;
+const FRAME_SIZE: i32 = 24;
+const FRAME_CPU: i32 = 0;
+const FRAME_MEM: i32 = 8;
 
 #[inline]
 fn xreg_off(i: u8) -> i32 {
@@ -82,6 +85,11 @@ fn jit_link_budget_off() -> i32 {
     core::mem::offset_of!(Cpu64, jit_link_budget) as i32
 }
 
+#[inline]
+fn jit_fault_off() -> i32 {
+    core::mem::offset_of!(Cpu64, jit_fault) as i32
+}
+
 /// Compile a basic block targeting [`BackendKind::ContigArena`].
 pub fn compile_block(predecoded: &Predecoded, start_pc: u64) -> Option<CompiledBlock> {
     compile_block_for(predecoded, start_pc, BackendKind::ContigArena)
@@ -93,10 +101,6 @@ pub fn compile_block_for(
     start_pc: u64,
     backend: BackendKind,
 ) -> Option<CompiledBlock> {
-    if backend != BackendKind::ContigArena {
-        return None;
-    }
-
     let mut ops: Vec<(Instr, u64, u64)> = Vec::new();
     let mut retired = 0u32;
     let mut pc = start_pc;
@@ -130,12 +134,21 @@ pub fn compile_block_for(
     }
 
     let mut e = Emit::new();
+    emit_prologue(&mut e);
     let mut link_sites = Vec::new();
     let mut cur_retired = 0u32;
     for (instr, op_pc, length) in &ops {
         let delta = if *length == 8 { 2 } else { 1 };
         cur_retired += delta;
-        emit_instr(&mut e, &mut link_sites, *instr, *op_pc, *length, cur_retired);
+        emit_instr(
+            &mut e,
+            &mut link_sites,
+            *instr,
+            *op_pc,
+            *length,
+            cur_retired,
+            backend,
+        );
     }
 
     match end {
@@ -188,9 +201,38 @@ fn classify(instr: &Instr) -> EmitClass {
         | Xor { .. } | Srl { .. } | Sra { .. } | Or { .. } | And { .. }
         | Addiw { .. } | Slliw { .. } | Srliw { .. } | Sraiw { .. }
         | Addw { .. } | Subw { .. } | Sllw { .. } | Srlw { .. } | Sraw { .. }
-        | Mul { .. } | Mulw { .. } => EmitClass::Straight,
+        | Mul { .. } | Mulw { .. }
+        | Lb { .. } | Lh { .. } | Lw { .. } | Ld { .. }
+        | Lbu { .. } | Lhu { .. } | Lwu { .. }
+        | Sb { .. } | Sh { .. } | Sw { .. } | Sd { .. }
+        | LrW { .. } | LrD { .. } | ScW { .. } | ScD { .. }
+        | AmoSwapW { .. } | AmoAddW { .. } | AmoXorW { .. } | AmoAndW { .. }
+        | AmoOrW { .. } | AmoMinW { .. } | AmoMaxW { .. } | AmoMinuW { .. }
+        | AmoMaxuW { .. } | AmoSwapD { .. } | AmoAddD { .. } | AmoXorD { .. }
+        | AmoAndD { .. } | AmoOrD { .. } | AmoMinD { .. } | AmoMaxD { .. }
+        | AmoMinuD { .. } | AmoMaxuD { .. }
+        | Flw { .. } | Fld { .. } | Fsw { .. } | Fsd { .. }
+        | FaddS { .. } | FsubS { .. } | FmulS { .. } | FdivS { .. }
+        | FsqrtS { .. } | FminS { .. } | FmaxS { .. } | FsgnjS { .. }
+        | FsgnjnS { .. } | FsgnjxS { .. } | FmaddS { .. } | FmsubS { .. }
+        | FnmaddS { .. } | FnmsubS { .. } | FcvtWS { .. } | FcvtWuS { .. }
+        | FcvtLS { .. } | FcvtLuS { .. } | FcvtSW { .. } | FcvtSWu { .. }
+        | FcvtSL { .. } | FcvtSLu { .. } | FmvXW { .. } | FmvWX { .. }
+        | FeqS { .. } | FltS { .. } | FleS { .. } | FclassS { .. }
+        | FaddD { .. } | FsubD { .. } | FmulD { .. } | FdivD { .. }
+        | FsqrtD { .. } | FminD { .. } | FmaxD { .. } | FsgnjD { .. }
+        | FsgnjnD { .. } | FsgnjxD { .. } | FmaddD { .. } | FmsubD { .. }
+        | FnmaddD { .. } | FnmsubD { .. } | FcvtWD { .. } | FcvtWuD { .. }
+        | FcvtLD { .. } | FcvtLuD { .. } | FcvtDW { .. } | FcvtDWu { .. }
+        | FcvtDL { .. } | FcvtDLu { .. } | FcvtSD { .. } | FcvtDS { .. }
+        | FmvXD { .. } | FmvDX { .. } | FeqD { .. } | FltD { .. }
+        | FleD { .. } | FclassD { .. }
+        | Csrrw { .. } | Csrrs { .. } | Csrrc { .. }
+        | Csrrwi { .. } | Csrrsi { .. } | Csrrci { .. }
+        | Wfi => EmitClass::Straight,
         Beq { .. } | Bne { .. } | Blt { .. } | Bge { .. } | Bltu { .. } | Bgeu { .. }
-        | Jal { .. } | Jalr { .. } | FusedAuipcJalr { .. } => EmitClass::Terminator,
+        | Jal { .. } | Jalr { .. } | FusedAuipcJalr { .. }
+        | Mret | Sret => EmitClass::Terminator,
         _ => EmitClass::Unsupported,
     }
 }
@@ -202,6 +244,7 @@ fn emit_instr(
     pc: u64,
     length: u64,
     retired: u32,
+    backend: BackendKind,
 ) {
     use Instr::*;
     match instr {
@@ -280,6 +323,108 @@ fn emit_instr(
         Sllw { rd, rs1, rs2 } => emit_shift_rr(e, rd, rs1, rs2, Shift::Shl, true),
         Srlw { rd, rs1, rs2 } => emit_shift_rr(e, rd, rs1, rs2, Shift::Shr, true),
         Sraw { rd, rs1, rs2 } => emit_shift_rr(e, rd, rs1, rs2, Shift::Sar, true),
+        Lb { rd, rs1, imm } => emit_load_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, imm, LoadKind::I8),
+        Lh { rd, rs1, imm } => emit_load_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, imm, LoadKind::I16),
+        Lw { rd, rs1, imm } => emit_load_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, imm, LoadKind::I32),
+        Ld { rd, rs1, imm } => emit_load_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, imm, LoadKind::I64),
+        Lbu { rd, rs1, imm } => emit_load_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, imm, LoadKind::U8),
+        Lhu { rd, rs1, imm } => emit_load_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, imm, LoadKind::U16),
+        Lwu { rd, rs1, imm } => emit_load_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, imm, LoadKind::U32),
+        Sb { rs1, rs2, imm } => emit_store_helper(e, backend, pc, retired.saturating_sub(1), rs1, rs2, imm, StoreSize::B),
+        Sh { rs1, rs2, imm } => emit_store_helper(e, backend, pc, retired.saturating_sub(1), rs1, rs2, imm, StoreSize::H),
+        Sw { rs1, rs2, imm } => emit_store_helper(e, backend, pc, retired.saturating_sub(1), rs1, rs2, imm, StoreSize::W),
+        Sd { rs1, rs2, imm } => emit_store_helper(e, backend, pc, retired.saturating_sub(1), rs1, rs2, imm, StoreSize::D),
+        LrW { rd, rs1 } => emit_lr_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, false),
+        LrD { rd, rs1 } => emit_lr_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, true),
+        ScW { rd, rs1, rs2 } => emit_sc_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, rs2, false),
+        ScD { rd, rs1, rs2 } => emit_sc_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, rs2, true),
+        AmoSwapW { rd, rs1, rs2 } => emit_amo_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, rs2, crate::helpers::AMO_SWAP, false),
+        AmoAddW { rd, rs1, rs2 } => emit_amo_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, rs2, crate::helpers::AMO_ADD, false),
+        AmoXorW { rd, rs1, rs2 } => emit_amo_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, rs2, crate::helpers::AMO_XOR, false),
+        AmoAndW { rd, rs1, rs2 } => emit_amo_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, rs2, crate::helpers::AMO_AND, false),
+        AmoOrW { rd, rs1, rs2 } => emit_amo_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, rs2, crate::helpers::AMO_OR, false),
+        AmoMinW { rd, rs1, rs2 } => emit_amo_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, rs2, crate::helpers::AMO_MIN_S, false),
+        AmoMaxW { rd, rs1, rs2 } => emit_amo_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, rs2, crate::helpers::AMO_MAX_S, false),
+        AmoMinuW { rd, rs1, rs2 } => emit_amo_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, rs2, crate::helpers::AMO_MIN_U, false),
+        AmoMaxuW { rd, rs1, rs2 } => emit_amo_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, rs2, crate::helpers::AMO_MAX_U, false),
+        AmoSwapD { rd, rs1, rs2 } => emit_amo_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, rs2, crate::helpers::AMO_SWAP, true),
+        AmoAddD { rd, rs1, rs2 } => emit_amo_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, rs2, crate::helpers::AMO_ADD, true),
+        AmoXorD { rd, rs1, rs2 } => emit_amo_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, rs2, crate::helpers::AMO_XOR, true),
+        AmoAndD { rd, rs1, rs2 } => emit_amo_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, rs2, crate::helpers::AMO_AND, true),
+        AmoOrD { rd, rs1, rs2 } => emit_amo_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, rs2, crate::helpers::AMO_OR, true),
+        AmoMinD { rd, rs1, rs2 } => emit_amo_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, rs2, crate::helpers::AMO_MIN_S, true),
+        AmoMaxD { rd, rs1, rs2 } => emit_amo_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, rs2, crate::helpers::AMO_MAX_S, true),
+        AmoMinuD { rd, rs1, rs2 } => emit_amo_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, rs2, crate::helpers::AMO_MIN_U, true),
+        AmoMaxuD { rd, rs1, rs2 } => emit_amo_helper(e, backend, pc, retired.saturating_sub(1), rd, rs1, rs2, crate::helpers::AMO_MAX_U, true),
+        Flw { rd, rs1, imm } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FLW, rd, rs1, 0, 0, imm, true),
+        Fld { rd, rs1, imm } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FLD, rd, rs1, 0, 0, imm, true),
+        Fsw { rs1, rs2, imm } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FSW, 0, rs1, rs2, 0, imm, true),
+        Fsd { rs1, rs2, imm } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FSD, 0, rs1, rs2, 0, imm, true),
+        FaddS { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FADD_S, rd, rs1, rs2, 0, 0, false),
+        FsubS { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FSUB_S, rd, rs1, rs2, 0, 0, false),
+        FmulS { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FMUL_S, rd, rs1, rs2, 0, 0, false),
+        FdivS { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FDIV_S, rd, rs1, rs2, 0, 0, false),
+        FsqrtS { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FSQRT_S, rd, rs1, 0, 0, 0, false),
+        FminS { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FMIN_S, rd, rs1, rs2, 0, 0, false),
+        FmaxS { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FMAX_S, rd, rs1, rs2, 0, 0, false),
+        FsgnjS { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FSGNJ_S, rd, rs1, rs2, 0, 0, false),
+        FsgnjnS { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FSGNJN_S, rd, rs1, rs2, 0, 0, false),
+        FsgnjxS { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FSGNJX_S, rd, rs1, rs2, 0, 0, false),
+        FmaddS { rd, rs1, rs2, rs3 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FMADD_S, rd, rs1, rs2, rs3, 0, false),
+        FmsubS { rd, rs1, rs2, rs3 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FMSUB_S, rd, rs1, rs2, rs3, 0, false),
+        FnmaddS { rd, rs1, rs2, rs3 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FNMADD_S, rd, rs1, rs2, rs3, 0, false),
+        FnmsubS { rd, rs1, rs2, rs3 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FNMSUB_S, rd, rs1, rs2, rs3, 0, false),
+        FcvtWS { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FCVT_W_S, rd, rs1, 0, 0, 0, false),
+        FcvtWuS { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FCVT_WU_S, rd, rs1, 0, 0, 0, false),
+        FcvtLS { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FCVT_L_S, rd, rs1, 0, 0, 0, false),
+        FcvtLuS { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FCVT_LU_S, rd, rs1, 0, 0, 0, false),
+        FcvtSW { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FCVT_S_W, rd, rs1, 0, 0, 0, false),
+        FcvtSWu { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FCVT_S_WU, rd, rs1, 0, 0, 0, false),
+        FcvtSL { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FCVT_S_L, rd, rs1, 0, 0, 0, false),
+        FcvtSLu { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FCVT_S_LU, rd, rs1, 0, 0, 0, false),
+        FmvXW { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FMV_X_W, rd, rs1, 0, 0, 0, false),
+        FmvWX { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FMV_W_X, rd, rs1, 0, 0, 0, false),
+        FeqS { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FEQ_S, rd, rs1, rs2, 0, 0, false),
+        FltS { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FLT_S, rd, rs1, rs2, 0, 0, false),
+        FleS { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FLE_S, rd, rs1, rs2, 0, 0, false),
+        FclassS { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FCLASS_S, rd, rs1, 0, 0, 0, false),
+        FaddD { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FADD_D, rd, rs1, rs2, 0, 0, false),
+        FsubD { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FSUB_D, rd, rs1, rs2, 0, 0, false),
+        FmulD { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FMUL_D, rd, rs1, rs2, 0, 0, false),
+        FdivD { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FDIV_D, rd, rs1, rs2, 0, 0, false),
+        FsqrtD { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FSQRT_D, rd, rs1, 0, 0, 0, false),
+        FminD { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FMIN_D, rd, rs1, rs2, 0, 0, false),
+        FmaxD { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FMAX_D, rd, rs1, rs2, 0, 0, false),
+        FsgnjD { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FSGNJ_D, rd, rs1, rs2, 0, 0, false),
+        FsgnjnD { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FSGNJN_D, rd, rs1, rs2, 0, 0, false),
+        FsgnjxD { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FSGNJX_D, rd, rs1, rs2, 0, 0, false),
+        FmaddD { rd, rs1, rs2, rs3 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FMADD_D, rd, rs1, rs2, rs3, 0, false),
+        FmsubD { rd, rs1, rs2, rs3 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FMSUB_D, rd, rs1, rs2, rs3, 0, false),
+        FnmaddD { rd, rs1, rs2, rs3 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FNMADD_D, rd, rs1, rs2, rs3, 0, false),
+        FnmsubD { rd, rs1, rs2, rs3 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FNMSUB_D, rd, rs1, rs2, rs3, 0, false),
+        FcvtWD { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FCVT_W_D, rd, rs1, 0, 0, 0, false),
+        FcvtWuD { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FCVT_WU_D, rd, rs1, 0, 0, 0, false),
+        FcvtLD { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FCVT_L_D, rd, rs1, 0, 0, 0, false),
+        FcvtLuD { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FCVT_LU_D, rd, rs1, 0, 0, 0, false),
+        FcvtDW { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FCVT_D_W, rd, rs1, 0, 0, 0, false),
+        FcvtDWu { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FCVT_D_WU, rd, rs1, 0, 0, 0, false),
+        FcvtDL { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FCVT_D_L, rd, rs1, 0, 0, 0, false),
+        FcvtDLu { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FCVT_D_LU, rd, rs1, 0, 0, 0, false),
+        FcvtSD { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FCVT_S_D, rd, rs1, 0, 0, 0, false),
+        FcvtDS { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FCVT_D_S, rd, rs1, 0, 0, 0, false),
+        FmvXD { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FMV_X_D, rd, rs1, 0, 0, 0, false),
+        FmvDX { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FMV_D_X, rd, rs1, 0, 0, 0, false),
+        FeqD { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FEQ_D, rd, rs1, rs2, 0, 0, false),
+        FltD { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FLT_D, rd, rs1, rs2, 0, 0, false),
+        FleD { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FLE_D, rd, rs1, rs2, 0, 0, false),
+        FclassD { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FCLASS_D, rd, rs1, 0, 0, 0, false),
+        Csrrw { rd, rs1, csr } => emit_csr_helper(e, backend, pc, crate::helpers::COP_CSRRW, rd, rs1, csr),
+        Csrrs { rd, rs1, csr } => emit_csr_helper(e, backend, pc, crate::helpers::COP_CSRRS, rd, rs1, csr),
+        Csrrc { rd, rs1, csr } => emit_csr_helper(e, backend, pc, crate::helpers::COP_CSRRC, rd, rs1, csr),
+        Csrrwi { rd, uimm, csr } => emit_csr_helper(e, backend, pc, crate::helpers::COP_CSRRWI, rd, uimm, csr),
+        Csrrsi { rd, uimm, csr } => emit_csr_helper(e, backend, pc, crate::helpers::COP_CSRRSI, rd, uimm, csr),
+        Csrrci { rd, uimm, csr } => emit_csr_helper(e, backend, pc, crate::helpers::COP_CSRRCI, rd, uimm, csr),
+        Wfi => {}
         Beq { rs1, rs2, imm } => emit_branch(e, link_sites, rs1, rs2, pc, length, imm, XCond::E, retired),
         Bne { rs1, rs2, imm } => emit_branch(e, link_sites, rs1, rs2, pc, length, imm, XCond::Ne, retired),
         Blt { rs1, rs2, imm } => emit_branch(e, link_sites, rs1, rs2, pc, length, imm, XCond::L, retired),
@@ -308,6 +453,8 @@ fn emit_instr(
             emit_bump_instret(e, retired);
             emit_return(e, STOP_NEXT_BLOCK);
         }
+        Mret => emit_xret_helper(e, retired, true),
+        Sret => emit_xret_helper(e, retired, false),
         _ => unreachable!("classifier accepted unsupported op"),
     }
 }
@@ -391,6 +538,246 @@ fn emit_cmp_set(e: &mut Emit, cond: XCond) {
     e.movzx_rax_al();
 }
 
+#[derive(Copy, Clone)]
+enum LoadKind {
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+}
+
+#[derive(Copy, Clone)]
+enum StoreSize {
+    B,
+    H,
+    W,
+    D,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_load_helper(
+    e: &mut Emit,
+    backend: BackendKind,
+    pc: u64,
+    retired_before: u32,
+    rd: u8,
+    rs1: u8,
+    imm: i64,
+    kind: LoadKind,
+) {
+    load_xreg(e, Reg64::Rdx, rs1);
+    e.add_ri32(Reg64::Rdx, imm as i32);
+    restore_args(e);
+    e.mov_ri64(Reg64::Rcx, pc);
+    emit_call_abs(e, load_helper_addr(kind, backend));
+    restore_args(e);
+    emit_fault_check(e, pc, retired_before);
+    match kind {
+        LoadKind::I8 => e.movsx_rax_al(),
+        LoadKind::I16 => e.movsx_rax_ax(),
+        LoadKind::I32 => e.cdqe(),
+        LoadKind::I64 | LoadKind::U8 | LoadKind::U16 | LoadKind::U32 => {}
+    }
+    store_xreg(e, rd, Reg64::Rax);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_store_helper(
+    e: &mut Emit,
+    backend: BackendKind,
+    pc: u64,
+    retired_before: u32,
+    rs1: u8,
+    rs2: u8,
+    imm: i64,
+    size: StoreSize,
+) {
+    load_xreg(e, Reg64::Rdx, rs1);
+    e.add_ri32(Reg64::Rdx, imm as i32);
+    load_xreg(e, Reg64::Rcx, rs2);
+    restore_args(e);
+    e.mov_ri64(Reg64::R8, pc);
+    emit_call_abs(e, store_helper_addr(size, backend));
+    restore_args(e);
+    emit_fault_check(e, pc, retired_before);
+}
+
+fn load_helper_addr(kind: LoadKind, backend: BackendKind) -> usize {
+    match (backend, kind) {
+        (BackendKind::ContigArena, LoadKind::I8 | LoadKind::U8) => crate::helpers::addr_load_u8(),
+        (BackendKind::ContigArena, LoadKind::I16 | LoadKind::U16) => crate::helpers::addr_load_u16(),
+        (BackendKind::ContigArena, LoadKind::I32 | LoadKind::U32) => crate::helpers::addr_load_u32(),
+        (BackendKind::ContigArena, LoadKind::I64) => crate::helpers::addr_load_u64(),
+        (BackendKind::SparsePages, LoadKind::I8 | LoadKind::U8) => crate::helpers::addr_load_u8_sparse(),
+        (BackendKind::SparsePages, LoadKind::I16 | LoadKind::U16) => crate::helpers::addr_load_u16_sparse(),
+        (BackendKind::SparsePages, LoadKind::I32 | LoadKind::U32) => crate::helpers::addr_load_u32_sparse(),
+        (BackendKind::SparsePages, LoadKind::I64) => crate::helpers::addr_load_u64_sparse(),
+    }
+}
+
+fn store_helper_addr(size: StoreSize, backend: BackendKind) -> usize {
+    match (backend, size) {
+        (BackendKind::ContigArena, StoreSize::B) => crate::helpers::addr_store_u8(),
+        (BackendKind::ContigArena, StoreSize::H) => crate::helpers::addr_store_u16(),
+        (BackendKind::ContigArena, StoreSize::W) => crate::helpers::addr_store_u32(),
+        (BackendKind::ContigArena, StoreSize::D) => crate::helpers::addr_store_u64(),
+        (BackendKind::SparsePages, StoreSize::B) => crate::helpers::addr_store_u8_sparse(),
+        (BackendKind::SparsePages, StoreSize::H) => crate::helpers::addr_store_u16_sparse(),
+        (BackendKind::SparsePages, StoreSize::W) => crate::helpers::addr_store_u32_sparse(),
+        (BackendKind::SparsePages, StoreSize::D) => crate::helpers::addr_store_u64_sparse(),
+    }
+}
+
+fn emit_lr_helper(
+    e: &mut Emit,
+    backend: BackendKind,
+    pc: u64,
+    retired_before: u32,
+    rd: u8,
+    rs1: u8,
+    width_d: bool,
+) {
+    load_xreg(e, Reg64::Rdx, rs1);
+    restore_args(e);
+    e.mov_ri64(Reg64::Rcx, pc);
+    let target = match (backend, width_d) {
+        (BackendKind::ContigArena, false) => crate::helpers::addr_lr_w(),
+        (BackendKind::ContigArena, true) => crate::helpers::addr_lr_d(),
+        (BackendKind::SparsePages, false) => crate::helpers::addr_lr_w_sparse(),
+        (BackendKind::SparsePages, true) => crate::helpers::addr_lr_d_sparse(),
+    };
+    emit_call_abs(e, target);
+    restore_args(e);
+    emit_fault_check(e, pc, retired_before);
+    store_xreg(e, rd, Reg64::Rax);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_sc_helper(
+    e: &mut Emit,
+    backend: BackendKind,
+    pc: u64,
+    retired_before: u32,
+    rd: u8,
+    rs1: u8,
+    rs2: u8,
+    width_d: bool,
+) {
+    load_xreg(e, Reg64::Rdx, rs1);
+    load_xreg(e, Reg64::Rcx, rs2);
+    restore_args(e);
+    e.mov_ri64(Reg64::R8, pc);
+    let target = match (backend, width_d) {
+        (BackendKind::ContigArena, false) => crate::helpers::addr_sc_w(),
+        (BackendKind::ContigArena, true) => crate::helpers::addr_sc_d(),
+        (BackendKind::SparsePages, false) => crate::helpers::addr_sc_w_sparse(),
+        (BackendKind::SparsePages, true) => crate::helpers::addr_sc_d_sparse(),
+    };
+    emit_call_abs(e, target);
+    restore_args(e);
+    emit_fault_check(e, pc, retired_before);
+    store_xreg(e, rd, Reg64::Rax);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_amo_helper(
+    e: &mut Emit,
+    backend: BackendKind,
+    pc: u64,
+    retired_before: u32,
+    rd: u8,
+    rs1: u8,
+    rs2: u8,
+    op_id: u64,
+    width_d: bool,
+) {
+    load_xreg(e, Reg64::Rdx, rs1);
+    load_xreg(e, Reg64::Rcx, rs2);
+    restore_args(e);
+    e.mov_ri64(Reg64::R8, op_id);
+    e.mov_ri64(Reg64::R9, pc);
+    let target = match (backend, width_d) {
+        (BackendKind::ContigArena, false) => crate::helpers::addr_amo_w(),
+        (BackendKind::ContigArena, true) => crate::helpers::addr_amo_d(),
+        (BackendKind::SparsePages, false) => crate::helpers::addr_amo_w_sparse(),
+        (BackendKind::SparsePages, true) => crate::helpers::addr_amo_d_sparse(),
+    };
+    emit_call_abs(e, target);
+    restore_args(e);
+    emit_fault_check(e, pc, retired_before);
+    store_xreg(e, rd, Reg64::Rax);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_fp_helper(
+    e: &mut Emit,
+    backend: BackendKind,
+    pc: u64,
+    retired_before: u32,
+    op_id: u32,
+    rd: u8,
+    rs1: u8,
+    rs2: u8,
+    rs3: u8,
+    imm: i64,
+    needs_fault_check: bool,
+) {
+    let regs = crate::helpers::pack_regs(rd, rs1, rs2, rs3);
+    restore_args(e);
+    e.mov_ri64(Reg64::Rdx, u64::from(op_id));
+    e.mov_ri64(Reg64::Rcx, u64::from(regs));
+    e.mov_ri64(Reg64::R8, imm as u64);
+    e.mov_ri64(Reg64::R9, pc);
+    let target = match backend {
+        BackendKind::ContigArena => crate::helpers::addr_fp_step(),
+        BackendKind::SparsePages => crate::helpers::addr_fp_step_sparse(),
+    };
+    emit_call_abs(e, target);
+    restore_args(e);
+    if needs_fault_check {
+        emit_fault_check(e, pc, retired_before);
+    }
+}
+
+fn emit_csr_helper(
+    e: &mut Emit,
+    backend: BackendKind,
+    pc: u64,
+    op_id: u32,
+    rd: u8,
+    rs1_or_uimm: u8,
+    csr: u16,
+) {
+    let regs = crate::helpers::pack_regs(rd, rs1_or_uimm, 0, 0);
+    restore_args(e);
+    e.mov_ri64(Reg64::Rdx, u64::from(op_id));
+    e.mov_ri64(Reg64::Rcx, u64::from(regs));
+    e.mov_ri64(Reg64::R8, u64::from(csr));
+    e.mov_ri64(Reg64::R9, pc);
+    let target = match backend {
+        BackendKind::ContigArena => crate::helpers::addr_csr_step(),
+        BackendKind::SparsePages => crate::helpers::addr_csr_step_sparse(),
+    };
+    emit_call_abs(e, target);
+    restore_args(e);
+}
+
+fn emit_xret_helper(e: &mut Emit, retired: u32, is_mret: bool) {
+    restore_cpu_arg(e);
+    let target = if is_mret {
+        crate::helpers::addr_mret()
+    } else {
+        crate::helpers::addr_sret()
+    };
+    emit_call_abs(e, target);
+    restore_args(e);
+    emit_bump_instret(e, retired);
+    emit_return(e, STOP_NEXT_BLOCK);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_branch(
     e: &mut Emit,
@@ -422,6 +809,41 @@ fn emit_set_pc_imm(e: &mut Emit, pc: u64) {
     e.mov_mr64(Reg64::Rdi, pc_off(), Reg64::Rax);
 }
 
+fn emit_prologue(e: &mut Emit) {
+    e.sub_rsp_imm8(FRAME_SIZE as u8);
+    e.mov_mr64(Reg64::Rsp, FRAME_CPU, Reg64::Rdi);
+    e.mov_mr64(Reg64::Rsp, FRAME_MEM, Reg64::Rsi);
+}
+
+fn emit_epilogue(e: &mut Emit) {
+    e.add_rsp_imm8(FRAME_SIZE as u8);
+}
+
+fn restore_cpu_arg(e: &mut Emit) {
+    e.mov_rm64(Reg64::Rdi, Reg64::Rsp, FRAME_CPU);
+}
+
+fn restore_args(e: &mut Emit) {
+    restore_cpu_arg(e);
+    e.mov_rm64(Reg64::Rsi, Reg64::Rsp, FRAME_MEM);
+}
+
+fn emit_call_abs(e: &mut Emit, target: usize) {
+    e.mov_ri64(Reg64::Rax, target as u64);
+    e.call_rax();
+}
+
+fn emit_fault_check(e: &mut Emit, pc: u64, retired_before: u32) {
+    e.mov_rm64(Reg64::R10, Reg64::Rdi, jit_fault_off());
+    e.test_rr64(Reg64::R10, Reg64::R10);
+    let no_fault = e.jcc_rel32(XCond::E);
+    emit_set_pc_imm(e, pc);
+    emit_bump_instret(e, retired_before);
+    emit_return(e, STOP_FAULT);
+    let after = e.len();
+    e.patch_rel32(no_fault, after);
+}
+
 fn emit_bump_instret(e: &mut Emit, amount: u32) {
     if amount != 0 {
         e.add_m64_imm32(Reg64::Rdi, instret_off(), amount as i32);
@@ -430,6 +852,7 @@ fn emit_bump_instret(e: &mut Emit, amount: u32) {
 
 fn emit_return(e: &mut Emit, code: u64) {
     e.mov_ri64(Reg64::Rax, code);
+    emit_epilogue(e);
     e.ret();
 }
 
@@ -442,6 +865,8 @@ fn emit_linked_exit(e: &mut Emit, link_sites: &mut Vec<PendingLinkSite>, target_
     e.test_rr64(Reg64::Rax, Reg64::Rax);
     let zero_after = e.jcc_rel32(XCond::E);
     let disp_off = e.mov_rax_rip_disp32(0);
+    restore_args(e);
+    emit_epilogue(e);
     e.jmp_rax();
     let runtime_exit = e.len();
     e.patch_rel32(zero_before, runtime_exit);
@@ -645,16 +1070,14 @@ impl Emit {
     pub fn mov_rm64(&mut self, dst: Reg64, base: Reg64, disp: i32) {
         self.rex(true, dst.high(), false, base.high());
         self.bytes.push(0x8b);
-        self.modrm(0b10, dst.low3(), base.low3());
-        self.bytes.extend_from_slice(&disp.to_le_bytes());
+        self.modrm_mem_disp32(dst.low3(), base, disp);
     }
 
     /// Emit `mov [base + disp32], src`.
     pub fn mov_mr64(&mut self, base: Reg64, disp: i32, src: Reg64) {
         self.rex(true, src.high(), false, base.high());
         self.bytes.push(0x89);
-        self.modrm(0b10, src.low3(), base.low3());
-        self.bytes.extend_from_slice(&disp.to_le_bytes());
+        self.modrm_mem_disp32(src.low3(), base, disp);
     }
 
     /// Emit `mov rax, [rip + disp32]`. Returns the displacement offset.
@@ -687,9 +1110,16 @@ impl Emit {
     fn add_m64_imm32(&mut self, base: Reg64, disp: i32, imm: i32) {
         self.rex(true, false, false, base.high());
         self.bytes.push(0x81);
-        self.modrm(0b10, 0, base.low3());
-        self.bytes.extend_from_slice(&disp.to_le_bytes());
+        self.modrm_mem_disp32(0, base, disp);
         self.bytes.extend_from_slice(&imm.to_le_bytes());
+    }
+
+    fn sub_rsp_imm8(&mut self, imm: u8) {
+        self.bytes.extend_from_slice(&[0x48, 0x83, 0xec, imm]);
+    }
+
+    fn add_rsp_imm8(&mut self, imm: u8) {
+        self.bytes.extend_from_slice(&[0x48, 0x83, 0xc4, imm]);
     }
 
     fn imul_rr64(&mut self, dst: Reg64, src: Reg64) {
@@ -724,6 +1154,14 @@ impl Emit {
         self.bytes.extend_from_slice(&[0x48, 0x0f, 0xb6, 0xc0]);
     }
 
+    fn movsx_rax_al(&mut self) {
+        self.bytes.extend_from_slice(&[0x48, 0x0f, 0xbe, 0xc0]);
+    }
+
+    fn movsx_rax_ax(&mut self) {
+        self.bytes.extend_from_slice(&[0x48, 0x0f, 0xbf, 0xc0]);
+    }
+
     fn shift_ri64(&mut self, dst: Reg64, op: Shift, imm: u8) {
         self.shift_ri(true, dst, op, imm);
     }
@@ -753,6 +1191,10 @@ impl Emit {
 
     fn jmp_rax(&mut self) {
         self.bytes.extend_from_slice(&[0xff, 0xe0]);
+    }
+
+    fn call_rax(&mut self) {
+        self.bytes.extend_from_slice(&[0xff, 0xd0]);
     }
 
     fn raw_u64(&mut self, value: u64) {
@@ -822,6 +1264,14 @@ impl Emit {
         self.bytes
             .push((mode << 6) | ((reg & 0b111) << 3) | (rm & 0b111));
     }
+
+    fn modrm_mem_disp32(&mut self, reg: u8, base: Reg64, disp: i32) {
+        self.modrm(0b10, reg, base.low3());
+        if base.low3() == Reg64::Rsp.low3() {
+            self.bytes.push(0x24);
+        }
+        self.bytes.extend_from_slice(&disp.to_le_bytes());
+    }
 }
 
 const fn shift_ext(op: Shift) -> u8 {
@@ -834,9 +1284,9 @@ const fn shift_ext(op: Shift) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{compile_block, Emit, Reg64, STOP_UNSUPPORTED};
+    use super::{compile_block, compile_block_for, BackendKind, Emit, Reg64, STOP_UNSUPPORTED};
     use crate::ExecMem;
-    use risky_core::{Cpu64, Predecoded, PredecodedRegion};
+    use risky_core::{Cpu64, GuestMemory, Predecoded, PredecodedRegion};
     use risky_core::JIT_LINK_BUDGET;
 
     fn run0(bytes: &[u8]) -> u64 {
@@ -902,5 +1352,70 @@ mod tests {
         assert_eq!(cpu.xregs[10], 42);
         assert_eq!(cpu.pc, 0x1008);
         assert_eq!(cpu.instret, 2);
+    }
+
+    #[test]
+    fn compiles_load_store_helpers() {
+        let mut pre = Predecoded::new();
+        // addi t0, x0, 128; addi t1, x0, 42; sd t1, 0(t0); ld a0, 0(t0); ebreak
+        let words = [
+            0x08000293u32,
+            0x02a00313u32,
+            0x0062b023u32,
+            0x0002b503u32,
+            0x00100073u32,
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        pre.push_region(PredecodedRegion::from_bytes(0x1000, &bytes));
+        let block = compile_block(&pre, 0x1000).expect("compile");
+        let mut mem = ExecMem::alloc(block.bytes.len()).unwrap();
+        mem.write(&block.bytes);
+        mem.finalize();
+        let f: extern "C" fn(*mut Cpu64, *mut risky_memory::ContigArena) -> u64 =
+            unsafe { mem.as_fn() };
+        let mut cpu = Cpu64::new();
+        cpu.pc = 0x1000;
+        cpu.jit_link_budget = JIT_LINK_BUDGET;
+        let mut arena = risky_memory::ContigArena::new(0, 4096);
+        arena.map(0, 4096, risky_core::Perm::RW).unwrap();
+        let stop = f(&raw mut cpu, &raw mut arena);
+        assert_eq!(stop, STOP_UNSUPPORTED);
+        assert_eq!(cpu.xregs[10], 42);
+        assert_eq!(arena.read_u64(128).unwrap(), 42);
+        assert_eq!(cpu.pc, 0x1010);
+        assert_eq!(cpu.instret, 4);
+    }
+
+    #[test]
+    fn compiles_sparse_load_store_helpers() {
+        let mut pre = Predecoded::new();
+        // addi t0, x0, 128; addi t1, x0, 42; sd t1, 0(t0); ld a0, 0(t0); ebreak
+        let words = [
+            0x08000293u32,
+            0x02a00313u32,
+            0x0062b023u32,
+            0x0002b503u32,
+            0x00100073u32,
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        pre.push_region(PredecodedRegion::from_bytes(0x1000, &bytes));
+        let block =
+            compile_block_for(&pre, 0x1000, BackendKind::SparsePages).expect("compile");
+        let mut mem = ExecMem::alloc(block.bytes.len()).unwrap();
+        mem.write(&block.bytes);
+        mem.finalize();
+        let f: extern "C" fn(*mut Cpu64, *mut risky_memory::SparsePages) -> u64 =
+            unsafe { mem.as_fn() };
+        let mut cpu = Cpu64::new();
+        cpu.pc = 0x1000;
+        cpu.jit_link_budget = JIT_LINK_BUDGET;
+        let mut arena = risky_memory::SparsePages::new();
+        arena.map(0, 4096, risky_core::Perm::RW).unwrap();
+        let stop = f(&raw mut cpu, &raw mut arena);
+        assert_eq!(stop, STOP_UNSUPPORTED);
+        assert_eq!(cpu.xregs[10], 42);
+        assert_eq!(arena.read_u64(128).unwrap(), 42);
+        assert_eq!(cpu.pc, 0x1010);
+        assert_eq!(cpu.instret, 4);
     }
 }

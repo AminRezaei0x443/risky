@@ -98,12 +98,17 @@ an on-disk cache.
 - **M11.2 — Integer baseline JIT (done).** Bring up prologue/epilogue,
   register mapping, ALU/control-flow/JAL/JALR, block linking, and
   differential tests for the integer subset.
-- **M11.3 — Memory + helper parity.** Port the ContigArena fast
-  path, SparsePages path, load/store helpers, and AMO/FP/CSR helper
-  dispatch so RV64GC conformance can run on x86_64.
-- **M11.4 — IR / optimizer parity.** Make `compile_ir` lower to
-  x86_64, then validate optimized blocks/traces against AArch64
-  behavior through the differential runner.
+- **M11.3 — Memory + helper parity (done; inline fast path deferred).**
+  Ship the x86_64 helper-call path for ContigArena and SparsePages
+  load/store, AMO, FP, CSR, WFI, MRET, and SRET dispatch so RV64GC
+  conformance can run on x86_64. The ContigArena region-cache inline
+  load/store fast path is not done in this slice; it is carried into
+  M11.4/M11.6 because correctness parity and SparsePages enablement
+  were the gating risk.
+- **M11.4 — ContigArena inline path + IR / optimizer parity.** Port the
+  x86_64 region-cache inline load/store fast path, make `compile_ir`
+  lower to x86_64, then validate optimized blocks/traces against
+  AArch64 behavior through the differential runner.
 - **M11.5 — OnDisk cache.** Ship the versioned persistent cache
   format, keyed by module hash + JIT version + host arch; support
   mmap reload and document invalidation rules.
@@ -123,6 +128,9 @@ an on-disk cache.
 - OnDisk cache format documented; forward-compat policy spelled
   out (hash both module bytes + JIT version string; invalidate on
   mismatch).
+- x86_64 helper parity alone is not a performance signoff: the
+  ContigArena inline memory fast path must land before claiming parity
+  with the AArch64 optimized tier.
 
 **Risks:**
 

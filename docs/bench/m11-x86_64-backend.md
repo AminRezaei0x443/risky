@@ -132,3 +132,75 @@ Notes:
   `musl_hello` exercises memory/syscall-heavy code, while this phase
   only emits integer/control-flow blocks. Loads, stores, FP, CSR, AMO,
   and other helpers still exit to runtime/interpreter paths until M11.3.
+
+## M11.3 — Memory + helper parity
+
+Landed:
+
+- x86_64 SysV helper-call frame: entry `cpu`/memory arguments are saved
+  in an aligned stack frame, restored around helper calls, and restored
+  before linked tail-calls.
+- ContigArena and SparsePages load/store helper dispatch for all RV64
+  integer load/store widths.
+- AMO/LR/SC, FP, CSR, WFI, MRET, and SRET helper dispatch.
+- SparsePages `Engine::Jit` enablement on x86_64.
+- Focused x86_64 JIT tests for ContigArena and SparsePages load/store
+  blocks.
+- Fault polling now preserves helper return values in `RAX` while using
+  `R10` as the scratch flag register.
+
+Deferred:
+
+- The x86_64 ContigArena inline region-cache memory fast path is not
+  part of M11.3. This phase closes correctness/helper parity first; the
+  inline fast path is tracked in M11.4/M11.6 before performance signoff.
+
+### Verification
+
+Commands:
+
+```text
+cargo test -p risky-jit
+cargo test -p risky-runtime --test jit_e2e --test differential --test sparse_runtime --test tracer --test call_api
+```
+
+Result:
+
+- `risky-jit`: 9 unit tests passed, including direct x86_64
+  ContigArena and SparsePages load/store helper blocks; doctest compile
+  passed.
+- Focused runtime tests passed on x86_64:
+  - `call_api`: 6 passed.
+  - `differential`: 8 passed, including RV64UI/UM/UA/UF/UD/UC and
+    `musl_hello` JIT-vs-reference comparison.
+  - `jit_e2e`: 4 passed.
+  - `sparse_runtime`: 4 passed with x86_64 SparsePages JIT enabled.
+  - `tracer`: 4 passed.
+- Existing warnings remain: function-item-to-integer casts in
+  `risky-jit/src/helpers.rs`.
+
+### Benchmark
+
+Command:
+
+```text
+cargo bench -p risky-runtime --bench elfs -- one_shot/musl_hello_world --sample-size 10
+```
+
+Result:
+
+| Benchmark | Time |
+| --- | ---: |
+| `one_shot/musl_hello_world.ref` | `[1.4698 ms 1.4855 ms 1.5167 ms]` |
+| `one_shot/musl_hello_world.fast` | `[1.4782 ms 1.5340 ms 1.5724 ms]` |
+| `one_shot/musl_hello_world.jit` | `[2.8437 ms 3.0233 ms 3.2256 ms]` |
+
+Notes:
+
+- The long-running RV64 bench fixtures under `elfs/bench/target/...`
+  were still absent, so Criterion skipped them and measured the
+  available `musl_hello` one-shot path.
+- JIT improved slightly from M11.2's `[3.0551 ms 3.0974 ms
+  3.1393 ms]`, but remains slower than ref/fast on this cold one-shot
+  workload because x86_64 memory operations still go through helpers
+  instead of the inline ContigArena fast path.

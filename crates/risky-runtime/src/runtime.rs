@@ -1212,7 +1212,7 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 impl<H: SyscallHandler> Runtime<H, SparsePages> {
     /// M10.6: SparsePages-backed JIT. Uses a private (per-Runtime)
     /// JIT cache compiled with `BackendKind::SparsePages`. Memory
@@ -1345,7 +1345,7 @@ impl JitBackend for SparsePages {
 #[cfg(target_arch = "x86_64")]
 impl JitBackend for SparsePages {
     fn run_jit_for<H: SyscallHandler>(rt: &mut Runtime<H, Self>) -> RunOutcome {
-        rt.run_fast()
+        rt.run_jit()
     }
 }
 
