@@ -368,3 +368,74 @@ Notes:
   eager cache-file read, decode, block rehydration, and link patching costs.
   M11.6 must either reduce that cost or explicitly defer the
   `≤ 1.5 ms` warm-cache target.
+
+## M11.6 — CI + bench signoff
+
+Landed:
+
+- GitHub Actions workflow at `.github/workflows/ci.yml` with a native-JIT
+  matrix for:
+  - Linux x86_64: `ubuntu-24.04`.
+  - Linux AArch64: `ubuntu-24.04-arm`.
+  - macOS AArch64: `macos-15`.
+- Each matrix leg runs:
+  - `cargo test -p risky-jit`
+  - focused runtime native-JIT tests (`jit_e2e`, `differential`,
+    `sparse_runtime`, `tracer`, `call_api`, `ondisk_cache`)
+  - `cargo test -p risky-runtime --tests --no-run`
+  - `cargo bench -p risky-runtime --bench elfs --no-run`
+- OnDisk preload now installs cached blocks in two passes: first build the
+  complete block table, then patch cached link sites. This avoids the
+  pending-link registry churn used for live incremental compilation.
+
+Not signed off:
+
+- The warm-cache `musl_hello` target is still missed. The cache path is a
+  true hit, but the one-shot benchmark remains dominated by cache-file
+  decode, block-table construction, executable-image rehydration, and link
+  patching.
+- The long-running RV64 benchmark fixtures under `elfs/bench/target/...`
+  are still absent in this workspace, so long-bench ratio checks could not
+  be measured locally.
+- The CI workflow has been added but cannot be proven green until it runs
+  on GitHub-hosted Linux x86_64, Linux AArch64, and macOS AArch64 runners.
+
+### Verification
+
+Commands:
+
+```text
+cargo test -p risky-runtime --test ondisk_cache -- --nocapture
+```
+
+Result:
+
+- `ondisk_cache`: 2 passed after the two-pass preload change.
+- Existing warnings remain: function-item-to-integer casts in
+  `risky-jit/src/helpers.rs`.
+
+### Benchmark
+
+Command:
+
+```text
+cargo bench -p risky-runtime --bench elfs -- one_shot/musl_hello_world --sample-size 10
+```
+
+Result:
+
+| Benchmark | Time |
+| --- | ---: |
+| `one_shot/musl_hello_world.ref` | `[1.4653 ms 1.4931 ms 1.5324 ms]` |
+| `one_shot/musl_hello_world.fast` | `[1.4569 ms 1.4942 ms 1.5271 ms]` |
+| `one_shot/musl_hello_world.jit` | `[3.0074 ms 3.0641 ms 3.1270 ms]` |
+| `one_shot/musl_hello_world.jit.ondisk_warm` | `[6.2927 ms 6.3324 ms 6.3674 ms]` |
+
+Notes:
+
+- The two-pass preload change did not materially improve the warm-cache
+  result.
+- M11.6 remains open for performance signoff. The next useful direction is
+  to stop eagerly decoding and rehydrating all cached blocks during
+  `Module::from_elf`, or to persist a directly mappable executable image
+  with metadata that avoids per-block reconstruction.

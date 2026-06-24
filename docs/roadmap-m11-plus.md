@@ -102,7 +102,7 @@ after M10 ISA coverage took priority over multi-arch/cache work.
 | M11.3 — Memory + helper parity | Done | x86_64 helper-call path for ContigArena and SparsePages load/store, AMO, FP, CSR, WFI, MRET, and SRET dispatch. | ContigArena region-cache inline load/store fast path deferred because correctness parity and SparsePages enablement were the gating risk. |
 | M11.4 — ContigArena inline path + IR / optimizer parity | Done | x86_64 region-cache inline load/store fast path plus a conservative stack-slot `compile_ir` backend for ALU/control-flow optimized blocks. | Full optimizer/perf parity still needs x86_64 register-allocation tuning and broader IR op coverage; unsupported IR shapes fall back to the direct emitter. |
 | M11.5 — OnDisk cache | Done | Versioned persistent cache keyed by module hash + JIT version + host arch + host OS + cache ABI, with reload into executable mappings and documented invalidation rules. | SparsePages private JIT caches remain intentionally non-persistent until the cache key is split by memory backend. Warm-cache performance target is not met yet and remains M11.6 signoff work. |
-| M11.6 — CI + bench signoff | Pending | Add Linux x86_64 CI, cross-arch conformance, warm-cache `musl_hello`, and long-bench sanity comparisons. | Warm-cache `musl_hello` is currently `[6.2812 ms 6.3482 ms 6.3999 ms]`, above the ≤ 1.5 ms target; long bench fixtures are also absent in the current workspace. |
+| M11.6 — CI + bench signoff | In progress | Added a GitHub Actions native-JIT matrix for Linux x86_64, Linux AArch64, and macOS AArch64, plus focused runtime/JIT tests and benchmark compile smoke. | Not signed off: warm-cache `musl_hello` is currently `[6.2927 ms 6.3324 ms 6.3674 ms]`, above the ≤ 1.5 ms target; long bench fixtures are absent locally; CI still needs to run on GitHub-hosted runners. |
 
 **Subphase details:**
 
@@ -136,10 +136,12 @@ after M10 ISA coverage took priority over multi-arch/cache work.
   runtime still uses a separate backend-specific cache there. The cache
   path avoids recompilation on warm reload, but the `musl_hello`
   warm-cache benchmark is still above target and carries into M11.6.
-- **M11.6 — CI + bench signoff.** Add the Linux x86_64 CI leg,
-  cross-arch conformance matrix, warm-cache `musl_hello` check, and
-  long-bench sanity comparisons. This is the remaining signoff phase,
-  not a new backend feature slice.
+- **M11.6 — CI + bench signoff (in progress; not signed off).** Add the
+  Linux x86_64, Linux AArch64, and macOS AArch64 CI matrix with focused
+  native-JIT tests and benchmark compile smoke. The workflow is present,
+  but signoff is still open: warm-cache `musl_hello` remains above target,
+  the long bench fixtures are absent locally, and the matrix still needs
+  to run on GitHub-hosted runners.
 
 **Success criteria:**
 

@@ -157,19 +157,16 @@ impl JitBlockCache {
 
     /// Build a cache preloaded from an on-disk native-code cache.
     pub(crate) fn with_ondisk(disk: OnDiskCache, blocks: Vec<CachedBlock>) -> Self {
+        let entries = entries_from_cached_blocks(blocks);
+        let mut state = JitState {
+            blocks: HashMap::with_capacity(entries.len()),
+            pending: HashMap::new(),
+        };
+        preload_entries(&mut state, entries);
         let cache = Self {
-            state: RwLock::new(JitState {
-                blocks: HashMap::new(),
-                pending: HashMap::new(),
-            }),
+            state: RwLock::new(state),
             disk: Some(disk),
         };
-        {
-            let mut state = cache.state.write().expect("jit cache poisoned");
-            for (pc, entry) in entries_from_cached_blocks(blocks) {
-                install_entry(&mut state, pc, Some(Arc::new(entry)));
-            }
-        }
         cache
     }
 
@@ -283,6 +280,31 @@ fn install_entry(state: &mut JitState, pc: u64, entry: Option<Arc<JitEntry>>) {
         }
     }
     state.blocks.insert(pc, entry);
+}
+
+fn preload_entries(state: &mut JitState, entries: Vec<(u64, JitEntry)>) {
+    let mut loaded = Vec::with_capacity(entries.len());
+    for (pc, entry) in entries {
+        let entry = Arc::new(entry);
+        state.blocks.insert(pc, Some(Arc::clone(&entry)));
+        loaded.push(entry);
+    }
+    for entry in loaded {
+        for ls in &entry.link_sites {
+            if let Some(Some(target)) = state.blocks.get(&ls.target_pc) {
+                patch_pool(&entry, ls.pool_offset, target.entry);
+            } else {
+                state
+                    .pending
+                    .entry(ls.target_pc)
+                    .or_default()
+                    .push(PendingLink {
+                        source: Arc::clone(&entry),
+                        pool_offset: ls.pool_offset,
+                    });
+            }
+        }
+    }
 }
 
 fn snapshot_blocks(state: &JitState) -> Vec<CachedBlock> {

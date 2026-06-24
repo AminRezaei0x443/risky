@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  m11-native:
+    name: M11 native JIT (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            runner: ubuntu-24.04
+          - name: linux-aarch64
+            runner: ubuntu-24.04-arm
+          - name: macos-aarch64
+            runner: macos-15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-
+
+      - name: JIT crate tests
+        run: cargo test -p risky-jit
+
+      - name: Runtime focused native-JIT tests
+        run: >
+          cargo test -p risky-runtime
+          --test jit_e2e
+          --test differential
+          --test sparse_runtime
+          --test tracer
+          --test call_api
+          --test ondisk_cache
+
+      - name: Runtime integration test compile
+        run: cargo test -p risky-runtime --tests --no-run
+
+      - name: Benchmark compile smoke
+        run: cargo bench -p risky-runtime --bench elfs --no-run
