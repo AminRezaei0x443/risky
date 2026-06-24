@@ -147,6 +147,7 @@ fn ondisk_cache_reloads_compiled_blocks() {
         1,
         "expected one on-disk cache file"
     );
+    drop(module);
 
     let module2 = Module::from_elf(bytes, &cfg).unwrap();
     let loaded_stats = module2.jit_stats();
@@ -181,6 +182,7 @@ fn ondisk_cache_treats_corrupt_file_as_miss() {
     run_jit_loop(&module);
 
     let cache_file = only_cache_file(&cache_dir);
+    drop(module);
     std::fs::write(&cache_file, b"not a risky jit cache").unwrap();
 
     let module2 = Module::from_elf(bytes, &cfg).unwrap();

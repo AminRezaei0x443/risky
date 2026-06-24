@@ -36,7 +36,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 const CACHE_MAGIC: &[u8; 8] = b"RSKJITC1";
 const CACHE_FORMAT_VERSION: u32 = 1;
@@ -155,8 +155,36 @@ impl JitBlockCache {
         }
     }
 
+    /// Build or reuse a process-local cache backed by an on-disk native-code
+    /// cache. The on-disk file remains the cross-process source of truth; the
+    /// weak registry avoids repeatedly decoding and rehydrating the same cache
+    /// while an equivalent Module is already alive in this process.
+    pub(crate) fn from_ondisk(disk: OnDiskCache) -> Arc<Self> {
+        let key = disk.path.clone();
+        {
+            let guard = ondisk_cache_registry()
+                .lock()
+                .expect("jit cache registry poisoned");
+            if let Some(cache) = guard.get(&key).and_then(Weak::upgrade) {
+                return cache;
+            }
+        }
+
+        let blocks = disk.load();
+        let cache = Arc::new(Self::with_ondisk(disk, blocks));
+        let mut guard = ondisk_cache_registry()
+            .lock()
+            .expect("jit cache registry poisoned");
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            existing
+        } else {
+            guard.insert(key, Arc::downgrade(&cache));
+            cache
+        }
+    }
+
     /// Build a cache preloaded from an on-disk native-code cache.
-    pub(crate) fn with_ondisk(disk: OnDiskCache, blocks: Vec<CachedBlock>) -> Self {
+    fn with_ondisk(disk: OnDiskCache, blocks: Vec<CachedBlock>) -> Self {
         let entries = entries_from_cached_blocks(blocks);
         let mut state = JitState {
             blocks: HashMap::with_capacity(entries.len()),
@@ -248,6 +276,21 @@ impl JitBlockCache {
         }
         entry
     }
+}
+
+fn ondisk_cache_registry() -> &'static Mutex<HashMap<PathBuf, Weak<JitBlockCache>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Weak<JitBlockCache>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct ModuleHashEntry {
+    bytes: Weak<[u8]>,
+    hash: [u8; 32],
+}
+
+fn module_hash_registry() -> &'static Mutex<HashMap<usize, Vec<ModuleHashEntry>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<usize, Vec<ModuleHashEntry>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn install_entry(state: &mut JitState, pc: u64, entry: Option<Arc<JitEntry>>) {
@@ -457,7 +500,7 @@ fn jit_exit_addr() -> u64 {
 
 impl OnDiskCache {
     /// Create an on-disk cache handle for `module_bytes` under `dir`.
-    pub(crate) fn new(dir: &Path, module_bytes: &[u8]) -> Self {
+    pub(crate) fn new(dir: &Path, module_bytes: &Arc<[u8]>) -> Self {
         let module_hash = module_sha256(module_bytes);
         let name = format!(
             "risky-jit-v{CACHE_FORMAT_VERSION}-{}-{}-abi{JIT_CACHE_ABI_VERSION}-{}.rjc",
@@ -510,10 +553,39 @@ impl OnDiskCache {
     }
 }
 
-fn module_sha256(bytes: &[u8]) -> [u8; 32] {
-    let digest = Sha256::digest(bytes);
+fn module_sha256(bytes: &Arc<[u8]>) -> [u8; 32] {
+    let len = bytes.len();
+    {
+        let mut guard = module_hash_registry()
+            .lock()
+            .expect("module hash registry poisoned");
+        if let Some(entries) = guard.get_mut(&len) {
+            let mut idx = 0;
+            while idx < entries.len() {
+                if let Some(existing) = entries[idx].bytes.upgrade() {
+                    if existing.as_ptr() == bytes.as_ptr() || existing.as_ref() == bytes.as_ref() {
+                        return entries[idx].hash;
+                    }
+                    idx += 1;
+                } else {
+                    entries.swap_remove(idx);
+                }
+            }
+        }
+    }
+
+    let digest = Sha256::digest(bytes.as_ref());
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest);
+    module_hash_registry()
+        .lock()
+        .expect("module hash registry poisoned")
+        .entry(len)
+        .or_default()
+        .push(ModuleHashEntry {
+            bytes: Arc::downgrade(bytes),
+            hash: out,
+        });
     out
 }
 

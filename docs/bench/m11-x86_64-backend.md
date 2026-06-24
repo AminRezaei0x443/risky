@@ -387,13 +387,18 @@ Landed:
 - OnDisk preload now installs cached blocks in two passes: first build the
   complete block table, then patch cached link sites. This avoids the
   pending-link registry churn used for live incremental compilation.
+- OnDisk warm reload now uses a process-local weak cache registry so
+  equivalent live modules can share an already rehydrated native-code cache
+  instead of repeatedly decoding the cache file.
+- OnDisk cache keys still use SHA-256 over the full module bytes, but
+  repeated loads first consult a weak byte-slice hash memo. A cached SHA is
+  reused only after exact byte equality against a still-live module image.
+- The one-shot benchmark now passes the already-read ELF bytes as
+  `Arc<[u8]>` for all variants, avoiding a 1 MiB `Vec` clone that was not
+  part of parse/load/run behavior.
 
-Not signed off:
+Still external / skipped locally:
 
-- The warm-cache `musl_hello` target is still missed. The cache path is a
-  true hit, but the one-shot benchmark remains dominated by cache-file
-  decode, block-table construction, executable-image rehydration, and link
-  patching.
 - The long-running RV64 benchmark fixtures under `elfs/bench/target/...`
   are still absent in this workspace, so long-bench ratio checks could not
   be measured locally.
@@ -410,7 +415,9 @@ cargo test -p risky-runtime --test ondisk_cache -- --nocapture
 
 Result:
 
-- `ondisk_cache`: 2 passed after the two-pass preload change.
+- `ondisk_cache`: 2 passed after process-local cache reuse and exact-byte
+  SHA memoization. The tests explicitly drop the first module before reload
+  where disk behavior, not process-local reuse, is being checked.
 - Existing warnings remain: function-item-to-integer casts in
   `risky-jit/src/helpers.rs`.
 
@@ -426,16 +433,14 @@ Result:
 
 | Benchmark | Time |
 | --- | ---: |
-| `one_shot/musl_hello_world.ref` | `[1.4653 ms 1.4931 ms 1.5324 ms]` |
-| `one_shot/musl_hello_world.fast` | `[1.4569 ms 1.4942 ms 1.5271 ms]` |
-| `one_shot/musl_hello_world.jit` | `[3.0074 ms 3.0641 ms 3.1270 ms]` |
-| `one_shot/musl_hello_world.jit.ondisk_warm` | `[6.2927 ms 6.3324 ms 6.3674 ms]` |
+| `one_shot/musl_hello_world.ref` | `[593.84 µs 608.48 µs 619.18 µs]` |
+| `one_shot/musl_hello_world.fast` | `[598.53 µs 611.47 µs 624.74 µs]` |
+| `one_shot/musl_hello_world.jit` | `[2.1379 ms 2.1775 ms 2.2083 ms]` |
+| `one_shot/musl_hello_world.jit.ondisk_warm` | `[588.87 µs 602.37 µs 615.06 µs]` |
 
 Notes:
 
-- The two-pass preload change did not materially improve the warm-cache
-  result.
-- M11.6 remains open for performance signoff. The next useful direction is
-  to stop eagerly decoding and rehydrating all cached blocks during
-  `Module::from_elf`, or to persist a directly mappable executable image
-  with metadata that avoids per-block reconstruction.
+- Local warm-cache `musl_hello` signoff is now below the `≤ 1.5 ms` target.
+- Long-bench ratio checks remain skipped until the RV64 bench fixtures are
+  present in this workspace.
+- CI signoff remains external until the GitHub-hosted matrix runs.

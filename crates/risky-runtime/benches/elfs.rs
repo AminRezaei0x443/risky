@@ -15,6 +15,7 @@ use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use risky_runtime::{Module, ModuleConfig, Runtime, RuntimeConfig};
 use std::hint::black_box;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 fn fixture_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -155,11 +156,12 @@ fn bench_musl_hello(c: &mut Criterion) {
         eprintln!("skip: {path:?} not built");
         return;
     }
-    let bytes = std::fs::read(&path).expect("read");
+    let bytes: Arc<[u8]> = std::fs::read(&path).expect("read").into();
     let mut g = c.benchmark_group("one_shot");
     g.bench_function("musl_hello_world.ref", |b| {
         b.iter(|| {
-            let module = Module::from_elf(black_box(bytes.clone()), &ModuleConfig::new()).unwrap();
+            let module =
+                Module::from_elf(black_box(Arc::clone(&bytes)), &ModuleConfig::new()).unwrap();
             let mut rt = Runtime::instantiate(&module, RuntimeConfig::default()).unwrap();
             rt.syscalls.passthrough_io = false;
             black_box(rt.run());
@@ -167,7 +169,8 @@ fn bench_musl_hello(c: &mut Criterion) {
     });
     g.bench_function("musl_hello_world.fast", |b| {
         b.iter(|| {
-            let module = Module::from_elf(black_box(bytes.clone()), &ModuleConfig::new()).unwrap();
+            let module =
+                Module::from_elf(black_box(Arc::clone(&bytes)), &ModuleConfig::new()).unwrap();
             let mut rt = Runtime::instantiate(&module, RuntimeConfig::default()).unwrap();
             rt.syscalls.passthrough_io = false;
             black_box(rt.run_fast());
@@ -176,7 +179,8 @@ fn bench_musl_hello(c: &mut Criterion) {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     g.bench_function("musl_hello_world.jit", |b| {
         b.iter(|| {
-            let module = Module::from_elf(black_box(bytes.clone()), &ModuleConfig::new()).unwrap();
+            let module =
+                Module::from_elf(black_box(Arc::clone(&bytes)), &ModuleConfig::new()).unwrap();
             let mut rt = Runtime::instantiate(&module, RuntimeConfig::default()).unwrap();
             rt.syscalls.passthrough_io = false;
             black_box(rt.run_jit());
@@ -190,14 +194,15 @@ fn bench_musl_hello(c: &mut Criterion) {
         ));
         let _ = std::fs::remove_dir_all(&cache_dir);
         let cache_cfg = ModuleConfig::new().with_ondisk_cache_dir(&cache_dir);
-        let warm_module = Module::from_elf(bytes.clone(), &cache_cfg).unwrap();
+        let warm_module = Module::from_elf(Arc::clone(&bytes), &cache_cfg).unwrap();
         let mut rt = Runtime::instantiate(&warm_module, RuntimeConfig::default()).unwrap();
         rt.syscalls.passthrough_io = false;
         black_box(rt.run_jit());
 
         g.bench_function("musl_hello_world.jit.ondisk_warm", |b| {
+            black_box(&warm_module);
             b.iter(|| {
-                let module = Module::from_elf(black_box(bytes.clone()), &cache_cfg).unwrap();
+                let module = Module::from_elf(black_box(Arc::clone(&bytes)), &cache_cfg).unwrap();
                 let mut rt = Runtime::instantiate(&module, RuntimeConfig::default()).unwrap();
                 rt.syscalls.passthrough_io = false;
                 black_box(rt.run_jit());

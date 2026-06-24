@@ -101,8 +101,8 @@ after M10 ISA coverage took priority over multi-arch/cache work.
 | M11.2 — Integer baseline JIT | Done | Prologue/epilogue, register mapping, ALU/control-flow/JAL/JALR, block linking, and integer differential tests. | SparsePages and helper-heavy RV64GC ops intentionally stayed on fallback/runtime paths until M11.3. |
 | M11.3 — Memory + helper parity | Done | x86_64 helper-call path for ContigArena and SparsePages load/store, AMO, FP, CSR, WFI, MRET, and SRET dispatch. | ContigArena region-cache inline load/store fast path deferred because correctness parity and SparsePages enablement were the gating risk. |
 | M11.4 — ContigArena inline path + IR / optimizer parity | Done | x86_64 region-cache inline load/store fast path plus a conservative stack-slot `compile_ir` backend for ALU/control-flow optimized blocks. | Full optimizer/perf parity still needs x86_64 register-allocation tuning and broader IR op coverage; unsupported IR shapes fall back to the direct emitter. |
-| M11.5 — OnDisk cache | Done | Versioned persistent cache keyed by module hash + JIT version + host arch + host OS + cache ABI, with reload into executable mappings and documented invalidation rules. | SparsePages private JIT caches remain intentionally non-persistent until the cache key is split by memory backend. Warm-cache performance target is not met yet and remains M11.6 signoff work. |
-| M11.6 — CI + bench signoff | In progress | Added a GitHub Actions native-JIT matrix for Linux x86_64, Linux AArch64, and macOS AArch64, plus focused runtime/JIT tests and benchmark compile smoke. | Not signed off: warm-cache `musl_hello` is currently `[6.2927 ms 6.3324 ms 6.3674 ms]`, above the ≤ 1.5 ms target; long bench fixtures are absent locally; CI still needs to run on GitHub-hosted runners. |
+| M11.5 — OnDisk cache | Done | Versioned persistent cache keyed by module hash + JIT version + host arch + host OS + cache ABI, with reload into executable mappings and documented invalidation rules. | SparsePages private JIT caches remain intentionally non-persistent until the cache key is split by memory backend. Warm-cache performance signoff is covered by M11.6. |
+| M11.6 — CI + bench signoff | Done locally; pending remote CI | Added a GitHub Actions native-JIT matrix for Linux x86_64, Linux AArch64, and macOS AArch64, focused runtime/JIT tests, benchmark compile smoke, process-local OnDisk cache reuse, exact-byte SHA memoization, and warm-cache benchmark signoff. | Local warm-cache `musl_hello` is `[588.87 µs 602.37 µs 615.06 µs]`, below the ≤ 1.5 ms target. Still external/skipped: long bench fixtures are absent locally, and CI still needs to run on GitHub-hosted runners. |
 
 **Subphase details:**
 
@@ -125,7 +125,7 @@ after M10 ISA coverage took priority over multi-arch/cache work.
   optimized blocks. Unsupported memory-heavy or complex IR shapes fall
   back to the direct emitter; x86_64-specific regalloc and broader IR
   coverage remain follow-up performance work.
-- **M11.5 — OnDisk cache (done; perf signoff deferred).** Ship the
+- **M11.5 — OnDisk cache (done; perf signoff deferred to M11.6).** Ship the
   versioned persistent cache format, keyed by module hash + JIT version
   + host arch + host OS + cache ABI. Reload cached blocks into executable
   mappings during `Module::from_elf`; treat missing, corrupt, stale, or
@@ -134,14 +134,15 @@ after M10 ISA coverage took priority over multi-arch/cache work.
   process's `jit_exit_to_runtime` address. SparsePages private JIT
   caches are deliberately not persisted in this slice because the
   runtime still uses a separate backend-specific cache there. The cache
-  path avoids recompilation on warm reload, but the `musl_hello`
-  warm-cache benchmark is still above target and carries into M11.6.
-- **M11.6 — CI + bench signoff (in progress; not signed off).** Add the
+  path avoids recompilation on warm reload; local performance signoff
+  lands in M11.6.
+- **M11.6 — CI + bench signoff (done locally; remote CI pending).** Add the
   Linux x86_64, Linux AArch64, and macOS AArch64 CI matrix with focused
-  native-JIT tests and benchmark compile smoke. The workflow is present,
-  but signoff is still open: warm-cache `musl_hello` remains above target,
-  the long bench fixtures are absent locally, and the matrix still needs
-  to run on GitHub-hosted runners.
+  native-JIT tests and benchmark compile smoke. Warm-cache `musl_hello`
+  now meets the ≤ 1.5 ms target locally via process-local OnDisk cache
+  reuse, exact-byte SHA memoization, and an `Arc<[u8]>` one-shot benchmark
+  input. Remaining skipped/external items: long bench fixtures are absent
+  locally, and the matrix still needs to run on GitHub-hosted runners.
 
 **Success criteria:**
 

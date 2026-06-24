@@ -115,8 +115,7 @@ impl Module {
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         let jit_cache = if let Some(dir) = &cfg.code_cache_dir {
             let disk = crate::jit::OnDiskCache::new(dir, &bytes);
-            let entries = disk.load();
-            Arc::new(crate::jit::JitBlockCache::with_ondisk(disk, entries))
+            crate::jit::JitBlockCache::from_ondisk(disk)
         } else {
             Arc::new(crate::jit::JitBlockCache::new())
         };
