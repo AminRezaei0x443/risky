@@ -92,10 +92,10 @@ an on-disk cache.
 
 **Planned subphases:**
 
-- **M11.1 — Backend scaffold.** Add `risky-jit/src/x86_64.rs`,
+- **M11.1 — Backend scaffold (done).** Add `risky-jit/src/x86_64.rs`,
   host-arch backend selection, x86_64 executable-memory / W^X
   plumbing, and tiny smoke blocks that prove emitted code can run.
-- **M11.2 — Integer baseline JIT.** Bring up prologue/epilogue,
+- **M11.2 — Integer baseline JIT (done).** Bring up prologue/epilogue,
   register mapping, ALU/control-flow/JAL/JALR, block linking, and
   differential tests for the integer subset.
 - **M11.3 — Memory + helper parity.** Port the ContigArena fast
@@ -149,16 +149,16 @@ prioritizes that use case.
 
 - **M12.1 — Call-via-JIT + config builder + plugin example (done).**
   - `Engine` enum (`Reference`/`Fast`/`Jit`) + `RuntimeConfig.engine`
-    (default `Engine::best()`: Jit on aarch64, Fast elsewhere).
+    (default `Engine::best()`: Jit on native-JIT hosts, Fast elsewhere).
   - `RuntimeConfig` fluent setters: `with_engine`, `with_limits`,
     `with_argv`, `with_envp`, `with_mem_size`.
   - `Runtime::run_engine()` dispatches on `cfg.engine`. `Runtime::call`
     now routes through it (was hard-wired to the reference interp) and
     is generic over handler `H` + backend `M` — previously
-    `LinuxLike`+`ContigArena` only. The aarch64 path reaches the
+    `LinuxLike`+`ContigArena` only. The native-JIT path reaches the
     backend-specific `run_jit` via a sealed `JitBackend` trait
-    (impl'd for `ContigArena` + `SparsePages`); a `cfg`-gated
-    non-aarch64 impl falls back to the fast interpreter.
+    (impl'd for `ContigArena` + supported `SparsePages` paths); a
+    `cfg`-gated non-native-JIT impl falls back to the fast interpreter.
   - `examples/mcp-plugin/`: load plugin ELF → parse `Module` once →
     instantiate sandboxed `Runtime` → `call` exported symbols →
     engine-agreement check + instruction-limit enforcement demo.

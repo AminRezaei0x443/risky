@@ -39,7 +39,7 @@
 //! handlers that want buffer support implement `host_alloc` /
 //! `host_free` themselves.
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use crate::runtime::JitBackend;
 use crate::runtime::{CallError, CallResult, CallTarget, Runtime};
 use crate::Module;
@@ -320,7 +320,7 @@ fn map_result<R: HostInt>(r: CallResult) -> TypedCallResult<R> {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 impl<H: SyscallHandler, M: JitBackend> Runtime<H, M> {
     /// Call a guest function by symbol with typed arguments and a typed
     /// return. Slice / string args are auto-marshalled into guest
@@ -354,10 +354,10 @@ impl<H: SyscallHandler, M: JitBackend> Runtime<H, M> {
     }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     /// Call a guest function by symbol with typed arguments and a typed
-    /// return. See the aarch64 impl for full semantics.
+    /// return. See the native-JIT impl for full semantics.
     pub fn typed_call<A, R>(
         &mut self,
         module: &Module,

@@ -83,7 +83,7 @@ fn bench_fixture(c: &mut Criterion, name: &str, group: &str, path: PathBuf) {
             black_box(rt.run_fast());
         });
     });
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     g.bench_function(format!("{name}.jit"), |b| {
         b.iter(|| {
             let mut rt = Runtime::instantiate(black_box(&module), RuntimeConfig::default())
@@ -171,6 +171,15 @@ fn bench_musl_hello(c: &mut Criterion) {
             let mut rt = Runtime::instantiate(&module, RuntimeConfig::default()).unwrap();
             rt.syscalls.passthrough_io = false;
             black_box(rt.run_fast());
+        });
+    });
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    g.bench_function("musl_hello_world.jit", |b| {
+        b.iter(|| {
+            let module = Module::from_elf(black_box(bytes.clone()), &ModuleConfig::new()).unwrap();
+            let mut rt = Runtime::instantiate(&module, RuntimeConfig::default()).unwrap();
+            rt.syscalls.passthrough_io = false;
+            black_box(rt.run_jit());
         });
     });
     g.finish();

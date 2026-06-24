@@ -9,7 +9,7 @@
 //! ## Engines
 //!
 //! - **risky/fast** — our predecoded interpreter (M2).
-//! - **risky/jit** — our AArch64 baseline JIT (M5/M6).
+//! - **risky/jit** — our native baseline JIT (AArch64, x86_64).
 //! - **ckb-vm/interp** — `DefaultMachine` — pure-Rust interpreter, no JIT.
 //! - **ckb-vm/asm** — `AsmMachine` — hand-coded aarch64 dispatch loop,
 //!   ckb-vm's fastest non-JIT engine. (Only built on aarch64 unix.)
@@ -68,7 +68,7 @@ fn bench_fixture(c: &mut Criterion, name: &str) {
         });
     });
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     g.bench_function("risky/jit", |b| {
         b.iter(|| {
             let mut rt = Runtime::instantiate(black_box(&module), RuntimeConfig::default()).unwrap();

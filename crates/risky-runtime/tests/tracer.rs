@@ -45,7 +45,7 @@ fn load_callable() -> Option<Module> {
     Some(Module::from_elf(std::fs::read(&p).unwrap(), &ModuleConfig::new()).unwrap())
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[test]
 fn tracer_observes_jit_compile_and_dispatch() {
     let Some(module) = load_callable() else { return };

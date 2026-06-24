@@ -13,19 +13,19 @@
 //! ## Block linking (M7)
 //!
 //! When the JIT compiles a block whose terminator targets a constant
-//! PC, codegen emits a tail-call sequence (`ldr x9, [PC, #pool]; br
-//! x9`) with an 8-byte pool entry living at the end of the block. The
-//! pool entry initially points to [`risky_jit::jit_exit_to_runtime`]
-//! — a 2-op trampoline that returns `STOP_NEXT_BLOCK` to the runtime.
+//! PC, codegen emits a tail-call sequence with an 8-byte pool entry
+//! living at the end of the block. The pool entry initially points to
+//! [`risky_jit::jit_exit_to_runtime`] — a tiny trampoline that returns
+//! `STOP_NEXT_BLOCK` to the runtime.
 //!
 //! Once the target block compiles, the cache patches the pool entry
 //! in place to point at the target's entry function. The patch is an
-//! 8-byte store with a per-thread W^X toggle on Apple Silicon
-//! (`pthread_jit_write_protect_np`), followed by `dsb ish` so the
-//! write is globally visible before the next LDR reads it.
+//! 8-byte store. Platforms with finalized RX mappings temporarily flip
+//! the page writable through `ExecMem`; Apple Silicon also uses its
+//! per-thread W^X toggle and `dsb ish` as part of that path.
 //!
-//! Gating: this module is only compiled on aarch64 (the inclusion site
-//! in `lib.rs` is cfg-gated).
+//! Gating: this module is compiled on native-JIT hosts (the inclusion
+//! site in `lib.rs` is cfg-gated).
 
 use risky_core::{Cpu64, Predecoded};
 use risky_jit::LinkSite;
@@ -67,8 +67,8 @@ pub struct BlockStat {
     /// Guest instructions retired per block invocation (per-iter
     /// for self-loop blocks).
     pub instr_count: u32,
-    /// Host machine code size in bytes (4 bytes per AArch64 inst
-    /// plus 8-byte link-pool entries at the end).
+    /// Host machine code size in bytes, including any link-pool
+    /// entries at the end.
     pub host_bytes: usize,
     /// Number of patchable link sites in the block — direct
     /// indicator of how many cross-block transfers can become
@@ -160,7 +160,13 @@ impl JitBlockCache {
         tracer: Option<&dyn crate::Tracer>,
     ) -> Option<Arc<JitEntry>> {
         // Fast path: read lock + lookup.
-        if let Some(slot) = self.state.read().expect("jit cache poisoned").blocks.get(&pc) {
+        if let Some(slot) = self
+            .state
+            .read()
+            .expect("jit cache poisoned")
+            .blocks
+            .get(&pc)
+        {
             return slot.clone();
         }
         // Slow path: compile outside the lock, then insert + patch
@@ -178,10 +184,14 @@ impl JitBlockCache {
                 if let Some(Some(target)) = state.blocks.get(&ls.target_pc) {
                     patch_pool(e, ls.pool_offset, target.entry);
                 } else {
-                    state.pending.entry(ls.target_pc).or_default().push(PendingLink {
-                        source: Arc::clone(e),
-                        pool_offset: ls.pool_offset,
-                    });
+                    state
+                        .pending
+                        .entry(ls.target_pc)
+                        .or_default()
+                        .push(PendingLink {
+                            source: Arc::clone(e),
+                            pool_offset: ls.pool_offset,
+                        });
                 }
             }
         }
@@ -228,12 +238,12 @@ fn compile_one(
     let mut mem = risky_jit::ExecMem::alloc(block.bytes.len()).ok()?;
     mem.write(&block.bytes);
     mem.finalize();
-    // SAFETY: codegen emits valid AArch64 with the documented
-    // two-arg `extern "C"` shape; the entry point is at offset 0.
+    // SAFETY: codegen emits valid host machine code with the
+    // documented two-arg `extern "C"` shape; the entry point is at
+    // offset 0.
     // We store the raw address — the dispatch site transmutes to
     // the backend-specific fn pointer type at call time.
-    let entry: extern "C" fn(*mut Cpu64, *mut ContigArena) -> u64 =
-        unsafe { mem.as_fn() };
+    let entry: extern "C" fn(*mut Cpu64, *mut ContigArena) -> u64 = unsafe { mem.as_fn() };
     Some(JitEntry {
         entry: entry as usize,
         mem,

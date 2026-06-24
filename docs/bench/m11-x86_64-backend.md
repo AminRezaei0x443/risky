@@ -64,3 +64,71 @@ Notes:
 - The long-running RV64 bench fixtures under `elfs/bench/target/...`
   were not built in this workspace, so the filtered Criterion run
   skipped them and measured only `musl_hello` module loading.
+
+## M11.2 — Integer baseline JIT
+
+Landed:
+
+- x86_64 SysV-entry RV64 block compiler for the ContigArena backend.
+- Integer ALU, W-op, branch, `JAL`, `JALR`, and direct
+  `AUIPC+JALR` lowering.
+- x86_64 block-linking pool entries that patch through the shared
+  runtime JIT cache.
+- Runtime/native-JIT cfg widening so `Engine::best()` selects JIT on
+  x86_64. SparsePages intentionally falls back to `run_fast()` until
+  M11.3 adds memory/helper parity.
+- Differential, e2e, tracer, and Criterion contig-JIT harnesses now
+  run on both AArch64 and x86_64.
+
+### Verification
+
+Commands:
+
+```text
+cargo test -p risky-jit
+cargo test -p risky-runtime --test jit_e2e --test differential --test tracer --test call_api --test async_run
+cargo test -p risky-runtime --tests --no-run
+cargo bench -p risky-runtime --bench elfs --no-run
+cargo bench -p risky-runtime --bench compare --no-run
+```
+
+Result:
+
+- `risky-jit`: 7 unit tests passed, including x86_64 machine-code
+  smoke tests and a compiled RV64I block test; doctest compile passed.
+- Focused runtime tests passed on x86_64:
+  - `call_api`: 6 passed.
+  - `differential`: 8 passed, including JIT-vs-reference comparison.
+  - `jit_e2e`: 4 passed.
+  - `tracer`: 4 passed, including JIT compile/dispatch hooks.
+  - `async_run`: compiled with 0 runnable tests in this configuration.
+- Full runtime integration tests compiled via `--tests --no-run`.
+- Both changed Criterion bench binaries (`elfs`, `compare`) compiled.
+- Existing warnings remain: function-item-to-integer casts in
+  `risky-jit/src/helpers.rs`.
+
+### Benchmark
+
+Command:
+
+```text
+cargo bench -p risky-runtime --bench elfs -- one_shot/musl_hello_world --sample-size 10
+```
+
+Result:
+
+| Benchmark | Time |
+| --- | ---: |
+| `one_shot/musl_hello_world.ref` | `[1.4487 ms 1.4733 ms 1.4964 ms]` |
+| `one_shot/musl_hello_world.fast` | `[1.4653 ms 1.4745 ms 1.4849 ms]` |
+| `one_shot/musl_hello_world.jit` | `[3.0551 ms 3.0974 ms 3.1393 ms]` |
+
+Notes:
+
+- The long-running RV64 bench fixtures under `elfs/bench/target/...`
+  were still absent, so Criterion skipped them and measured the
+  available `musl_hello` one-shot path.
+- The M11.2 x86_64 JIT is expected to be slower on this workload:
+  `musl_hello` exercises memory/syscall-heavy code, while this phase
+  only emits integer/control-flow blocks. Loads, stores, FP, CSR, AMO,
+  and other helpers still exit to runtime/interpreter paths until M11.3.

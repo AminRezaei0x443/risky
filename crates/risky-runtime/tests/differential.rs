@@ -61,7 +61,7 @@ fn cpu_diff(a: &Cpu64, b: &Cpu64) -> Option<String> {
 
 /// Which engine to run with.
 #[derive(Copy, Clone, Debug)]
-enum Engine { Ref, Fast, #[cfg(target_arch = "aarch64")] Jit }
+enum Engine { Ref, Fast, #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))] Jit }
 
 /// Build a fresh runtime + run with the chosen engine; return outcome + CPU.
 fn run_with(module: &Module, cfg: RuntimeConfig, eng: Engine) -> (RunOutcome, Cpu64) {
@@ -70,7 +70,7 @@ fn run_with(module: &Module, cfg: RuntimeConfig, eng: Engine) -> (RunOutcome, Cp
     let outcome = match eng {
         Engine::Ref => rt.run(),
         Engine::Fast => rt.run_fast(),
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         Engine::Jit => rt.run_jit(),
     };
     (outcome, rt.cpu().clone())
@@ -104,8 +104,8 @@ fn diff_program(elf_path: &Path, cfg_builder: impl Fn() -> RuntimeConfig) -> Dif
         return Diff::StateMismatch(d);
     }
 
-    // Also diff JIT vs interpreter on AArch64 hosts.
-    #[cfg(target_arch = "aarch64")]
+    // Also diff JIT vs interpreter on native-JIT hosts.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     {
         let (out_jit, cpu_jit) = run_with(&module, cfg_builder(), Engine::Jit);
         if !outcomes_match(&out_ref, &out_jit) {

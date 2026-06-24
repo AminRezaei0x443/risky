@@ -64,19 +64,19 @@ pub enum Engine {
     /// Predecoded fast interpreter — batched limit checks, no JIT.
     /// Available on all targets.
     Fast,
-    /// Baseline JIT — fastest. Falls back to the fast interpreter on
-    /// non-aarch64 targets (no JIT backend there yet).
+    /// Baseline JIT — fastest where a native backend is available.
+    /// Falls back to the fast interpreter on unsupported host ISAs.
     Jit,
 }
 
 impl Engine {
-    /// The best engine available on the build target: `Jit` on
-    /// aarch64, `Fast` elsewhere.
+    /// The best engine available on the build target: `Jit` on native
+    /// JIT hosts, `Fast` elsewhere.
     #[must_use]
     pub fn best() -> Self {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         { Engine::Jit }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         { Engine::Fast }
     }
 }
@@ -447,7 +447,7 @@ pub struct Runtime<H: SyscallHandler = LinuxLike, M: LoaderMemory = ContigArena>
     /// preserve it. Both successes and failures are cached — the latter
     /// avoids re-attempting compile on every iteration of a block whose
     /// first op the codegen can't lower.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     jit_cache: Arc<crate::jit::JitBlockCache>,
     /// Per-Runtime unsynchronized mirror of the shared cache. First
     /// dispatch for a PC pays the shared cache's `RwLock` cost; later
@@ -455,11 +455,11 @@ pub struct Runtime<H: SyscallHandler = LinuxLike, M: LoaderMemory = ContigArena>
     /// the raw `fn` pointer for one-load dispatch + an Arc to keep the
     /// backing JitEntry alive past any shared-cache evictions (we
     /// never evict in M6, but this is the safe pattern).
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     jit_local: std::collections::HashMap<u64, Option<JitLocalEntry>>,
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[derive(Clone)]
 struct JitLocalEntry {
     /// Raw entry-point address. Cast to a backend-specific `extern
@@ -601,9 +601,9 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
             cfg,
             limit_state: LimitState::new(),
             predecoded: module.predecoded.clone(),
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             jit_cache: module.jit_cache.clone(),
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             jit_local: std::collections::HashMap::new(),
         })
     }
@@ -691,9 +691,9 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
             // `BackendKind::ContigArena`; sharing it across backends
             // would dispatch wrong-backend code. A future enhancement
             // could split Module's cache by backend.
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             jit_cache: Arc::new(crate::jit::JitBlockCache::new()),
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             jit_local: std::collections::HashMap::new(),
         })
     }
@@ -1090,7 +1090,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 impl<H: SyscallHandler> Runtime<H, ContigArena> {
     /// Run using the baseline JIT, falling back to the reference
     /// interpreter for unsupported instructions and traps.
@@ -1101,8 +1101,8 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
     /// block to exit; the runtime then takes one interpreter step and
     /// re-enters the JIT lookup loop.
     ///
-    /// AArch64 + ContigArena only. Other backends should use
-    /// [`run_fast`](Self::run_fast).
+    /// Native-JIT host + ContigArena only. Other backends should use
+    /// [`run_fast`](Self::run_fast) until their backend lands.
     pub fn run_jit(&mut self) -> RunOutcome {
         let mut state = self.limit_state.clone();
         let pre = self.predecoded.clone();
@@ -1316,19 +1316,19 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
 }
 
 /// Memory backends that expose a JIT entry point. Implemented for the
-/// two concrete backends on aarch64 so the engine-dispatching
+/// concrete backends on native-JIT hosts so the engine-dispatching
 /// [`Runtime::run_engine`] / [`Runtime::call`] can stay generic over
 /// the backend while still reaching the backend-specific `run_jit`.
 ///
 /// Sealed in practice: the only implementors are [`ContigArena`] and
 /// [`SparsePages`], both defined in this crate's dependency graph.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub trait JitBackend: LoaderMemory + Sized {
     #[doc(hidden)]
     fn run_jit_for<H: SyscallHandler>(rt: &mut Runtime<H, Self>) -> RunOutcome;
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 impl JitBackend for ContigArena {
     fn run_jit_for<H: SyscallHandler>(rt: &mut Runtime<H, Self>) -> RunOutcome {
         rt.run_jit()
@@ -1342,11 +1342,18 @@ impl JitBackend for SparsePages {
     }
 }
 
-// Engine-selectable run + call. On aarch64 the backend must implement
-// `JitBackend` (true for both shipping backends) so `Engine::Jit` can
-// reach `run_jit`. The two impls are mutually exclusive by `cfg`, so
-// there is no overlap.
-#[cfg(target_arch = "aarch64")]
+#[cfg(target_arch = "x86_64")]
+impl JitBackend for SparsePages {
+    fn run_jit_for<H: SyscallHandler>(rt: &mut Runtime<H, Self>) -> RunOutcome {
+        rt.run_fast()
+    }
+}
+
+// Engine-selectable run + call. On native-JIT hosts the backend must
+// implement `JitBackend` so `Engine::Jit` can reach the backend's JIT
+// path or an intentional temporary fallback. The two impls are mutually
+// exclusive by `cfg`, so there is no overlap.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 impl<H: SyscallHandler, M: JitBackend> Runtime<H, M> {
     /// Run using the engine selected by [`RuntimeConfig::engine`].
     ///
@@ -1383,11 +1390,11 @@ impl<H: SyscallHandler, M: JitBackend> Runtime<H, M> {
     }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     /// Run using the engine selected by [`RuntimeConfig::engine`].
-    /// `Engine::Jit` falls back to the fast interpreter on non-aarch64
-    /// targets (no JIT backend there yet).
+    /// `Engine::Jit` falls back to the fast interpreter on targets
+    /// without a native JIT backend.
     pub fn run_engine(&mut self) -> RunOutcome {
         match self.cfg.engine {
             Engine::Reference => self.run(),
@@ -1396,8 +1403,8 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     }
 
     /// Call a guest function and run it under the configured [`Engine`].
-    /// See the aarch64 variant for full semantics. `Engine::Jit` runs
-    /// via the fast interpreter here.
+    /// See the native-JIT variant for full semantics. `Engine::Jit`
+    /// runs via the fast interpreter here.
     pub fn call(
         &mut self,
         module: &Module,
@@ -1455,9 +1462,9 @@ impl Runtime<LinuxLike> {
             cfg,
             limit_state: LimitState::new(),
             predecoded: module.predecoded.clone(),
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             jit_cache: module.jit_cache.clone(),
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             jit_local: std::collections::HashMap::new(),
         })
     }

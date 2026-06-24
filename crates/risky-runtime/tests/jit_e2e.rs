@@ -1,7 +1,7 @@
-//! End-to-end tests for the baseline JIT. AArch64-only — on other hosts
-//! `run_jit` falls back / isn't compiled.
+//! End-to-end tests for the baseline JIT on native-JIT hosts. On other
+//! hosts `run_jit` falls back / isn't compiled.
 
-#![cfg(target_arch = "aarch64")]
+#![cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 
 use risky_runtime::{Module, ModuleConfig, RunOutcome, Runtime, RuntimeConfig};
 use std::path::PathBuf;

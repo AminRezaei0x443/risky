@@ -69,7 +69,7 @@
 #[cfg(feature = "experimental-async")]
 mod async_run;
 mod caps;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 mod jit;
 mod limits;
 mod module;
@@ -156,5 +156,5 @@ pub use risky_syscall::{LinuxLike, SyscallContext, SyscallHandler, SyscallOutcom
 
 /// Diagnostic surface for the JIT block cache — used by the M8
 /// profiling spike to inspect per-block host-bytes/guest-ops ratios.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub use jit::BlockStat;

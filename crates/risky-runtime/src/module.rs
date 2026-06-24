@@ -44,7 +44,7 @@ pub struct Module {
     /// the same Module hit the same cache; snapshot/reset cycles also
     /// preserve it. `Arc` because it's read concurrently by Runtimes
     /// running on different threads.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) jit_cache: Arc<crate::jit::JitBlockCache>,
 }
 
@@ -102,7 +102,7 @@ impl Module {
             symbols,
             page_size,
             predecoded: Arc::new(predecoded),
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             jit_cache: Arc::new(crate::jit::JitBlockCache::new()),
         })
     }
@@ -122,8 +122,8 @@ impl Module {
 
     /// Snapshot of the per-Module JIT cache for diagnostic use —
     /// returns one [`crate::BlockStat`] per compiled block. Empty
-    /// on non-aarch64 hosts.
-    #[cfg(target_arch = "aarch64")]
+    /// on hosts without a native JIT backend.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub fn jit_stats(&self) -> Vec<crate::BlockStat> {
         self.jit_cache.stats()
     }

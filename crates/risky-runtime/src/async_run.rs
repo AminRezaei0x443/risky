@@ -29,7 +29,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use crate::runtime::JitBackend;
 use crate::runtime::{CallError, CallResult, CallTarget, RunOutcome, Runtime};
 use crate::Module;
@@ -48,7 +48,7 @@ pub enum Slice {
     Done(RunOutcome),
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 impl<H: SyscallHandler, M: JitBackend> Runtime<H, M> {
     /// Cooperative slicing: run for up to `budget` retired
     /// instructions, then return. State persists for the next call.
@@ -88,7 +88,7 @@ impl<H: SyscallHandler, M: JitBackend> Runtime<H, M> {
     }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     /// Cooperative slicing: run for up to `budget` retired
     /// instructions, then return. State persists for the next call.

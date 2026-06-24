@@ -59,3 +59,9 @@ pub use codegen::{
     BackendKind, CompiledBlock, LinkSite, STOP_FAULT, STOP_NEXT_BLOCK, STOP_UNSUPPORTED,
     compile_block, compile_block_for, jit_exit_to_runtime,
 };
+
+#[cfg(target_arch = "x86_64")]
+pub use x86_64::{
+    BackendKind, CompiledBlock, LinkSite, STOP_FAULT, STOP_NEXT_BLOCK, STOP_UNSUPPORTED,
+    compile_block, compile_block_for, jit_exit_to_runtime,
+};
