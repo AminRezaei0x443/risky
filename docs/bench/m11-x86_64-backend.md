@@ -204,3 +204,76 @@ Notes:
   3.1393 ms]`, but remains slower than ref/fast on this cold one-shot
   workload because x86_64 memory operations still go through helpers
   instead of the inline ContigArena fast path.
+
+## M11.4 — ContigArena inline path + IR / optimizer parity
+
+Landed:
+
+- ContigArena inline load/store fast path in the x86_64 direct emitter:
+  generated blocks now probe the cached load/RW regions and branch to the
+  existing helper slow path only on cache miss or bounds failure.
+- Shared IR modules widened from AArch64-only to AArch64/x86_64, with
+  architecture-neutral IR branch condition codes.
+- x86_64 `compile_ir` bridge and stack-slot backend for ALU/control-flow
+  optimized blocks. The route runs `lower_to_ir -> cse -> dce` and falls
+  back to the direct emitter when an IR shape is outside this conservative
+  backend.
+- Unit coverage for direct ContigArena/SparsePages memory blocks and for a
+  runnable IR-compiled ALU jump block.
+
+Deferred:
+
+- x86_64 IR register allocation and broader IR op coverage are follow-up
+  performance work. This phase establishes correctness and an optimizer
+  entry point without forcing memory-heavy or complex IR through a stack
+  backend.
+
+### Verification
+
+Commands:
+
+```text
+cargo test -p risky-jit
+cargo test -p risky-runtime --test jit_e2e --test differential --test sparse_runtime --test tracer --test call_api
+```
+
+Result:
+
+- `risky-jit`: 36 unit tests passed, including the new x86_64
+  IR-compiled ALU block and direct ContigArena/SparsePages memory blocks;
+  doctest compile passed.
+- Focused runtime tests passed on x86_64:
+  - `call_api`: 6 passed.
+  - `differential`: 8 passed, including RV64UI/UM/UA/UF/UD/UC and
+    `musl_hello` JIT-vs-reference comparison.
+  - `jit_e2e`: 4 passed.
+  - `sparse_runtime`: 4 passed.
+  - `tracer`: 4 passed.
+- Existing warnings remain: function-item-to-integer casts in
+  `risky-jit/src/helpers.rs`.
+
+### Benchmark
+
+Command:
+
+```text
+cargo bench -p risky-runtime --bench elfs -- one_shot/musl_hello_world --sample-size 10
+```
+
+Result:
+
+| Benchmark | Time |
+| --- | ---: |
+| `one_shot/musl_hello_world.ref` | `[1.4544 ms 1.4930 ms 1.5310 ms]` |
+| `one_shot/musl_hello_world.fast` | `[1.4743 ms 1.5331 ms 1.6515 ms]` |
+| `one_shot/musl_hello_world.jit` | `[3.0226 ms 3.0528 ms 3.0770 ms]` |
+
+Notes:
+
+- The long-running RV64 bench fixtures under `elfs/bench/target/...` were
+  still absent, so Criterion skipped them and measured the available
+  `musl_hello` one-shot path.
+- The inline memory fast path does not materially change this cold
+  one-shot result. Parse/JIT compile/syscall costs dominate, and the
+  conservative stack-slot IR route intentionally falls back on memory-heavy
+  blocks.

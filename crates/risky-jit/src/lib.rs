@@ -10,15 +10,15 @@
 pub mod aarch64;
 #[cfg(target_arch = "aarch64")]
 pub mod codegen;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub mod cse;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub mod dce;
 pub mod execmem;
 pub mod helpers;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub mod ir;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub mod lower;
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64;

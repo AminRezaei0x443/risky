@@ -68,6 +68,9 @@ schedule:
 AArch64 backend, and compiled blocks survive process restarts via
 an on-disk cache.
 
+This is the old M9 scope from `docs/roadmap-m7-m10.md`, renumbered
+after M10 ISA coverage took priority over multi-arch/cache work.
+
 **Deliverables:**
 
 - **x86_64 baseline JIT** in `risky-jit/src/x86_64.rs`. Same
@@ -90,7 +93,18 @@ an on-disk cache.
   aarch64, Linux x86_64. All three run full conformance + bench
   sanity pass.
 
-**Planned subphases:**
+**Subphase status:**
+
+| Phase | Status | Scope | Not done / skipped reason |
+| --- | --- | --- | --- |
+| M11.1 — Backend scaffold | Done | `risky-jit/src/x86_64.rs`, host-arch backend selection, x86_64 executable-memory / W^X plumbing, and smoke blocks proving emitted code can run. | RV64 block codegen intentionally out of scope; this phase only proved the backend shell and executable-memory path. |
+| M11.2 — Integer baseline JIT | Done | Prologue/epilogue, register mapping, ALU/control-flow/JAL/JALR, block linking, and integer differential tests. | SparsePages and helper-heavy RV64GC ops intentionally stayed on fallback/runtime paths until M11.3. |
+| M11.3 — Memory + helper parity | Done | x86_64 helper-call path for ContigArena and SparsePages load/store, AMO, FP, CSR, WFI, MRET, and SRET dispatch. | ContigArena region-cache inline load/store fast path deferred because correctness parity and SparsePages enablement were the gating risk. |
+| M11.4 — ContigArena inline path + IR / optimizer parity | Done | x86_64 region-cache inline load/store fast path plus a conservative stack-slot `compile_ir` backend for ALU/control-flow optimized blocks. | Full optimizer/perf parity still needs x86_64 register-allocation tuning and broader IR op coverage; unsupported IR shapes fall back to the direct emitter. |
+| M11.5 — OnDisk cache | Pending | Ship a versioned persistent cache keyed by module hash + JIT version + host arch, with mmap reload and documented invalidation rules. | Not started; follows the now-stable M11.4 x86_64 compiled-block format. |
+| M11.6 — CI + bench signoff | Pending | Add Linux x86_64 CI, cross-arch conformance, warm-cache `musl_hello`, and long-bench sanity comparisons. | Cannot sign off until M11.4 and M11.5 land; long bench fixtures must exist on the CI/bench host. |
+
+**Subphase details:**
 
 - **M11.1 — Backend scaffold (done).** Add `risky-jit/src/x86_64.rs`,
   host-arch backend selection, x86_64 executable-memory / W^X
@@ -105,10 +119,12 @@ an on-disk cache.
   load/store fast path is not done in this slice; it is carried into
   M11.4/M11.6 because correctness parity and SparsePages enablement
   were the gating risk.
-- **M11.4 — ContigArena inline path + IR / optimizer parity.** Port the
-  x86_64 region-cache inline load/store fast path, make `compile_ir`
-  lower to x86_64, then validate optimized blocks/traces against
-  AArch64 behavior through the differential runner.
+- **M11.4 — ContigArena inline path + IR / optimizer parity (done; perf
+  tuning deferred).** Port the x86_64 region-cache inline load/store fast
+  path and add a stack-slot `compile_ir` backend for ALU/control-flow
+  optimized blocks. Unsupported memory-heavy or complex IR shapes fall
+  back to the direct emitter; x86_64-specific regalloc and broader IR
+  coverage remain follow-up performance work.
 - **M11.5 — OnDisk cache.** Ship the versioned persistent cache
   format, keyed by module hash + JIT version + host arch; support
   mmap reload and document invalidation rules.

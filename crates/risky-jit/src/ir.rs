@@ -15,7 +15,30 @@
 //! [`crate::lower`] maps RISC-V `Instr` → IR; the backend `compile_ir`
 //! maps IR → host asm. Both sides reason in terms of `IrOp`.
 
-use crate::aarch64::Cond;
+/// Architecture-neutral branch condition codes used by the IR.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[repr(u32)]
+pub enum Cond {
+    EQ = 0b0000,
+    NE = 0b0001,
+    /// Unsigned greater-than-or-equal.
+    HS = 0b0010,
+    /// Unsigned less-than.
+    LO = 0b0011,
+    /// Unsigned greater-than.
+    HI = 0b1000,
+    /// Unsigned less-than-or-equal.
+    LS = 0b1001,
+    MI = 0b0100,
+    PL = 0b0101,
+    /// Overflow / NaN-unordered.
+    VS = 0b0110,
+    GE = 0b1010,
+    LT = 0b1011,
+    GT = 0b1100,
+    LE = 0b1101,
+    AL = 0b1110,
+}
 
 /// Load size + signedness, matching the RV64I `Lb/Lh/Lw/Ld/Lbu/Lhu/Lwu`
 /// shape. Mirrored in the codegen-side `LoadKind` (kept separate so the

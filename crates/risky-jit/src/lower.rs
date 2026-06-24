@@ -19,8 +19,7 @@
 //! x0 operand folds to a `mov`. CSE/DCE are deferred to subsequent
 //! M8.3 sub-steps.
 
-use crate::aarch64::Cond;
-use crate::ir::{Block, IrOp, LoadKind, StoreSize, Terminator, ValueId};
+use crate::ir::{Block, Cond, IrOp, LoadKind, StoreSize, Terminator, ValueId};
 use risky_core::decode::Instr;
 
 /// Caller's parsed view of the block's terminator. The lowering pass

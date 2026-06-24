@@ -7,6 +7,7 @@
 
 use risky_core::decode::Instr;
 use risky_core::{Cpu64, Predecoded};
+use crate::{ir, lower};
 
 /// JIT reached the end of a compiled block. `cpu.pc` points at the next
 /// guest block to dispatch.
@@ -90,6 +91,36 @@ fn jit_fault_off() -> i32 {
     core::mem::offset_of!(Cpu64, jit_fault) as i32
 }
 
+#[inline]
+fn arena_fast_base_off() -> i32 {
+    core::mem::offset_of!(risky_memory::ContigArena, jit_fast_base) as i32
+}
+
+#[inline]
+fn arena_fast_size_off() -> i32 {
+    core::mem::offset_of!(risky_memory::ContigArena, jit_fast_size) as i32
+}
+
+#[inline]
+fn arena_fast_host_ptr_off() -> i32 {
+    core::mem::offset_of!(risky_memory::ContigArena, jit_fast_host_ptr) as i32
+}
+
+#[inline]
+fn arena_load_base_off() -> i32 {
+    core::mem::offset_of!(risky_memory::ContigArena, jit_load_base) as i32
+}
+
+#[inline]
+fn arena_load_size_off() -> i32 {
+    core::mem::offset_of!(risky_memory::ContigArena, jit_load_size) as i32
+}
+
+#[inline]
+fn arena_load_host_ptr_off() -> i32 {
+    core::mem::offset_of!(risky_memory::ContigArena, jit_load_host_ptr) as i32
+}
+
 /// Compile a basic block targeting [`BackendKind::ContigArena`].
 pub fn compile_block(predecoded: &Predecoded, start_pc: u64) -> Option<CompiledBlock> {
     compile_block_for(predecoded, start_pc, BackendKind::ContigArena)
@@ -131,6 +162,12 @@ pub fn compile_block_for(
 
     if retired == 0 {
         return None;
+    }
+
+    if end == BlockEnd::Terminator {
+        if let Some(compiled) = try_compile_via_ir(start_pc, pc, &ops, retired, backend) {
+            return Some(compiled);
+        }
     }
 
     let mut e = Emit::new();
@@ -549,12 +586,34 @@ enum LoadKind {
     U32,
 }
 
+impl LoadKind {
+    const fn width_bytes(self) -> u8 {
+        match self {
+            LoadKind::I8 | LoadKind::U8 => 1,
+            LoadKind::I16 | LoadKind::U16 => 2,
+            LoadKind::I32 | LoadKind::U32 => 4,
+            LoadKind::I64 => 8,
+        }
+    }
+}
+
 #[derive(Copy, Clone)]
 enum StoreSize {
     B,
     H,
     W,
     D,
+}
+
+impl StoreSize {
+    const fn width_bytes(self) -> u8 {
+        match self {
+            StoreSize::B => 1,
+            StoreSize::H => 2,
+            StoreSize::W => 4,
+            StoreSize::D => 8,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -570,16 +629,16 @@ fn emit_load_helper(
 ) {
     load_xreg(e, Reg64::Rdx, rs1);
     e.add_ri32(Reg64::Rdx, imm as i32);
-    restore_args(e);
-    e.mov_ri64(Reg64::Rcx, pc);
-    emit_call_abs(e, load_helper_addr(kind, backend));
-    restore_args(e);
-    emit_fault_check(e, pc, retired_before);
-    match kind {
-        LoadKind::I8 => e.movsx_rax_al(),
-        LoadKind::I16 => e.movsx_rax_ax(),
-        LoadKind::I32 => e.cdqe(),
-        LoadKind::I64 | LoadKind::U8 | LoadKind::U16 | LoadKind::U32 => {}
+    if backend == BackendKind::ContigArena {
+        let slow_sites = emit_contig_load_fast(e, kind);
+        let done = e.jmp_rel32();
+        let slow_label = e.len();
+        patch_all(e, &slow_sites, slow_label);
+        emit_load_slow_helper(e, backend, pc, retired_before, kind);
+        let done_label = e.len();
+        e.patch_rel32(done, done_label);
+    } else {
+        emit_load_slow_helper(e, backend, pc, retired_before, kind);
     }
     store_xreg(e, rd, Reg64::Rax);
 }
@@ -598,11 +657,121 @@ fn emit_store_helper(
     load_xreg(e, Reg64::Rdx, rs1);
     e.add_ri32(Reg64::Rdx, imm as i32);
     load_xreg(e, Reg64::Rcx, rs2);
+    if backend == BackendKind::ContigArena {
+        let slow_sites = emit_contig_store_fast(e, size);
+        let done = e.jmp_rel32();
+        let slow_label = e.len();
+        patch_all(e, &slow_sites, slow_label);
+        emit_store_slow_helper(e, backend, pc, retired_before, size);
+        let done_label = e.len();
+        e.patch_rel32(done, done_label);
+    } else {
+        emit_store_slow_helper(e, backend, pc, retired_before, size);
+    }
+}
+
+fn emit_load_slow_helper(
+    e: &mut Emit,
+    backend: BackendKind,
+    pc: u64,
+    retired_before: u32,
+    kind: LoadKind,
+) {
+    restore_args(e);
+    e.mov_ri64(Reg64::Rcx, pc);
+    emit_call_abs(e, load_helper_addr(kind, backend));
+    restore_args(e);
+    emit_fault_check(e, pc, retired_before);
+    match kind {
+        LoadKind::I8 => e.movsx_rax_al(),
+        LoadKind::I16 => e.movsx_rax_ax(),
+        LoadKind::I32 => e.cdqe(),
+        LoadKind::I64 | LoadKind::U8 | LoadKind::U16 | LoadKind::U32 => {}
+    }
+}
+
+fn emit_store_slow_helper(
+    e: &mut Emit,
+    backend: BackendKind,
+    pc: u64,
+    retired_before: u32,
+    size: StoreSize,
+) {
     restore_args(e);
     e.mov_ri64(Reg64::R8, pc);
     emit_call_abs(e, store_helper_addr(size, backend));
     restore_args(e);
     emit_fault_check(e, pc, retired_before);
+}
+
+fn emit_contig_load_fast(e: &mut Emit, kind: LoadKind) -> Vec<usize> {
+    let mut slow = Vec::new();
+    emit_contig_bounds_check(
+        e,
+        arena_load_base_off(),
+        arena_load_size_off(),
+        kind.width_bytes(),
+        &mut slow,
+    );
+    e.mov_rm64(Reg64::R10, Reg64::Rsi, arena_load_host_ptr_off());
+    e.add_rr64(Reg64::R10, Reg64::R11);
+    match kind {
+        LoadKind::I8 => e.movsx_rax_m8(Reg64::R10, 0),
+        LoadKind::I16 => e.movsx_rax_m16(Reg64::R10, 0),
+        LoadKind::I32 => e.movsxd_rax_m32(Reg64::R10, 0),
+        LoadKind::I64 => e.mov_rm64(Reg64::Rax, Reg64::R10, 0),
+        LoadKind::U8 => e.movzx_rax_m8(Reg64::R10, 0),
+        LoadKind::U16 => e.movzx_rax_m16(Reg64::R10, 0),
+        LoadKind::U32 => e.mov_rax_m32(Reg64::R10, 0),
+    }
+    slow
+}
+
+fn emit_contig_store_fast(e: &mut Emit, size: StoreSize) -> Vec<usize> {
+    let mut slow = Vec::new();
+    emit_contig_bounds_check(
+        e,
+        arena_fast_base_off(),
+        arena_fast_size_off(),
+        size.width_bytes(),
+        &mut slow,
+    );
+    e.mov_rm64(Reg64::R10, Reg64::Rsi, arena_fast_host_ptr_off());
+    e.add_rr64(Reg64::R10, Reg64::R11);
+    match size {
+        StoreSize::B => e.mov_mr8(Reg64::R10, 0, Reg64::Rcx),
+        StoreSize::H => e.mov_mr16(Reg64::R10, 0, Reg64::Rcx),
+        StoreSize::W => e.mov_mr32(Reg64::R10, 0, Reg64::Rcx),
+        StoreSize::D => e.mov_mr64(Reg64::R10, 0, Reg64::Rcx),
+    }
+    slow
+}
+
+fn emit_contig_bounds_check(
+    e: &mut Emit,
+    base_off: i32,
+    size_off: i32,
+    width: u8,
+    slow: &mut Vec<usize>,
+) {
+    e.mov_rm64(Reg64::R10, Reg64::Rsi, base_off);
+    e.mov_rr64(Reg64::R11, Reg64::Rdx);
+    e.sub_rr64(Reg64::R11, Reg64::R10);
+    e.mov_rm64(Reg64::R10, Reg64::Rsi, size_off);
+    e.cmp_rr64(Reg64::R11, Reg64::R10);
+    slow.push(e.jcc_rel32(XCond::Ae));
+    if width > 1 {
+        e.mov_rr64(Reg64::Rax, Reg64::R11);
+        e.add_ri32(Reg64::Rax, i32::from(width - 1));
+        e.cmp_rr64(Reg64::Rax, Reg64::R10);
+        slow.push(e.jcc_rel32(XCond::Ae));
+    }
+}
+
+fn patch_all(e: &mut Emit, sites: &[usize], label: usize) {
+    for &site in sites {
+        e.patch_rel32(site, label);
+    }
 }
 
 fn load_helper_addr(kind: LoadKind, backend: BackendKind) -> usize {
@@ -893,6 +1062,382 @@ fn finish_link_sites(e: &mut Emit, pending: Vec<PendingLinkSite>) -> Vec<LinkSit
         .collect()
 }
 
+// ---- M11.4 IR backend
+//
+// The AArch64 backend uses a real host-register allocator for IR. x86_64
+// starts conservatively: every SSA value gets one 8-byte stack slot and
+// each op uses caller-saved scratch regs. Unsupported IR ops return
+// `None`, causing the caller to fall back to the direct x86_64 emitter.
+
+fn try_compile_via_ir(
+    start_pc: u64,
+    end_pc: u64,
+    ops: &[(Instr, u64, u64)],
+    instr_count: u32,
+    backend: BackendKind,
+) -> Option<CompiledBlock> {
+    let (term_instr, term_pc, term_length) = *ops.last()?;
+    let term_spec = match term_instr {
+        Instr::Beq { rs1, rs2, imm } => lower::TerminatorSpec::Branch {
+            cond: ir::Cond::EQ,
+            rs1,
+            rs2,
+            taken_pc: term_pc.wrapping_add(imm as u64),
+            fall_pc: term_pc.wrapping_add(term_length),
+        },
+        Instr::Bne { rs1, rs2, imm } => lower::TerminatorSpec::Branch {
+            cond: ir::Cond::NE,
+            rs1,
+            rs2,
+            taken_pc: term_pc.wrapping_add(imm as u64),
+            fall_pc: term_pc.wrapping_add(term_length),
+        },
+        Instr::Blt { rs1, rs2, imm } => lower::TerminatorSpec::Branch {
+            cond: ir::Cond::LT,
+            rs1,
+            rs2,
+            taken_pc: term_pc.wrapping_add(imm as u64),
+            fall_pc: term_pc.wrapping_add(term_length),
+        },
+        Instr::Bge { rs1, rs2, imm } => lower::TerminatorSpec::Branch {
+            cond: ir::Cond::GE,
+            rs1,
+            rs2,
+            taken_pc: term_pc.wrapping_add(imm as u64),
+            fall_pc: term_pc.wrapping_add(term_length),
+        },
+        Instr::Bltu { rs1, rs2, imm } => lower::TerminatorSpec::Branch {
+            cond: ir::Cond::LO,
+            rs1,
+            rs2,
+            taken_pc: term_pc.wrapping_add(imm as u64),
+            fall_pc: term_pc.wrapping_add(term_length),
+        },
+        Instr::Bgeu { rs1, rs2, imm } => lower::TerminatorSpec::Branch {
+            cond: ir::Cond::HS,
+            rs1,
+            rs2,
+            taken_pc: term_pc.wrapping_add(imm as u64),
+            fall_pc: term_pc.wrapping_add(term_length),
+        },
+        Instr::Jal { rd, imm } => lower::TerminatorSpec::Jump {
+            target_pc: term_pc.wrapping_add(imm as u64),
+            link_reg: rd,
+            link_pc: term_pc.wrapping_add(term_length),
+        },
+        Instr::FusedAuipcJalr { rd, imm } => lower::TerminatorSpec::Jump {
+            target_pc: term_pc.wrapping_add(imm as u64) & !1,
+            link_reg: rd,
+            link_pc: term_pc.wrapping_add(term_length),
+        },
+        Instr::Jalr { rd, rs1, imm } => lower::TerminatorSpec::Indirect {
+            rs1,
+            imm,
+            link_reg: rd,
+            link_pc: term_pc.wrapping_add(term_length),
+        },
+        _ => return None,
+    };
+
+    let body: Vec<(u64, Instr, u64)> = ops[..ops.len() - 1]
+        .iter()
+        .map(|(instr, pc, length)| (*pc, *instr, *length))
+        .collect();
+    let mut block = lower::lower_to_ir(start_pc, end_pc, &body, term_spec, instr_count)?;
+    crate::cse::run(&mut block);
+    crate::dce::run(&mut block);
+    compile_ir_for(&block, backend)
+}
+
+/// Compile an IR block to x86_64 using the ContigArena ABI.
+pub fn compile_ir(block: &ir::Block) -> Option<CompiledBlock> {
+    compile_ir_for(block, BackendKind::ContigArena)
+}
+
+pub fn compile_ir_for(block: &ir::Block, _backend: BackendKind) -> Option<CompiledBlock> {
+    if matches!(block.terminator, ir::Terminator::Indirect { .. }) {
+        return None;
+    }
+
+    let frame_size = ir_frame_size(block.ops.len())?;
+    let mut e = Emit::new();
+    let mut link_sites = Vec::new();
+
+    emit_prologue_frame(&mut e, frame_size);
+
+    for (idx, &op) in block.ops.iter().enumerate() {
+        emit_ir_op(&mut e, idx, op)?;
+    }
+
+    for &(xreg, value) in &block.live_out {
+        load_ir_value(&mut e, value, Reg64::Rax);
+        store_xreg(&mut e, xreg, Reg64::Rax);
+    }
+    emit_bump_instret(&mut e, block.instr_count);
+
+    match block.terminator {
+        ir::Terminator::Branch { cond, lhs, rhs, taken_pc, fall_pc } => {
+            let cond = ir_cond_to_x(cond)?;
+            load_ir_value(&mut e, lhs, Reg64::Rax);
+            load_ir_value(&mut e, rhs, Reg64::Rcx);
+            e.cmp_rr64(Reg64::Rax, Reg64::Rcx);
+            let taken_jcc = e.jcc_rel32(cond);
+            emit_set_pc_imm(&mut e, fall_pc);
+            emit_linked_exit_frame(&mut e, &mut link_sites, fall_pc, frame_size);
+            let taken_label = e.len();
+            e.patch_rel32(taken_jcc, taken_label);
+            emit_set_pc_imm(&mut e, taken_pc);
+            emit_linked_exit_frame(&mut e, &mut link_sites, taken_pc, frame_size);
+        }
+        ir::Terminator::Jump { target_pc } => {
+            emit_set_pc_imm(&mut e, target_pc);
+            emit_linked_exit_frame(&mut e, &mut link_sites, target_pc, frame_size);
+        }
+        ir::Terminator::Indirect { .. } => return None,
+    }
+
+    let final_link_sites = finish_link_sites(&mut e, link_sites);
+    Some(CompiledBlock {
+        start_pc: block.start_pc,
+        end_pc: block.end_pc,
+        bytes: e.into_bytes(),
+        instr_count: block.instr_count,
+        link_sites: final_link_sites,
+    })
+}
+
+fn ir_frame_size(value_count: usize) -> Option<i32> {
+    let value_bytes = i32::try_from(value_count).ok()?.checked_mul(8)?;
+    let mut size = FRAME_SIZE.checked_add(value_bytes)?;
+    if size % 16 != 8 {
+        size = size.checked_add(8)?;
+    }
+    Some(size)
+}
+
+fn ir_value_off(value: ir::ValueId) -> i32 {
+    FRAME_SIZE + (value.idx() as i32) * 8
+}
+
+fn emit_prologue_frame(e: &mut Emit, frame_size: i32) {
+    e.sub_rsp_imm(frame_size);
+    e.mov_mr64(Reg64::Rsp, FRAME_CPU, Reg64::Rdi);
+    e.mov_mr64(Reg64::Rsp, FRAME_MEM, Reg64::Rsi);
+}
+
+fn emit_epilogue_frame(e: &mut Emit, frame_size: i32) {
+    e.add_rsp_imm(frame_size);
+}
+
+fn emit_return_frame(e: &mut Emit, code: u64, frame_size: i32) {
+    e.mov_ri64(Reg64::Rax, code);
+    emit_epilogue_frame(e, frame_size);
+    e.ret();
+}
+
+fn emit_linked_exit_frame(
+    e: &mut Emit,
+    link_sites: &mut Vec<PendingLinkSite>,
+    target_pc: u64,
+    frame_size: i32,
+) {
+    e.mov_rm64(Reg64::Rax, Reg64::Rdi, jit_link_budget_off());
+    e.test_rr64(Reg64::Rax, Reg64::Rax);
+    let zero_before = e.jcc_rel32(XCond::E);
+    e.sub_ri32(Reg64::Rax, 1);
+    e.mov_mr64(Reg64::Rdi, jit_link_budget_off(), Reg64::Rax);
+    e.test_rr64(Reg64::Rax, Reg64::Rax);
+    let zero_after = e.jcc_rel32(XCond::E);
+    let disp_off = e.mov_rax_rip_disp32(0);
+    restore_args(e);
+    emit_epilogue_frame(e, frame_size);
+    e.jmp_rax();
+    let runtime_exit = e.len();
+    e.patch_rel32(zero_before, runtime_exit);
+    e.patch_rel32(zero_after, runtime_exit);
+    emit_return_frame(e, STOP_NEXT_BLOCK, frame_size);
+    link_sites.push(PendingLinkSite { disp_off, target_pc });
+}
+
+fn load_ir_value(e: &mut Emit, value: ir::ValueId, dst: Reg64) {
+    e.mov_rm64(dst, Reg64::Rsp, ir_value_off(value));
+}
+
+fn store_ir_value(e: &mut Emit, idx: usize, src: Reg64) {
+    let value = ir::ValueId(u16::try_from(idx).expect("ir block overflow"));
+    e.mov_mr64(Reg64::Rsp, ir_value_off(value), src);
+}
+
+fn emit_ir_op(e: &mut Emit, idx: usize, op: ir::IrOp) -> Option<()> {
+    use ir::IrOp;
+    match op {
+        IrOp::ReadXreg(r) => load_xreg(e, Reg64::Rax, r),
+        IrOp::ConstI64(c) => e.mov_ri64(Reg64::Rax, c as u64),
+
+        IrOp::Add(a, b) => emit_ir_bin(e, a, b, Alu::Add, false),
+        IrOp::Sub(a, b) => emit_ir_bin(e, a, b, Alu::Sub, false),
+        IrOp::And(a, b) => emit_ir_bin(e, a, b, Alu::And, false),
+        IrOp::Or(a, b) => emit_ir_bin(e, a, b, Alu::Or, false),
+        IrOp::Xor(a, b) => emit_ir_bin(e, a, b, Alu::Xor, false),
+        IrOp::Mul(a, b) => emit_ir_bin(e, a, b, Alu::Mul, false),
+
+        IrOp::AddI(a, imm) => emit_ir_imm(e, a, imm, Alu::Add, false),
+        IrOp::AndI(a, imm) => emit_ir_imm(e, a, imm, Alu::And, false),
+        IrOp::OrI(a, imm) => emit_ir_imm(e, a, imm, Alu::Or, false),
+        IrOp::XorI(a, imm) => emit_ir_imm(e, a, imm, Alu::Xor, false),
+
+        IrOp::SltS(a, b) => emit_ir_slt(e, a, b, XCond::L),
+        IrOp::SltU(a, b) => emit_ir_slt(e, a, b, XCond::B),
+        IrOp::SltIS(a, imm) => emit_ir_slti(e, a, imm, XCond::L),
+        IrOp::SltIU(a, imm) => emit_ir_slti(e, a, imm, XCond::B),
+
+        IrOp::Sll(a, b) => emit_ir_shift(e, a, b, Shift::Shl, false),
+        IrOp::Srl(a, b) => emit_ir_shift(e, a, b, Shift::Shr, false),
+        IrOp::Sra(a, b) => emit_ir_shift(e, a, b, Shift::Sar, false),
+        IrOp::SllI(a, shamt) => emit_ir_shift_imm(e, a, shamt, Shift::Shl, false),
+        IrOp::SrlI(a, shamt) => emit_ir_shift_imm(e, a, shamt, Shift::Shr, false),
+        IrOp::SraI(a, shamt) => emit_ir_shift_imm(e, a, shamt, Shift::Sar, false),
+
+        IrOp::SllW(a, b) => emit_ir_shift(e, a, b, Shift::Shl, true),
+        IrOp::SrlW(a, b) => emit_ir_shift(e, a, b, Shift::Shr, true),
+        IrOp::SraW(a, b) => emit_ir_shift(e, a, b, Shift::Sar, true),
+        IrOp::SllIW(a, shamt) => emit_ir_shift_imm(e, a, shamt, Shift::Shl, true),
+        IrOp::SrlIW(a, shamt) => emit_ir_shift_imm(e, a, shamt, Shift::Shr, true),
+        IrOp::SraIW(a, shamt) => emit_ir_shift_imm(e, a, shamt, Shift::Sar, true),
+
+        IrOp::AddIW(a, imm) => emit_ir_imm(e, a, imm, Alu::Add, true),
+        IrOp::AddW(a, b) => emit_ir_bin(e, a, b, Alu::Add, true),
+        IrOp::SubW(a, b) => emit_ir_bin(e, a, b, Alu::Sub, true),
+        IrOp::MulW(a, b) => emit_ir_bin(e, a, b, Alu::Mul, true),
+
+        IrOp::Load { .. }
+        | IrOp::Store { .. }
+        | IrOp::Mulh(_, _)
+        | IrOp::Mulhsu(_, _)
+        | IrOp::Mulhu(_, _)
+        | IrOp::Div(_, _)
+        | IrOp::Divu(_, _)
+        | IrOp::Rem(_, _)
+        | IrOp::Remu(_, _)
+        | IrOp::DivW(_, _)
+        | IrOp::DivuW(_, _)
+        | IrOp::RemW(_, _)
+        | IrOp::RemuW(_, _) => return None,
+    }
+    store_ir_value(e, idx, Reg64::Rax);
+    Some(())
+}
+
+fn emit_ir_bin(e: &mut Emit, a: ir::ValueId, b: ir::ValueId, op: Alu, word: bool) {
+    load_ir_value(e, a, Reg64::Rax);
+    load_ir_value(e, b, Reg64::Rcx);
+    if word {
+        match op {
+            Alu::Add => e.add_rr32(Reg64::Rax, Reg64::Rcx),
+            Alu::Sub => e.sub_rr32(Reg64::Rax, Reg64::Rcx),
+            Alu::Mul => e.imul_rr32(Reg64::Rax, Reg64::Rcx),
+            Alu::And => e.and_rr32(Reg64::Rax, Reg64::Rcx),
+            Alu::Or => e.or_rr32(Reg64::Rax, Reg64::Rcx),
+            Alu::Xor => e.xor_rr32(Reg64::Rax, Reg64::Rcx),
+        }
+        e.cdqe();
+    } else {
+        match op {
+            Alu::Add => e.add_rr64(Reg64::Rax, Reg64::Rcx),
+            Alu::Sub => e.sub_rr64(Reg64::Rax, Reg64::Rcx),
+            Alu::Mul => e.imul_rr64(Reg64::Rax, Reg64::Rcx),
+            Alu::And => e.and_rr64(Reg64::Rax, Reg64::Rcx),
+            Alu::Or => e.or_rr64(Reg64::Rax, Reg64::Rcx),
+            Alu::Xor => e.xor_rr64(Reg64::Rax, Reg64::Rcx),
+        }
+    }
+}
+
+fn emit_ir_imm(e: &mut Emit, a: ir::ValueId, imm: i64, op: Alu, word: bool) {
+    load_ir_value(e, a, Reg64::Rax);
+    if word {
+        match op {
+            Alu::Add => e.add_ri32_32(Reg64::Rax, imm as i32),
+            Alu::Sub => e.sub_ri32_32(Reg64::Rax, imm as i32),
+            Alu::And => e.and_ri32_32(Reg64::Rax, imm as i32),
+            Alu::Or => e.or_ri32_32(Reg64::Rax, imm as i32),
+            Alu::Xor => e.xor_ri32_32(Reg64::Rax, imm as i32),
+            Alu::Mul => {
+                e.mov_ri64(Reg64::Rcx, imm as u64);
+                e.imul_rr32(Reg64::Rax, Reg64::Rcx);
+            }
+        }
+        e.cdqe();
+    } else if let Ok(imm32) = i32::try_from(imm) {
+        match op {
+            Alu::Add => e.add_ri32(Reg64::Rax, imm32),
+            Alu::Sub => e.sub_ri32(Reg64::Rax, imm32),
+            Alu::And => e.and_ri32(Reg64::Rax, imm32),
+            Alu::Or => e.or_ri32(Reg64::Rax, imm32),
+            Alu::Xor => e.xor_ri32(Reg64::Rax, imm32),
+            Alu::Mul => {
+                e.mov_ri64(Reg64::Rcx, imm as u64);
+                e.imul_rr64(Reg64::Rax, Reg64::Rcx);
+            }
+        }
+    } else {
+        e.mov_ri64(Reg64::Rcx, imm as u64);
+        match op {
+            Alu::Add => e.add_rr64(Reg64::Rax, Reg64::Rcx),
+            Alu::Sub => e.sub_rr64(Reg64::Rax, Reg64::Rcx),
+            Alu::And => e.and_rr64(Reg64::Rax, Reg64::Rcx),
+            Alu::Or => e.or_rr64(Reg64::Rax, Reg64::Rcx),
+            Alu::Xor => e.xor_rr64(Reg64::Rax, Reg64::Rcx),
+            Alu::Mul => e.imul_rr64(Reg64::Rax, Reg64::Rcx),
+        }
+    }
+}
+
+fn emit_ir_slt(e: &mut Emit, a: ir::ValueId, b: ir::ValueId, cond: XCond) {
+    load_ir_value(e, a, Reg64::Rax);
+    load_ir_value(e, b, Reg64::Rcx);
+    emit_cmp_set(e, cond);
+}
+
+fn emit_ir_slti(e: &mut Emit, a: ir::ValueId, imm: i64, cond: XCond) {
+    load_ir_value(e, a, Reg64::Rax);
+    e.mov_ri64(Reg64::Rcx, imm as u64);
+    emit_cmp_set(e, cond);
+}
+
+fn emit_ir_shift(e: &mut Emit, a: ir::ValueId, b: ir::ValueId, op: Shift, word: bool) {
+    load_ir_value(e, a, Reg64::Rax);
+    load_ir_value(e, b, Reg64::Rcx);
+    if word {
+        e.shift_rcl32(Reg64::Rax, op);
+        e.cdqe();
+    } else {
+        e.shift_rcl64(Reg64::Rax, op);
+    }
+}
+
+fn emit_ir_shift_imm(e: &mut Emit, a: ir::ValueId, shamt: u8, op: Shift, word: bool) {
+    load_ir_value(e, a, Reg64::Rax);
+    if word {
+        e.shift_ri32(Reg64::Rax, op, shamt);
+        e.cdqe();
+    } else {
+        e.shift_ri64(Reg64::Rax, op, shamt);
+    }
+}
+
+fn ir_cond_to_x(cond: ir::Cond) -> Option<XCond> {
+    match cond {
+        ir::Cond::EQ => Some(XCond::E),
+        ir::Cond::NE => Some(XCond::Ne),
+        ir::Cond::LO => Some(XCond::B),
+        ir::Cond::HS => Some(XCond::Ae),
+        ir::Cond::LT => Some(XCond::L),
+        ir::Cond::GE => Some(XCond::Ge),
+        _ => None,
+    }
+}
+
 struct PendingLinkSite {
     disp_off: usize,
     target_pc: u64,
@@ -1080,6 +1625,35 @@ impl Emit {
         self.modrm_mem_disp32(src.low3(), base, disp);
     }
 
+    /// Emit `mov [base + disp32], src8`.
+    fn mov_mr8(&mut self, base: Reg64, disp: i32, src: Reg64) {
+        self.rex(false, src.high(), false, base.high());
+        self.bytes.push(0x88);
+        self.modrm_mem_disp32(src.low3(), base, disp);
+    }
+
+    /// Emit `mov [base + disp32], src16`.
+    fn mov_mr16(&mut self, base: Reg64, disp: i32, src: Reg64) {
+        self.bytes.push(0x66);
+        self.rex(false, src.high(), false, base.high());
+        self.bytes.push(0x89);
+        self.modrm_mem_disp32(src.low3(), base, disp);
+    }
+
+    /// Emit `mov [base + disp32], src32`.
+    fn mov_mr32(&mut self, base: Reg64, disp: i32, src: Reg64) {
+        self.rex(false, src.high(), false, base.high());
+        self.bytes.push(0x89);
+        self.modrm_mem_disp32(src.low3(), base, disp);
+    }
+
+    /// Emit `mov eax, [base + disp32]`, zero-extending into RAX.
+    fn mov_rax_m32(&mut self, base: Reg64, disp: i32) {
+        self.rex(false, false, false, base.high());
+        self.bytes.push(0x8b);
+        self.modrm_mem_disp32(Reg64::Rax.low3(), base, disp);
+    }
+
     /// Emit `mov rax, [rip + disp32]`. Returns the displacement offset.
     pub fn mov_rax_rip_disp32(&mut self, disp: i32) -> usize {
         self.bytes.extend_from_slice(&[0x48, 0x8b, 0x05]);
@@ -1106,6 +1680,10 @@ impl Emit {
     fn or_ri32(&mut self, dst: Reg64, imm: i32) { self.binop_ri32(1, true, dst, imm); }
     fn xor_ri32(&mut self, dst: Reg64, imm: i32) { self.binop_ri32(6, true, dst, imm); }
     fn add_ri32_32(&mut self, dst: Reg64, imm: i32) { self.binop_ri32(0, false, dst, imm); }
+    fn sub_ri32_32(&mut self, dst: Reg64, imm: i32) { self.binop_ri32(5, false, dst, imm); }
+    fn and_ri32_32(&mut self, dst: Reg64, imm: i32) { self.binop_ri32(4, false, dst, imm); }
+    fn or_ri32_32(&mut self, dst: Reg64, imm: i32) { self.binop_ri32(1, false, dst, imm); }
+    fn xor_ri32_32(&mut self, dst: Reg64, imm: i32) { self.binop_ri32(6, false, dst, imm); }
 
     fn add_m64_imm32(&mut self, base: Reg64, disp: i32, imm: i32) {
         self.rex(true, false, false, base.high());
@@ -1120,6 +1698,32 @@ impl Emit {
 
     fn add_rsp_imm8(&mut self, imm: u8) {
         self.bytes.extend_from_slice(&[0x48, 0x83, 0xc4, imm]);
+    }
+
+    fn sub_rsp_imm32(&mut self, imm: i32) {
+        self.bytes.extend_from_slice(&[0x48, 0x81, 0xec]);
+        self.bytes.extend_from_slice(&imm.to_le_bytes());
+    }
+
+    fn add_rsp_imm32(&mut self, imm: i32) {
+        self.bytes.extend_from_slice(&[0x48, 0x81, 0xc4]);
+        self.bytes.extend_from_slice(&imm.to_le_bytes());
+    }
+
+    fn sub_rsp_imm(&mut self, imm: i32) {
+        if let Ok(imm8) = u8::try_from(imm) {
+            self.sub_rsp_imm8(imm8);
+        } else {
+            self.sub_rsp_imm32(imm);
+        }
+    }
+
+    fn add_rsp_imm(&mut self, imm: i32) {
+        if let Ok(imm8) = u8::try_from(imm) {
+            self.add_rsp_imm8(imm8);
+        } else {
+            self.add_rsp_imm32(imm);
+        }
     }
 
     fn imul_rr64(&mut self, dst: Reg64, src: Reg64) {
@@ -1162,6 +1766,36 @@ impl Emit {
         self.bytes.extend_from_slice(&[0x48, 0x0f, 0xbf, 0xc0]);
     }
 
+    fn movzx_rax_m8(&mut self, base: Reg64, disp: i32) {
+        self.rex(true, false, false, base.high());
+        self.bytes.extend_from_slice(&[0x0f, 0xb6]);
+        self.modrm_mem_disp32(Reg64::Rax.low3(), base, disp);
+    }
+
+    fn movzx_rax_m16(&mut self, base: Reg64, disp: i32) {
+        self.rex(true, false, false, base.high());
+        self.bytes.extend_from_slice(&[0x0f, 0xb7]);
+        self.modrm_mem_disp32(Reg64::Rax.low3(), base, disp);
+    }
+
+    fn movsx_rax_m8(&mut self, base: Reg64, disp: i32) {
+        self.rex(true, false, false, base.high());
+        self.bytes.extend_from_slice(&[0x0f, 0xbe]);
+        self.modrm_mem_disp32(Reg64::Rax.low3(), base, disp);
+    }
+
+    fn movsx_rax_m16(&mut self, base: Reg64, disp: i32) {
+        self.rex(true, false, false, base.high());
+        self.bytes.extend_from_slice(&[0x0f, 0xbf]);
+        self.modrm_mem_disp32(Reg64::Rax.low3(), base, disp);
+    }
+
+    fn movsxd_rax_m32(&mut self, base: Reg64, disp: i32) {
+        self.rex(true, false, false, base.high());
+        self.bytes.push(0x63);
+        self.modrm_mem_disp32(Reg64::Rax.low3(), base, disp);
+    }
+
     fn shift_ri64(&mut self, dst: Reg64, op: Shift, imm: u8) {
         self.shift_ri(true, dst, op, imm);
     }
@@ -1184,6 +1818,13 @@ impl Emit {
 
     fn jcc_rel32(&mut self, cond: XCond) -> usize {
         self.bytes.extend_from_slice(&[0x0f, cond.opcode()]);
+        let off = self.bytes.len();
+        self.bytes.extend_from_slice(&0i32.to_le_bytes());
+        off
+    }
+
+    fn jmp_rel32(&mut self) -> usize {
+        self.bytes.push(0xe9);
         let off = self.bytes.len();
         self.bytes.extend_from_slice(&0i32.to_le_bytes());
         off
@@ -1284,8 +1925,9 @@ const fn shift_ext(op: Shift) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{compile_block, compile_block_for, BackendKind, Emit, Reg64, STOP_UNSUPPORTED};
-    use crate::ExecMem;
+    use super::{compile_block, compile_block_for, BackendKind, Emit, Reg64, STOP_NEXT_BLOCK, STOP_UNSUPPORTED};
+    use crate::{lower, ExecMem};
+    use risky_core::decode::Instr;
     use risky_core::{Cpu64, GuestMemory, Predecoded, PredecodedRegion};
     use risky_core::JIT_LINK_BUDGET;
 
@@ -1352,6 +1994,37 @@ mod tests {
         assert_eq!(cpu.xregs[10], 42);
         assert_eq!(cpu.pc, 0x1008);
         assert_eq!(cpu.instret, 2);
+    }
+
+    #[test]
+    fn compiles_ir_alu_jump_block() {
+        let body = [
+            (0x1000, Instr::Addi { rd: 10, rs1: 0, imm: 41 }, 4),
+            (0x1004, Instr::Addi { rd: 10, rs1: 10, imm: 1 }, 4),
+        ];
+        let term = lower::TerminatorSpec::Jump {
+            target_pc: 0x100c,
+            link_reg: 0,
+            link_pc: 0,
+        };
+        let mut block = lower::lower_to_ir(0x1000, 0x100c, &body, term, 3).unwrap();
+        crate::cse::run(&mut block);
+        crate::dce::run(&mut block);
+        let compiled = super::compile_ir(&block).expect("compile ir");
+        let mut mem = ExecMem::alloc(compiled.bytes.len()).unwrap();
+        mem.write(&compiled.bytes);
+        mem.finalize();
+        let f: extern "C" fn(*mut Cpu64, *mut risky_memory::ContigArena) -> u64 =
+            unsafe { mem.as_fn() };
+        let mut cpu = Cpu64::new();
+        cpu.pc = 0x1000;
+        cpu.jit_link_budget = JIT_LINK_BUDGET;
+        let mut arena = risky_memory::ContigArena::new(0, 4096);
+        let stop = f(&raw mut cpu, &raw mut arena);
+        assert_eq!(stop, STOP_NEXT_BLOCK);
+        assert_eq!(cpu.xregs[10], 42);
+        assert_eq!(cpu.pc, 0x100c);
+        assert_eq!(cpu.instret, 3);
     }
 
     #[test]

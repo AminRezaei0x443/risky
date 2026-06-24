@@ -194,8 +194,7 @@ fn remap_op(op: IrOp, remap: &[Option<ValueId>]) -> IrOp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aarch64::Cond;
-    use crate::ir::{IrOp, Terminator, ValueId};
+    use crate::ir::{Cond, IrOp, Terminator, ValueId};
 
     fn empty_block() -> Block {
         Block {

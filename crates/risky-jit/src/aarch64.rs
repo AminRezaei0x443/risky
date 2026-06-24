@@ -20,31 +20,7 @@ pub const XZR: Reg = Reg(31);
 pub const SP: Reg = Reg(31);
 pub const LR: Reg = Reg(30);
 
-/// Branch condition codes (subset).
-#[derive(Copy, Clone, Debug)]
-#[repr(u32)]
-pub enum Cond {
-    EQ = 0b0000,
-    NE = 0b0001,
-    /// HS = unsigned greater-than-or-equal (a.k.a. CS).
-    HS = 0b0010,
-    /// LO = unsigned less-than (a.k.a. CC).
-    LO = 0b0011,
-    /// HI = unsigned greater-than.
-    HI = 0b1000,
-    /// LS = unsigned less-than-or-equal.
-    LS = 0b1001,
-    MI = 0b0100,
-    PL = 0b0101,
-    /// VS = overflow / NaN-unordered. After `FCMP`, set iff either
-    /// operand was NaN (the IEEE 754 "unordered" relation).
-    VS = 0b0110,
-    GE = 0b1010,
-    LT = 0b1011,
-    GT = 0b1100,
-    LE = 0b1101,
-    AL = 0b1110,
-}
+pub use crate::ir::Cond;
 
 #[derive(Default, Debug)]
 pub struct Emit {
