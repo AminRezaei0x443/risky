@@ -371,6 +371,22 @@ Notes:
 
 ## M11.6 — CI + bench signoff
 
+> **Correction (2026-06-24).** The warm-cache "signoff" originally recorded
+> here was measured against a benchmark that kept the producer `Module`
+> alive across the loop, so it timed in-process weak-registry reuse, not an
+> on-disk reload — `JitBlockCache::from_ondisk` returns the already-rehydrated
+> cache from the process-local registry and never calls `disk.load()` while an
+> equivalent module is alive. The benchmark has been corrected (the
+> `jit.ondisk_warm` case split into `jit.ondisk_reload` + `jit.inproc_reuse`,
+> plus a new `cold_start` group that reads fresh ELF bytes each iteration) and
+> all cache numbers re-measured. **Corrected conclusion: the `≤ 1.5 ms`
+> cold-start target is NOT met — a true cold start with the cache is ~4.8 ms,
+> which is *slower* than recompiling from scratch (~2.7 ms), because the
+> per-load SHA-256 over the 1 MiB module dominates.** A separately discovered
+> release-mode JIT `SIGSEGV` (see *Correctness* below) additionally falsifies
+> the "conformance all green" criterion. See the corrected *Benchmark* and
+> *Correctness* sections.
+
 Landed:
 
 - GitHub Actions workflow at `.github/workflows/ci.yml` with a native-JIT
@@ -389,23 +405,44 @@ Landed:
   pending-link registry churn used for live incremental compilation.
 - OnDisk warm reload now uses a process-local weak cache registry so
   equivalent live modules can share an already rehydrated native-code cache
-  instead of repeatedly decoding the cache file.
+  instead of repeatedly decoding the cache file. **This is an in-process
+  optimization only**: it helps the many-live-instances case but does nothing
+  for a fresh process, where the registry starts empty and the `.rjc` file
+  must still be read, decoded, and rehydrated.
 - OnDisk cache keys still use SHA-256 over the full module bytes, but
   repeated loads first consult a weak byte-slice hash memo. A cached SHA is
   reused only after exact byte equality against a still-live module image.
+  **A true cold start (fresh process, or no byte-equal `Arc` alive) re-pays
+  the full SHA-256** — which the corrected benchmark below shows is the
+  dominant cold-start cost.
 - The one-shot benchmark now passes the already-read ELF bytes as
   `Arc<[u8]>` for all variants, avoiding a 1 MiB `Vec` clone that was not
   part of parse/load/run behavior.
 
-Still external / skipped:
+Still external / skipped / NOT met:
 
 - The CI workflow has been added but cannot be proven green until it runs
   on GitHub-hosted Linux x86_64, Linux AArch64, and macOS AArch64 runners.
+  Note CI runs tests in **debug only** (`cargo test`, never `--release`) and
+  builds **no** RV64 fixtures, so the focused runtime tests (`jit_e2e`,
+  `call_api`, most of `tracer`/`sparse_runtime`, and the differential corpus)
+  silently skip in CI — they `eprintln!("skip")` when their fixtures are
+  absent. CI therefore does not run conformance and would not catch the
+  release-mode crash below.
+- **The `≤ 1.5 ms` warm-cache cold-start target is NOT met.** A true cold
+  start with the on-disk cache is ~4.8 ms (corrected *Benchmark* below).
+- **Conformance "all green" is NOT met.** The differential JIT suite
+  `SIGSEGV`s in release on this host (see *Correctness*), and the conformance
+  suite (`upstream_riscv_tests.rs`) only runs `Engine::{Ref, Fast}` — the JIT
+  is never exercised by the conformance corpus, only by the differential diff.
 - Cross-host long-bench ratio checks still need comparable GitHub-hosted
-  macOS/AArch64 data. The local run below establishes the Linux x86_64 side.
+  macOS/AArch64 data; the 20-30% cross-host ratio criterion is unverified.
+  The local run below establishes the Linux x86_64 side only.
 - SparsePages `.jit.sparse` is not emitted by the `elfs` Criterion harness
   on x86_64; SparsePages x86_64 JIT correctness is covered by focused
-  runtime tests instead.
+  `risky-jit` unit tests. (The `sparse_runtime` "4 passed with x86_64
+  SparsePages JIT enabled" line overstated this: those 4 x86_64 tests run
+  ref/fast — the `run_jit`-on-SparsePages tests are aarch64-gated.)
 
 ### Verification
 
@@ -433,24 +470,61 @@ Result:
 - Existing warnings remain: function-item-to-integer casts in
   `risky-jit/src/helpers.rs`.
 
-### Benchmark
+### Benchmark — corrected (2026-06-24)
 
-Warm-cache command:
+Command (re-measured on this Linux x86_64 host):
 
 ```text
-cargo bench -p risky-runtime --bench elfs -- one_shot/musl_hello_world --sample-size 10
+cargo bench -p risky-runtime --bench elfs -- '(one_shot|cold_start)' --sample-size 20
 ```
 
-Focused warm-cache result:
+One-shot, shared `Arc<[u8]>` bytes. Parse is re-done each iteration but the
+byte image stays alive, so the SHA-256 module hash is memoized away — these
+rows isolate **execution + cache cost**, not the hash:
 
-| Benchmark | Time |
-| --- | ---: |
-| `one_shot/musl_hello_world.ref` | `[593.84 µs 608.48 µs 619.18 µs]` |
-| `one_shot/musl_hello_world.fast` | `[598.53 µs 611.47 µs 624.74 µs]` |
-| `one_shot/musl_hello_world.jit` | `[2.1379 ms 2.1775 ms 2.2083 ms]` |
-| `one_shot/musl_hello_world.jit.ondisk_warm` | `[588.87 µs 602.37 µs 615.06 µs]` |
+| Benchmark | Time `[lo med hi]` | Measures |
+| --- | ---: | --- |
+| `one_shot/…ref` | `[555.6 µs 558.8 µs 562.6 µs]` | reference interpreter |
+| `one_shot/…fast` | `[606.2 µs 663.9 µs 745.1 µs]` | fast interpreter |
+| `one_shot/…jit` | `[1.985 ms 2.003 ms 2.028 ms]` | cold JIT, recompile each iter |
+| `one_shot/…jit.ondisk_reload` | `[1.312 ms 1.429 ms 1.581 ms]` | **real** `.rjc` read + decode + rehydrate (producer dropped; hash memoized) |
+| `one_shot/…jit.inproc_reuse` | `[641.3 µs 661.7 µs 674.5 µs]` | process-local registry hit, no disk — this is what the old `ondisk_warm` actually measured |
 
-Full local sweep, mean times:
+Cold start, fresh ELF read each iteration (models an ephemeral plugin spawn:
+pays file read + SHA-256 + parse + cache decode / recompile, nothing warm
+in-process). This is the number the `≤ 1.5 ms` target should be judged
+against:
+
+| Benchmark | Time `[lo med hi]` | Measures |
+| --- | ---: | --- |
+| `cold_start/musl_hello.nocache.jit` | `[2.727 ms 2.752 ms 2.782 ms]` | recompile every hot block |
+| `cold_start/musl_hello.ondisk.jit` | `[4.778 ms 4.803 ms 4.832 ms]` | read + hash + on-disk reload |
+
+Corrected signoff conclusions:
+
+- **The `≤ 1.5 ms` warm-cache cold-start target is NOT met.** A true cold
+  start with the on-disk cache is **~4.80 ms** — above the 1.5 ms target and
+  above the ~2.7 ms recompile baseline it was meant to beat.
+- **The OnDisk cache is currently net-negative for cold start.** Reloading
+  from disk (`4.80 ms`) is *slower* than recompiling from scratch
+  (`2.75 ms`). The dominant cost is the SHA-256 over the full 1 MiB module,
+  paid on every cold load to key the cache file; decode + rehydration adds
+  the rest. For this small workload, hashing + decoding costs more than
+  re-JITting the handful of hot blocks.
+- The cache *does* help once the module's byte image is already resident in
+  the process (hash memoized): `ondisk_reload` 1.43 ms < cold compile
+  2.00 ms. The pinned-sibling fast path (`inproc_reuse`, ~662 µs) is genuinely
+  fast — but that is the **many-live-instances** scenario, not cold start, and
+  is exactly what the old `ondisk_warm` number measured.
+- Net: as built, the OnDisk cache accelerates warm-process re-instantiation
+  but regresses the ephemeral serverless cold start it was designed for. To
+  meet the target the per-load SHA-256 must be removed (e.g. a precomputed
+  key in the `.risky` format, M14) or the decode path made cheaper than
+  recompilation.
+
+Full local sweep, mean times (prior local run; these long-bench ContigArena
+numbers are unaffected by the cache correction and were re-audit-confirmed as
+real JIT speedups over the fast interpreter):
 
 | Benchmark | Ref | Fast | JIT | Sparse ref | Sparse fast | JIT / fast |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -467,21 +541,42 @@ Other local means:
 
 | Benchmark | Mean |
 | --- | ---: |
-| `one_shot/musl_hello_world.ref` | `611.78 µs` |
-| `one_shot/musl_hello_world.fast` | `616.43 µs` |
-| `one_shot/musl_hello_world.jit` | `2.182 ms` |
-| `one_shot/musl_hello_world.jit.ondisk_warm` | `744.59 µs` |
 | `instance/hello_run_only.ref` | `14.35 µs` |
 | `instance/hello_run_only.fast` | `14.16 µs` |
 | `module/musl_hello.load` | `1.165 ms` |
 | `module/arith.instantiate_only` | `13.53 µs` |
 | `module/arith.instantiate_from_snapshot` | `33.686 ms` |
 
+(The prior `one_shot/musl_hello_world.*` means are superseded by the
+corrected, re-measured tables above; the old `ondisk_warm` variant no longer
+exists — it was split into `ondisk_reload` + `inproc_reuse`.)
+
 Notes:
 
-- Local warm-cache `musl_hello` signoff is now below the `≤ 1.5 ms` target
-  in both the focused run and the full local sweep.
 - Local Linux x86_64 long workloads show ContigArena JIT speedups over the
   fast interpreter. Cross-host ratio signoff remains external until the
   GitHub-hosted matrix produces comparable AArch64/macOS data.
 - CI signoff remains external until the GitHub-hosted matrix runs.
+
+### Correctness — release-mode JIT crash (open, blocks "all green")
+
+The native-JIT differential suite passes in debug but **crashes in release**
+on this Linux x86_64 host, reproduced on a clean checkout of this commit:
+
+```text
+cargo test -p risky-runtime --test differential            # 8 passed
+cargo test -p risky-runtime --test differential --release   # diff_rv64ui -> SIGSEGV
+```
+
+`diff_rv64ua/uc/ud/uf` and `diff_musl_hello` pass, then `diff_rv64ui` aborts
+with `signal: 11 (SIGSEGV: invalid memory reference)` (a minimal reproducer
+surfaces `free(): invalid pointer` on JIT teardown). This is a memory-safety
+bug in the x86_64 JIT that only manifests under release optimization. It must
+be fixed before any "conformance green" claim, and two gaps mean nothing
+currently catches it:
+
+- The upstream conformance suite (`tests/upstream_riscv_tests.rs`) runs only
+  `Engine::{Ref, Fast}` — never the JIT. JIT correctness is checked solely by
+  the differential diff, not an independent conformance pass.
+- CI runs `cargo test` in **debug**, never `--release`, so the crash would
+  not surface in CI even once the matrix is green.

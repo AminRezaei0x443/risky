@@ -186,6 +186,12 @@ fn bench_musl_hello(c: &mut Criterion) {
             black_box(rt.run_jit());
         });
     });
+    // OnDisk cache: two *distinct* scenarios, measured separately so neither
+    // number can hide behind the other. The shared `bytes` Arc is alive for the
+    // whole group, so the SHA-256 module hash is memoized away here — both
+    // numbers below isolate the *cache* cost (disk decode/rehydrate vs
+    // in-process reuse), not the hash. The full fresh-process cost, which
+    // re-pays the hash and the ELF read, is measured by `bench_cold_start`.
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     {
         let cache_dir = std::env::temp_dir().join(format!(
@@ -194,13 +200,27 @@ fn bench_musl_hello(c: &mut Criterion) {
         ));
         let _ = std::fs::remove_dir_all(&cache_dir);
         let cache_cfg = ModuleConfig::new().with_ondisk_cache_dir(&cache_dir);
-        let warm_module = Module::from_elf(Arc::clone(&bytes), &cache_cfg).unwrap();
-        let mut rt = Runtime::instantiate(&warm_module, RuntimeConfig::default()).unwrap();
-        rt.syscalls.passthrough_io = false;
-        black_box(rt.run_jit());
 
-        g.bench_function("musl_hello_world.jit.ondisk_warm", |b| {
-            black_box(&warm_module);
+        // Populate the .rjc file once, then drop BOTH the producer module and
+        // its runtime so the process-local JIT-cache registry holds no live
+        // entry. The scope matters: `Runtime` keeps its own `Arc` clone of the
+        // cache (runtime.rs `jit_cache: module.jit_cache.clone()`), so dropping
+        // only the module would leave the cache alive and the reload bench below
+        // would silently reuse it in-process and never touch disk — the exact
+        // M11.5/M11.6 trap this correction exists to close.
+        {
+            let producer = Module::from_elf(Arc::clone(&bytes), &cache_cfg).unwrap();
+            let mut rt = Runtime::instantiate(&producer, RuntimeConfig::default()).unwrap();
+            rt.syscalls.passthrough_io = false;
+            black_box(rt.run_jit());
+        }
+
+        // (1) TRUE on-disk reload. Nothing is pinned, and each iteration's
+        // `module` (and its runtime) drop at the end of the closure, so every
+        // iteration re-reads the .rjc file, decodes it, maps a fresh ExecMem,
+        // rehydrates blocks, and patches links. This is the cross-process /
+        // cold-JIT-cache cost the OnDisk cache exists to amortize.
+        g.bench_function("musl_hello_world.jit.ondisk_reload", |b| {
             b.iter(|| {
                 let module = Module::from_elf(black_box(Arc::clone(&bytes)), &cache_cfg).unwrap();
                 let mut rt = Runtime::instantiate(&module, RuntimeConfig::default()).unwrap();
@@ -208,10 +228,94 @@ fn bench_musl_hello(c: &mut Criterion) {
                 black_box(rt.run_jit());
             });
         });
+
+        // (2) In-process cache reuse. A sibling Module of the same bytes is kept
+        // alive, so `from_elf` finds the already-rehydrated native code in the
+        // process-local registry and skips the disk read entirely. This is the
+        // many-live-instances scenario, NOT cold start — kept as its own label
+        // so the two are never conflated again.
+        let pinned = Module::from_elf(Arc::clone(&bytes), &cache_cfg).unwrap();
+        g.bench_function("musl_hello_world.jit.inproc_reuse", |b| {
+            black_box(&pinned);
+            b.iter(|| {
+                let module = Module::from_elf(black_box(Arc::clone(&bytes)), &cache_cfg).unwrap();
+                let mut rt = Runtime::instantiate(&module, RuntimeConfig::default()).unwrap();
+                rt.syscalls.passthrough_io = false;
+                black_box(rt.run_jit());
+            });
+        });
+        drop(pinned);
+
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
     g.finish();
 }
+
+/// Cold-start proxy: model an ephemeral plugin spawn where *nothing* is warm
+/// in-process. Each iteration reads the ELF afresh and drops everything at the
+/// end, so the full per-spawn cost is measured — file read, SHA-256 module
+/// hash, parse/predecode, JIT cache decode+rehydrate (or full recompile),
+/// instantiate, and run. This is the closest in-process proxy to the
+/// cross-process cold start the OnDisk cache exists to speed up, and the number
+/// the `<= 1.5 ms` cold-start target should be judged against. (A genuinely
+/// separate process additionally pays exec + dynamic-link overhead on top.)
+///
+/// The two variants answer the question the old warm-cache benchmark obscured:
+/// does the OnDisk cache actually make cold start *faster* than recompiling?
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn bench_cold_start(c: &mut Criterion) {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../elfs/musl_hello/musl_hello");
+    if !path.exists() {
+        eprintln!("skip: {path:?} not built");
+        return;
+    }
+    let mut g = c.benchmark_group("cold_start");
+
+    // (a) No cache: every spawn recompiles every hot block from scratch.
+    g.bench_function("musl_hello.nocache.jit", |b| {
+        b.iter(|| {
+            let bytes: Arc<[u8]> = std::fs::read(&path).expect("read").into();
+            let module = Module::from_elf(black_box(bytes), &ModuleConfig::new()).unwrap();
+            let mut rt = Runtime::instantiate(&module, RuntimeConfig::default()).unwrap();
+            rt.syscalls.passthrough_io = false;
+            black_box(rt.run_jit());
+        });
+    });
+
+    // (b) Warm on-disk cache, cold process. The .rjc file exists, but the
+    // in-process registry and SHA memo are cold every iteration (fresh bytes,
+    // everything dropped each iter), so this pays the real reload cost a fresh
+    // process would. Compare against (a) to see whether the cache helps at all.
+    let cache_dir = std::env::temp_dir().join(format!(
+        "risky-criterion-coldstart-cache-{}-musl-hello",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    let cache_cfg = ModuleConfig::new().with_ondisk_cache_dir(&cache_dir);
+    {
+        let bytes: Arc<[u8]> = std::fs::read(&path).expect("read").into();
+        let producer = Module::from_elf(bytes, &cache_cfg).unwrap();
+        let mut rt = Runtime::instantiate(&producer, RuntimeConfig::default()).unwrap();
+        rt.syscalls.passthrough_io = false;
+        black_box(rt.run_jit());
+    } // producer + runtime dropped: the in-process registry no longer holds it.
+    g.bench_function("musl_hello.ondisk.jit", |b| {
+        b.iter(|| {
+            let bytes: Arc<[u8]> = std::fs::read(&path).expect("read").into();
+            let module = Module::from_elf(black_box(bytes), &cache_cfg).unwrap();
+            let mut rt = Runtime::instantiate(&module, RuntimeConfig::default()).unwrap();
+            rt.syscalls.passthrough_io = false;
+            black_box(rt.run_jit());
+        });
+    });
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    g.finish();
+}
+
+/// Non-JIT hosts have no `run_jit`; the cold-start cache comparison is
+/// JIT-only, so it is a no-op there (kept registered for a uniform harness).
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+fn bench_cold_start(_c: &mut Criterion) {}
 
 /// Hello-world but skip parsing — measure pure instantiate + run.
 fn bench_hello_run_only(c: &mut Criterion) {
@@ -293,6 +397,7 @@ criterion_group!(
     bench_string_scan,
     bench_write_throughput,
     bench_musl_hello,
+    bench_cold_start,
     bench_hello_run_only,
     bench_module_load,
     bench_instantiate_many,
