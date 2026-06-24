@@ -79,19 +79,21 @@ impl ExecMem {
             #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
 
-            libc::mmap(
-                ptr::null_mut(),
-                rounded,
-                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-                flags,
-                -1,
-                0,
-            )
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let prot = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            let prot = libc::PROT_READ | libc::PROT_WRITE;
+
+            libc::mmap(ptr::null_mut(), rounded, prot, flags, -1, 0)
         };
         if ptr == libc::MAP_FAILED {
             return Err(ExecError::Mmap(io::Error::last_os_error()));
         }
-        Ok(Self { ptr: ptr.cast::<u8>(), size: rounded, written: 0 })
+        Ok(Self {
+            ptr: ptr.cast::<u8>(),
+            size: rounded,
+            written: 0,
+        })
     }
 
     /// Append `bytes` to the buffer. On macOS-aarch64 this transparently
@@ -102,11 +104,7 @@ impl ExecMem {
             // SAFETY: bounds checked above; both pointers are valid for
             // the duration of the copy.
             unsafe {
-                ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    self.ptr.add(self.written),
-                    bytes.len(),
-                );
+                ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(self.written), bytes.len());
             }
         });
         self.written += bytes.len();
@@ -116,7 +114,7 @@ impl ExecMem {
     /// after the last `write` and before any execution.
     pub fn finalize(&mut self) {
         // On macOS we toggle write-protect ON (= executable).
-        // On Linux we mprotect to RX.
+        // Elsewhere we mprotect to RX.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             unsafe {
@@ -124,14 +122,10 @@ impl ExecMem {
                 sys_icache_invalidate(self.ptr.cast(), self.written);
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
             unsafe {
-                let _ = libc::mprotect(
-                    self.ptr.cast(),
-                    self.size,
-                    libc::PROT_READ | libc::PROT_EXEC,
-                );
+                mprotect_or_panic(self.ptr, self.size, libc::PROT_READ | libc::PROT_EXEC);
                 #[cfg(target_arch = "aarch64")]
                 aarch64_icache_invalidate(self.ptr, self.written);
             }
@@ -159,9 +153,11 @@ impl ExecMem {
 
     /// Patch an 8-byte word inside a finalized executable mapping —
     /// used by block linking to update pool entries that the JIT
-    /// reads via `LDR Xt, [PC, #off]`. The toggle to writable mode
-    /// is per-thread on Apple Silicon (`pthread_jit_write_protect_np`);
-    /// on Linux the mapping is RWX so no toggle is needed.
+    /// reads from a literal pool. The toggle to writable mode is
+    /// per-thread on Apple Silicon (`pthread_jit_write_protect_np`);
+    /// on Linux and other Unix targets this temporarily flips the
+    /// mapping from RX to RW and back to RX with `mprotect`, preserving
+    /// W^X.
     ///
     /// # Safety
     /// Caller must ensure:
@@ -179,9 +175,17 @@ impl ExecMem {
         // and within bounds; the underlying mapping is page-aligned so
         // ptr + off satisfies u64 alignment.
         let dst = unsafe { self.ptr.add(off) }.cast::<u64>();
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        unsafe {
+            mprotect_or_panic(self.ptr, self.size, libc::PROT_READ | libc::PROT_WRITE);
+        }
         with_writable(|| unsafe {
             ptr::write_volatile(dst, value);
         });
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        unsafe {
+            mprotect_or_panic(self.ptr, self.size, libc::PROT_READ | libc::PROT_EXEC);
+        }
         // Data-sync barrier so the new value is observable before any
         // subsequent LDR completes. Pool entries are data, fetched by
         // a normal load — no instruction-cache flush needed.
@@ -222,6 +226,13 @@ impl Drop for ExecMem {
 fn page_size() -> usize {
     // SAFETY: sysconf is safe to call.
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+unsafe fn mprotect_or_panic(ptr: *mut u8, size: usize, prot: i32) {
+    // SAFETY: callers pass an mmap-owned page-aligned range from ExecMem.
+    let rc = unsafe { libc::mprotect(ptr.cast(), size, prot) };
+    assert_eq!(rc, 0, "mprotect failed: {}", io::Error::last_os_error());
 }
 
 /// Run `f` with the current thread in write-mode. On macOS-aarch64 we
@@ -310,5 +321,51 @@ mod tests {
         mem.finalize();
         let f: extern "C" fn() -> u64 = unsafe { mem.as_fn() };
         assert_eq!(f(), 0x1234);
+    }
+
+    /// x86_64 System V: first integer arg arrives in RDI, return value
+    /// leaves in RAX. Emit `mov rax, rdi; ret`.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_64_alloc_write_finalize_call_identity() {
+        let mut mem = ExecMem::alloc(64).unwrap();
+        mem.write(&[0x48, 0x89, 0xf8]); // mov rax, rdi
+        mem.write(&[0xc3]); // ret
+        mem.finalize();
+        let f: extern "C" fn(u64) -> u64 = unsafe { mem.as_fn() };
+        assert_eq!(f(42), 42);
+    }
+
+    /// Function that returns 0x1234 via `mov rax, imm64; ret`.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_64_return_constant_via_mov_imm64() {
+        let mut mem = ExecMem::alloc(64).unwrap();
+        mem.write(&[0x48, 0xb8]); // mov rax, imm64
+        mem.write(&0x1234u64.to_le_bytes());
+        mem.write(&[0xc3]); // ret
+        mem.finalize();
+        let f: extern "C" fn() -> u64 = unsafe { mem.as_fn() };
+        assert_eq!(f(), 0x1234);
+    }
+
+    /// Patch a finalized RX mapping, then execute code that loads the
+    /// patched literal via RIP-relative addressing:
+    /// `mov rax, [rip + 1]; ret; .quad value`.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_64_patch_u64_preserves_executable_mapping() {
+        let mut mem = ExecMem::alloc(64).unwrap();
+        mem.write(&[0x48, 0x8b, 0x05]); // mov rax, qword ptr [rip + disp32]
+        mem.write(&1i32.to_le_bytes()); // pool at offset 8, next RIP is 7
+        mem.write(&[0xc3]); // ret
+        mem.write(&0u64.to_le_bytes());
+        mem.finalize();
+        // SAFETY: offset 8 is the aligned literal pool written above.
+        unsafe {
+            mem.patch_u64(8, 0xfeed_face_cafe_beefu64);
+        }
+        let f: extern "C" fn() -> u64 = unsafe { mem.as_fn() };
+        assert_eq!(f(), 0xfeed_face_cafe_beefu64);
     }
 }

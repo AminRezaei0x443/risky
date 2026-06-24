@@ -90,6 +90,27 @@ an on-disk cache.
   aarch64, Linux x86_64. All three run full conformance + bench
   sanity pass.
 
+**Planned subphases:**
+
+- **M11.1 — Backend scaffold.** Add `risky-jit/src/x86_64.rs`,
+  host-arch backend selection, x86_64 executable-memory / W^X
+  plumbing, and tiny smoke blocks that prove emitted code can run.
+- **M11.2 — Integer baseline JIT.** Bring up prologue/epilogue,
+  register mapping, ALU/control-flow/JAL/JALR, block linking, and
+  differential tests for the integer subset.
+- **M11.3 — Memory + helper parity.** Port the ContigArena fast
+  path, SparsePages path, load/store helpers, and AMO/FP/CSR helper
+  dispatch so RV64GC conformance can run on x86_64.
+- **M11.4 — IR / optimizer parity.** Make `compile_ir` lower to
+  x86_64, then validate optimized blocks/traces against AArch64
+  behavior through the differential runner.
+- **M11.5 — OnDisk cache.** Ship the versioned persistent cache
+  format, keyed by module hash + JIT version + host arch; support
+  mmap reload and document invalidation rules.
+- **M11.6 — CI + bench signoff.** Add the Linux x86_64 CI leg,
+  cross-arch conformance matrix, warm-cache `musl_hello` check, and
+  long-bench sanity comparisons.
+
 **Success criteria:**
 
 - 109/109 upstream conformance × 3 engines × 2 arches = all
