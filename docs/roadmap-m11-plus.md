@@ -101,8 +101,8 @@ after M10 ISA coverage took priority over multi-arch/cache work.
 | M11.2 — Integer baseline JIT | Done | Prologue/epilogue, register mapping, ALU/control-flow/JAL/JALR, block linking, and integer differential tests. | SparsePages and helper-heavy RV64GC ops intentionally stayed on fallback/runtime paths until M11.3. |
 | M11.3 — Memory + helper parity | Done | x86_64 helper-call path for ContigArena and SparsePages load/store, AMO, FP, CSR, WFI, MRET, and SRET dispatch. | ContigArena region-cache inline load/store fast path deferred because correctness parity and SparsePages enablement were the gating risk. |
 | M11.4 — ContigArena inline path + IR / optimizer parity | Done | x86_64 region-cache inline load/store fast path plus a conservative stack-slot `compile_ir` backend for ALU/control-flow optimized blocks. | Full optimizer/perf parity still needs x86_64 register-allocation tuning and broader IR op coverage; unsupported IR shapes fall back to the direct emitter. |
-| M11.5 — OnDisk cache | Pending | Ship a versioned persistent cache keyed by module hash + JIT version + host arch, with mmap reload and documented invalidation rules. | Not started; follows the now-stable M11.4 x86_64 compiled-block format. |
-| M11.6 — CI + bench signoff | Pending | Add Linux x86_64 CI, cross-arch conformance, warm-cache `musl_hello`, and long-bench sanity comparisons. | Cannot sign off until M11.4 and M11.5 land; long bench fixtures must exist on the CI/bench host. |
+| M11.5 — OnDisk cache | Done | Versioned persistent cache keyed by module hash + JIT version + host arch + host OS + cache ABI, with reload into executable mappings and documented invalidation rules. | SparsePages private JIT caches remain intentionally non-persistent until the cache key is split by memory backend. Warm-cache performance target is not met yet and remains M11.6 signoff work. |
+| M11.6 — CI + bench signoff | Pending | Add Linux x86_64 CI, cross-arch conformance, warm-cache `musl_hello`, and long-bench sanity comparisons. | Warm-cache `musl_hello` is currently `[6.2812 ms 6.3482 ms 6.3999 ms]`, above the ≤ 1.5 ms target; long bench fixtures are also absent in the current workspace. |
 
 **Subphase details:**
 
@@ -125,12 +125,21 @@ after M10 ISA coverage took priority over multi-arch/cache work.
   optimized blocks. Unsupported memory-heavy or complex IR shapes fall
   back to the direct emitter; x86_64-specific regalloc and broader IR
   coverage remain follow-up performance work.
-- **M11.5 — OnDisk cache.** Ship the versioned persistent cache
-  format, keyed by module hash + JIT version + host arch; support
-  mmap reload and document invalidation rules.
+- **M11.5 — OnDisk cache (done; perf signoff deferred).** Ship the
+  versioned persistent cache format, keyed by module hash + JIT version
+  + host arch + host OS + cache ABI. Reload cached blocks into executable
+  mappings during `Module::from_elf`; treat missing, corrupt, stale, or
+  mismatched files as cache misses. The persisted payload is normalized
+  so block-link pool entries are re-materialized with the current
+  process's `jit_exit_to_runtime` address. SparsePages private JIT
+  caches are deliberately not persisted in this slice because the
+  runtime still uses a separate backend-specific cache there. The cache
+  path avoids recompilation on warm reload, but the `musl_hello`
+  warm-cache benchmark is still above target and carries into M11.6.
 - **M11.6 — CI + bench signoff.** Add the Linux x86_64 CI leg,
   cross-arch conformance matrix, warm-cache `musl_hello` check, and
-  long-bench sanity comparisons.
+  long-bench sanity comparisons. This is the remaining signoff phase,
+  not a new backend feature slice.
 
 **Success criteria:**
 

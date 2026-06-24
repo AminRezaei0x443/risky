@@ -182,6 +182,29 @@ fn bench_musl_hello(c: &mut Criterion) {
             black_box(rt.run_jit());
         });
     });
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        let cache_dir = std::env::temp_dir().join(format!(
+            "risky-criterion-ondisk-cache-{}-musl-hello",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let cache_cfg = ModuleConfig::new().with_ondisk_cache_dir(&cache_dir);
+        let warm_module = Module::from_elf(bytes.clone(), &cache_cfg).unwrap();
+        let mut rt = Runtime::instantiate(&warm_module, RuntimeConfig::default()).unwrap();
+        rt.syscalls.passthrough_io = false;
+        black_box(rt.run_jit());
+
+        g.bench_function("musl_hello_world.jit.ondisk_warm", |b| {
+            b.iter(|| {
+                let module = Module::from_elf(black_box(bytes.clone()), &cache_cfg).unwrap();
+                let mut rt = Runtime::instantiate(&module, RuntimeConfig::default()).unwrap();
+                rt.syscalls.passthrough_io = false;
+                black_box(rt.run_jit());
+            });
+        });
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
     g.finish();
 }
 

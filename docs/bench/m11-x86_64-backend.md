@@ -277,3 +277,94 @@ Notes:
   one-shot result. Parse/JIT compile/syscall costs dominate, and the
   conservative stack-slot IR route intentionally falls back on memory-heavy
   blocks.
+
+## M11.5 — OnDisk cache
+
+Landed:
+
+- `ModuleConfig::with_ondisk_cache_dir`, enabling a persistent native-code
+  cache per parsed `Module`.
+- Versioned `.rjc` cache files keyed by module SHA-256, cache format
+  version, JIT cache ABI, host architecture, host OS, and JIT version
+  string.
+- Best-effort load/store behavior: missing, corrupt, stale, or mismatched
+  cache files are treated as misses; write failures do not affect the
+  in-memory JIT cache.
+- Normalized persisted block bytes: process-local block-link pool entries
+  are stored as zero and materialized with the current
+  `jit_exit_to_runtime` address on reload.
+- Reload into executable memory during `Module::from_elf`; cached blocks
+  share one `ExecMem` mapping per loaded cache file and then go through the
+  existing block-link patch registry.
+- Focused integration coverage for reload, corrupt-file miss behavior, and
+  zero fresh compile events on a warm cache hit.
+- Criterion coverage for `musl_hello_world.jit.ondisk_warm`.
+
+Deferred:
+
+- SparsePages private JIT caches are not persisted yet. The runtime still
+  uses a backend-specific private cache for SparsePages, so persistence
+  needs a backend-aware cache key before it is safe.
+- Warm-cache performance signoff remains M11.6 work. The functional cache
+  hits, but eager decode/rehydration is still slower than cold JIT on the
+  current `musl_hello` one-shot benchmark.
+
+### Verification
+
+Commands:
+
+```text
+cargo test -p risky-runtime --test ondisk_cache -- --nocapture
+cargo test -p risky-jit
+cargo test -p risky-runtime --test jit_e2e --test differential --test sparse_runtime --test tracer --test call_api --test ondisk_cache
+cargo test -p risky-runtime --tests --no-run
+cargo bench -p risky-runtime --bench elfs --no-run
+```
+
+Result:
+
+- `ondisk_cache`: 2 passed. The warm-cache reload test verifies a fresh
+  `Module::from_elf` preloads cached blocks and a tracer observes zero
+  new `on_block_compile` events on the second run.
+- `risky-jit`: 36 unit tests passed; doctest compile passed.
+- Focused runtime tests passed on x86_64:
+  - `call_api`: 6 passed.
+  - `differential`: 8 passed, including RV64UI/UM/UA/UF/UD/UC and
+    `musl_hello` JIT-vs-reference comparison.
+  - `jit_e2e`: 4 passed.
+  - `ondisk_cache`: 2 passed.
+  - `sparse_runtime`: 4 passed.
+  - `tracer`: 4 passed.
+- Full runtime integration tests compiled via `--tests --no-run`.
+- The `elfs` Criterion benchmark binary compiled with the new warm-cache
+  case.
+- Existing warnings remain: function-item-to-integer casts in
+  `risky-jit/src/helpers.rs`.
+
+### Benchmark
+
+Command:
+
+```text
+cargo bench -p risky-runtime --bench elfs -- one_shot/musl_hello_world --sample-size 10
+```
+
+Result:
+
+| Benchmark | Time |
+| --- | ---: |
+| `one_shot/musl_hello_world.ref` | `[1.4495 ms 1.4629 ms 1.4822 ms]` |
+| `one_shot/musl_hello_world.fast` | `[1.4564 ms 1.5866 ms 1.7889 ms]` |
+| `one_shot/musl_hello_world.jit` | `[3.0489 ms 3.1002 ms 3.1558 ms]` |
+| `one_shot/musl_hello_world.jit.ondisk_warm` | `[6.2812 ms 6.3482 ms 6.3999 ms]` |
+
+Notes:
+
+- The long-running RV64 bench fixtures under `elfs/bench/target/...` were
+  still absent, so Criterion skipped them and measured the available
+  `musl_hello` one-shot path.
+- The warm-cache result proves the cache path is not yet a performance
+  signoff: it avoids recompilation, but `Module::from_elf` still pays
+  eager cache-file read, decode, block rehydration, and link patching costs.
+  M11.6 must either reduce that cost or explicitly defer the
+  `≤ 1.5 ms` warm-cache target.

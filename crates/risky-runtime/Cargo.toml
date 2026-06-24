@@ -25,6 +25,7 @@ risky-elf.workspace = true
 risky-syscall.workspace = true
 risky-jit.workspace = true
 thiserror.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

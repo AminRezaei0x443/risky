@@ -4,6 +4,7 @@
 use risky_core::{Predecoded, PredecodedRegion};
 use risky_elf::Elf64;
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -12,13 +13,28 @@ use thiserror::Error;
 pub struct ModuleConfig {
     /// 4 KiB on RISC-V psABI.
     pub page_size: u64,
+    /// Optional persistent native-code cache directory. When set on a
+    /// native-JIT host, compiled ContigArena blocks are saved under a
+    /// versioned module hash key and reloaded by later `Module::from_elf`
+    /// calls in the same or a future process.
+    pub code_cache_dir: Option<PathBuf>,
 }
 
 impl ModuleConfig {
     /// Defaults: 4 KiB page size.
     #[must_use]
     pub fn new() -> Self {
-        Self { page_size: 0x1000 }
+        Self {
+            page_size: 0x1000,
+            code_cache_dir: None,
+        }
+    }
+
+    /// Enable the persistent native-code cache under `dir`.
+    #[must_use]
+    pub fn with_ondisk_cache_dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.code_cache_dir = Some(dir.as_ref().to_path_buf());
+        self
     }
 }
 
@@ -96,6 +112,15 @@ impl Module {
             ));
         }
 
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        let jit_cache = if let Some(dir) = &cfg.code_cache_dir {
+            let disk = crate::jit::OnDiskCache::new(dir, &bytes);
+            let entries = disk.load();
+            Arc::new(crate::jit::JitBlockCache::with_ondisk(disk, entries))
+        } else {
+            Arc::new(crate::jit::JitBlockCache::new())
+        };
+
         Ok(Self {
             bytes,
             entry,
@@ -103,7 +128,7 @@ impl Module {
             page_size,
             predecoded: Arc::new(predecoded),
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-            jit_cache: Arc::new(crate::jit::JitBlockCache::new()),
+            jit_cache,
         })
     }
 
