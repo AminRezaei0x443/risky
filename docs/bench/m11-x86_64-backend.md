@@ -383,9 +383,10 @@ Notes:
 > cold-start target is NOT met — a true cold start with the cache is ~4.8 ms,
 > which is *slower* than recompiling from scratch (~2.7 ms), because the
 > per-load SHA-256 over the 1 MiB module dominates.** A separately discovered
-> release-mode JIT `SIGSEGV` (see *Correctness* below) additionally falsifies
-> the "conformance all green" criterion. See the corrected *Benchmark* and
-> *Correctness* sections.
+> release-mode JIT `SIGSEGV` (an `imm8` stack-frame overflow) was **root-caused
+> and fixed** in this pass — see *Correctness* below; the differential suite
+> now passes in debug and release on x86_64. See the corrected *Benchmark*,
+> *Correctness*, and *Performance decision* sections.
 
 Landed:
 
@@ -431,10 +432,12 @@ Still external / skipped / NOT met:
   release-mode crash below.
 - **The `≤ 1.5 ms` warm-cache cold-start target is NOT met.** A true cold
   start with the on-disk cache is ~4.8 ms (corrected *Benchmark* below).
-- **Conformance "all green" is NOT met.** The differential JIT suite
-  `SIGSEGV`s in release on this host (see *Correctness*), and the conformance
-  suite (`upstream_riscv_tests.rs`) only runs `Engine::{Ref, Fast}` — the JIT
-  is never exercised by the conformance corpus, only by the differential diff.
+- **Conformance "all green" is only partially met.** The release-mode JIT
+  `SIGSEGV` is now fixed (see *Correctness*) and the differential diff agrees
+  ref/fast/JIT on the rv64u* corpus in debug and release on x86_64. Still
+  open: the conformance suite (`upstream_riscv_tests.rs`) only runs
+  `Engine::{Ref, Fast}` — the JIT is exercised only by the differential diff,
+  not an independent conformance pass — and the AArch64 arch leg has not run.
 - Cross-host long-bench ratio checks still need comparable GitHub-hosted
   macOS/AArch64 data; the 20-30% cross-host ratio criterion is unverified.
   The local run below establishes the Linux x86_64 side only.
@@ -558,25 +561,60 @@ Notes:
   GitHub-hosted matrix produces comparable AArch64/macOS data.
 - CI signoff remains external until the GitHub-hosted matrix runs.
 
-### Correctness — release-mode JIT crash (open, blocks "all green")
+### Correctness — release-mode JIT crash (FIXED)
 
-The native-JIT differential suite passes in debug but **crashes in release**
-on this Linux x86_64 host, reproduced on a clean checkout of this commit:
+A release-only memory-safety bug in the x86_64 JIT was found and fixed during
+this correction pass. Before the fix the differential suite passed in debug
+but `SIGSEGV`'d in release (`diff_rv64ui`); after the fix it passes in both:
 
 ```text
 cargo test -p risky-runtime --test differential            # 8 passed
-cargo test -p risky-runtime --test differential --release   # diff_rv64ui -> SIGSEGV
+cargo test -p risky-runtime --test differential --release   # 8 passed (was SIGSEGV)
 ```
 
-`diff_rv64ua/uc/ud/uf` and `diff_musl_hello` pass, then `diff_rv64ui` aborts
-with `signal: 11 (SIGSEGV: invalid memory reference)` (a minimal reproducer
-surfaces `free(): invalid pointer` on JIT teardown). This is a memory-safety
-bug in the x86_64 JIT that only manifests under release optimization. It must
-be fixed before any "conformance green" claim, and two gaps mean nothing
-currently catches it:
+**Root cause.** The IR backend's variable-size prologue selected the
+`sub rsp, imm8` short form whenever the frame fit in a `u8`. But `83 /5 ib`
+sign-extends the imm8, so a 136-byte (`0x88`) frame was emitted as
+`sub rsp, -120` — RSP moved *up* into the caller's frame, and the block's
+SSA-slot stores clobbered the host stack. Guest state stayed correct (the
+slots are self-consistent and `cpu` is reloaded from the frame), so the
+differential diff *passed* — the corruption was invisible to a guest-state
+check and benign in debug's stack layout, but a hard crash in release.
+`rv64ui-p-or` triggered it: its 64-bit constant-building blocks need a
+136-byte frame (`> 127`). Fix: select the short form on `i8` (-128..=127),
+fall back to `sub/add rsp, imm32` otherwise (`risky-jit/src/x86_64.rs`,
+`sub_rsp_imm`/`add_rsp_imm`), plus a regression test.
+
+**Two process gaps let it ship undetected** — still worth closing:
 
 - The upstream conformance suite (`tests/upstream_riscv_tests.rs`) runs only
   `Engine::{Ref, Fast}` — never the JIT. JIT correctness is checked solely by
   the differential diff, not an independent conformance pass.
-- CI runs `cargo test` in **debug**, never `--release`, so the crash would
-  not surface in CI even once the matrix is green.
+- CI runs `cargo test` in **debug**, never `--release`, so a release-only
+  codegen bug like this would not surface in CI even with the matrix green.
+
+### Performance decision — cold-start cache (documented, not optimized)
+
+The corrected benchmark shows the OnDisk cache is net-negative for a true
+cold start (~4.8 ms with cache vs ~2.7 ms recompiling). The entire gap is the
+SHA-256 over the full 1 MiB module, paid on every cold load to derive the
+cache key — decode+rehydrate itself is *faster* than recompiling
+(`ondisk_reload` 1.43 ms < cold `jit` 2.00 ms once the hash is amortized).
+
+We are **deliberately not optimizing this now**, because the only lever is the
+cache key and changing it is correctness-sensitive: the roadmap's own policy
+is "OnDisk cache invalidation is famously hard — hash both inputs, never
+accept partial matches." Weakening the key to a cheap non-cryptographic hash
+risks a collision loading wrong native code (a crash or silent miscompute).
+
+The correct fix belongs to **M14's `.risky` pre-laid-out format**: store a
+precomputed content key (and the compiled blocks) at build time so cold load
+neither re-hashes nor re-parses. Until then, the honest guidance is:
+
+- The OnDisk cache is a win for the **many-live-instances / warm-process**
+  pattern (the process-local registry hit, ~0.66 ms), not for fresh-process
+  cold start. Embedders chasing cold start should wait for the `.risky`
+  format rather than enable the OnDisk cache.
+- If a cheaper key is pursued before M14, keep SHA-256 *inside* the file and
+  verify it on hit; only the *lookup* key may be cheap, and a verified strong
+  hash must still gate acceptance.

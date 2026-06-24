@@ -147,23 +147,26 @@ after M10 ISA coverage took priority over multi-arch/cache work.
   recompiling from scratch (**~2.7 ms**), because the per-load SHA-256 over
   the 1 MiB module dominates; the ≤ 1.5 ms target is **not met**. The
   long-bench ContigArena JIT speedups over the fast interpreter are real and
-  unaffected. Open blockers before signoff: (1) the differential JIT suite
-  **`SIGSEGV`s in release** on x86_64 (debug passes) — a memory-safety bug in
-  the x86_64 JIT; (2) conformance is checked only by the differential diff,
-  not an independent JIT pass (`upstream_riscv_tests.rs` runs only Ref+Fast);
-  (3) CI runs debug-only and builds no RV64 fixtures, so most focused tests
-  skip vacuously; (4) cross-host AArch64/macOS long-bench data still missing;
-  (5) the Criterion `.jit.sparse` variant remains AArch64-only.
+  unaffected. Open blockers before signoff: (1) **[FIXED]** the differential
+  JIT suite `SIGSEGV`'d in release on x86_64 — an `imm8` stack-frame overflow
+  in the IR prologue (`sub rsp, 0x88` decoding as `sub rsp, -120`); fixed, and
+  the suite now passes in debug and release; (2) conformance is checked only by
+  the differential diff, not an independent JIT pass (`upstream_riscv_tests.rs`
+  runs only Ref+Fast); (3) CI runs debug-only and builds no RV64 fixtures, so
+  most focused tests skip vacuously — and being debug-only it would not have
+  caught (1); (4) cross-host AArch64/macOS long-bench data still missing;
+  (5) the Criterion `.jit.sparse` variant remains AArch64-only; (6) cold-start
+  cache perf is documented-not-optimized (deferred to the M14 `.risky` format).
 
 **Success criteria** (status verified 2026-06-24):
 
-- ❌ **NOT met.** 109/109 upstream conformance × 3 engines × 2 arches all
-  green. In debug the differential runner agrees ref/fast/JIT on the rv64u*
-  corpus, but in **release the JIT `SIGSEGV`s** (`diff_rv64ui`) on x86_64 —
-  a memory-safety bug. The conformance suite itself runs only Ref+Fast (the
-  JIT is never exercised by the corpus, only by the differential diff), and
-  the aarch64 arch leg has not been run. Fix the release crash and add a JIT
-  conformance pass before claiming green.
+- ⚠️ **Partially met.** 109/109 upstream conformance × 3 engines × 2 arches
+  all green. The release-mode JIT `SIGSEGV` (an `imm8` stack-frame overflow)
+  is now **fixed**, and the differential runner agrees ref/fast/JIT on the
+  rv64u* corpus in both debug and release on x86_64. Still open: the
+  conformance suite (`upstream_riscv_tests.rs`) runs only Ref+Fast — the JIT
+  is exercised only by the differential diff, so add an independent JIT
+  conformance pass; and the aarch64 arch leg has not been run.
 - ❌ **NOT met.** Cold-start `musl_hello` with warm cache ≤ 1.5 ms. Corrected
   measurement is **~4.8 ms** — above the target and above the ~2.7 ms
   recompile baseline; the cache currently *regresses* cold start because the
@@ -181,6 +184,33 @@ after M10 ISA coverage took priority over multi-arch/cache work.
   doc correctly still refrains from claiming AArch64-optimized-tier parity
   (no x86_64 IR register allocator yet; memory/div/indirect shapes fall back
   to the direct emitter).
+
+**Is the x86_64 JIT "done" relative to AArch64? — No: correctness parity,
+not performance parity.**
+
+- **Correctness: at parity.** With the release `SIGSEGV` fixed, the x86_64
+  JIT runs the full RV64GC surface (I/M/A/F/D/C + Zicsr + MRET/SRET, both
+  ContigArena and SparsePages) and agrees with ref/fast across the rv64u*
+  differential corpus in debug and release. Helper parity and the ContigArena
+  inline memory fast path landed (M11.3/M11.4).
+- **Performance: NOT at parity.** AArch64 has a real host-register allocator
+  for the IR tier; x86_64 has only the M11.4 **stack-slot** backend — every
+  SSA value spills to an 8-byte stack slot (every op is load-from-slot →
+  compute → store-to-slot, as the `rv64ui-p-or` disassembly shows). And the
+  IR backend only accepts ALU + direct branch/jump shapes: **loads, stores,
+  div/rem, high-multiply, and indirect jumps all fall back to the direct
+  emitter** (`compile_ir_for`/`emit_ir_op` return `None`). So memory-heavy and
+  divide-heavy blocks get no IR optimization on x86_64 at all.
+- **Coverage gaps vs AArch64.** SparsePages JIT correctness on x86_64 is
+  covered only by `risky-jit` unit tests (the `sparse_runtime` JIT tests are
+  aarch64-gated); the `.jit.sparse` Criterion variant is aarch64-only; and no
+  macOS/AArch64-vs-x86_64 cross-host ratio has been measured.
+- **Verdict.** x86_64 is a *correct, shippable* second backend but a
+  *performance tier behind* AArch64. "Done" in the M11 sense (multi-arch
+  correctness + OnDisk format) — **not** "done" as a perf-equal peer. Closing
+  the gap needs an x86_64 IR register allocator and IR coverage for
+  memory/divide ops; until then x86_64 optimized-tier blocks lean on the
+  direct emitter. Rename the M11.4 "optimizer parity" wording accordingly.
 
 **Risks:**
 
