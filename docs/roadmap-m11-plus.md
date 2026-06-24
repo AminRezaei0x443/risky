@@ -102,7 +102,7 @@ after M10 ISA coverage took priority over multi-arch/cache work.
 | M11.3 — Memory + helper parity | Done | x86_64 helper-call path for ContigArena and SparsePages load/store, AMO, FP, CSR, WFI, MRET, and SRET dispatch. | ContigArena region-cache inline load/store fast path deferred because correctness parity and SparsePages enablement were the gating risk. |
 | M11.4 — ContigArena inline path + IR / optimizer parity | Done | x86_64 region-cache inline load/store fast path plus a conservative stack-slot `compile_ir` backend for ALU/control-flow optimized blocks. | Full optimizer/perf parity still needs x86_64 register-allocation tuning and broader IR op coverage; unsupported IR shapes fall back to the direct emitter. |
 | M11.5 — OnDisk cache | Done | Versioned persistent cache keyed by module hash + JIT version + host arch + host OS + cache ABI, with reload into executable mappings and documented invalidation rules. | SparsePages private JIT caches remain intentionally non-persistent until the cache key is split by memory backend. Warm-cache performance signoff is covered by M11.6. |
-| M11.6 — CI + bench signoff | Done locally; pending remote CI | Added a GitHub Actions native-JIT matrix for Linux x86_64, Linux AArch64, and macOS AArch64, focused runtime/JIT tests, benchmark compile smoke, process-local OnDisk cache reuse, exact-byte SHA memoization, and warm-cache benchmark signoff. | Local warm-cache `musl_hello` is `[588.87 µs 602.37 µs 615.06 µs]`, below the ≤ 1.5 ms target. Still external/skipped: long bench fixtures are absent locally, and CI still needs to run on GitHub-hosted runners. |
+| M11.6 — CI + bench signoff | Done locally; pending remote CI | Added a GitHub Actions native-JIT matrix for Linux x86_64, Linux AArch64, and macOS AArch64, focused runtime/JIT tests, benchmark compile smoke, process-local OnDisk cache reuse, exact-byte SHA memoization, warm-cache benchmark signoff, and local Linux x86_64 long-bench measurements after building the RV64 fixtures. | Local warm-cache `musl_hello` is `[588.87 µs 602.37 µs 615.06 µs]` in the focused run and `744.59 µs` in the full sweep, below the ≤ 1.5 ms target. Still external/skipped: CI needs to run on GitHub-hosted runners and cross-host long-bench ratios need comparable AArch64/macOS data. SparsePages `.jit.sparse` remains an AArch64-only Criterion variant. |
 
 **Subphase details:**
 
@@ -141,8 +141,12 @@ after M10 ISA coverage took priority over multi-arch/cache work.
   native-JIT tests and benchmark compile smoke. Warm-cache `musl_hello`
   now meets the ≤ 1.5 ms target locally via process-local OnDisk cache
   reuse, exact-byte SHA memoization, and an `Arc<[u8]>` one-shot benchmark
-  input. Remaining skipped/external items: long bench fixtures are absent
-  locally, and the matrix still needs to run on GitHub-hosted runners.
+  input. The local Linux x86_64 long workloads were measured after building
+  the RV64 fixtures; ContigArena JIT is faster than the fast interpreter
+  across the measured long workload set. Remaining skipped/external items:
+  the matrix still needs to run on GitHub-hosted runners, cross-host
+  long-bench ratios need comparable AArch64/macOS data, and the Criterion
+  `.jit.sparse` variant remains AArch64-only.
 
 **Success criteria:**
 

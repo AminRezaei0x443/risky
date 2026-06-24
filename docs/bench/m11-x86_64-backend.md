@@ -397,20 +397,27 @@ Landed:
   `Arc<[u8]>` for all variants, avoiding a 1 MiB `Vec` clone that was not
   part of parse/load/run behavior.
 
-Still external / skipped locally:
+Still external / skipped:
 
-- The long-running RV64 benchmark fixtures under `elfs/bench/target/...`
-  are still absent in this workspace, so long-bench ratio checks could not
-  be measured locally.
 - The CI workflow has been added but cannot be proven green until it runs
   on GitHub-hosted Linux x86_64, Linux AArch64, and macOS AArch64 runners.
+- Cross-host long-bench ratio checks still need comparable GitHub-hosted
+  macOS/AArch64 data. The local run below establishes the Linux x86_64 side.
+- SparsePages `.jit.sparse` is not emitted by the `elfs` Criterion harness
+  on x86_64; SparsePages x86_64 JIT correctness is covered by focused
+  runtime tests instead.
 
 ### Verification
 
 Commands:
 
 ```text
+rustup target add riscv64imac-unknown-none-elf
+./elfs/build.sh
 cargo test -p risky-runtime --test ondisk_cache -- --nocapture
+cargo bench -p risky-runtime --bench elfs -- --sample-size 10
+cargo bench -p risky-runtime --bench elfs -- instance/hello_run_only --sample-size 10
+cargo bench -p risky-runtime --bench elfs -- module/arith --sample-size 10
 ```
 
 Result:
@@ -418,18 +425,23 @@ Result:
 - `ondisk_cache`: 2 passed after process-local cache reuse and exact-byte
   SHA memoization. The tests explicitly drop the first module before reload
   where disk behavior, not process-local reuse, is being checked.
+- `./elfs/build.sh`: built `arith`, `bench`, `echo_argc`, and `hello`
+  RV64 fixtures after installing the `riscv64imac-unknown-none-elf` target.
+- `elfs` Criterion sweep: all Linux x86_64 ContigArena long workloads were
+  measured locally; previously skipped `instance/hello_run_only` and
+  `module/arith.instantiate_*` were measured after building their fixtures.
 - Existing warnings remain: function-item-to-integer casts in
   `risky-jit/src/helpers.rs`.
 
 ### Benchmark
 
-Command:
+Warm-cache command:
 
 ```text
 cargo bench -p risky-runtime --bench elfs -- one_shot/musl_hello_world --sample-size 10
 ```
 
-Result:
+Focused warm-cache result:
 
 | Benchmark | Time |
 | --- | ---: |
@@ -438,9 +450,38 @@ Result:
 | `one_shot/musl_hello_world.jit` | `[2.1379 ms 2.1775 ms 2.2083 ms]` |
 | `one_shot/musl_hello_world.jit.ondisk_warm` | `[588.87 µs 602.37 µs 615.06 µs]` |
 
+Full local sweep, mean times:
+
+| Benchmark | Ref | Fast | JIT | Sparse ref | Sparse fast | JIT / fast |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `interp/fib28` | `342.076 ms` | `179.126 ms` | `32.888 ms` | `1.347 s` | `610.196 ms` | `0.18x` |
+| `interp/loop_branch` | `12.573 ms` | `4.316 ms` | `846.60 µs` | `68.093 ms` | `34.490 ms` | `0.20x` |
+| `interp/loop_int` | `33.049 ms` | `14.033 ms` | `3.935 ms` | `147.183 ms` | `46.853 ms` | `0.28x` |
+| `interp/memcpy_1mib` | `15.300 ms` | `8.075 ms` | `681.18 µs` | `85.056 ms` | `45.494 ms` | `0.08x` |
+| `syscall/write_1byte_x10k` | `1.582 ms` | `1.146 ms` | `681.23 µs` | `35.729 ms` | `32.144 ms` | `0.59x` |
+| `workload/base64_decode_1k_x1k` | `330.028 ms` | `140.253 ms` | `14.519 ms` | `886.118 ms` | `221.120 ms` | `0.10x` |
+| `workload/sha256_1mib` | `1.795 s` | `767.703 ms` | `38.452 ms` | `4.559 s` | `1.213 s` | `0.05x` |
+| `workload/string_scan_256k_x100` | `833.233 ms` | `375.904 ms` | `28.754 ms` | `2.687 s` | `499.319 ms` | `0.08x` |
+
+Other local means:
+
+| Benchmark | Mean |
+| --- | ---: |
+| `one_shot/musl_hello_world.ref` | `611.78 µs` |
+| `one_shot/musl_hello_world.fast` | `616.43 µs` |
+| `one_shot/musl_hello_world.jit` | `2.182 ms` |
+| `one_shot/musl_hello_world.jit.ondisk_warm` | `744.59 µs` |
+| `instance/hello_run_only.ref` | `14.35 µs` |
+| `instance/hello_run_only.fast` | `14.16 µs` |
+| `module/musl_hello.load` | `1.165 ms` |
+| `module/arith.instantiate_only` | `13.53 µs` |
+| `module/arith.instantiate_from_snapshot` | `33.686 ms` |
+
 Notes:
 
-- Local warm-cache `musl_hello` signoff is now below the `≤ 1.5 ms` target.
-- Long-bench ratio checks remain skipped until the RV64 bench fixtures are
-  present in this workspace.
+- Local warm-cache `musl_hello` signoff is now below the `≤ 1.5 ms` target
+  in both the focused run and the full local sweep.
+- Local Linux x86_64 long workloads show ContigArena JIT speedups over the
+  fast interpreter. Cross-host ratio signoff remains external until the
+  GitHub-hosted matrix produces comparable AArch64/macOS data.
 - CI signoff remains external until the GitHub-hosted matrix runs.
