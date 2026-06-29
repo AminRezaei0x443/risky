@@ -107,9 +107,12 @@ fn main() -> ExitCode {
     //    the payload in, and hands the guest (ptr, len) — exactly
     //    as if the guest had called mmap itself.
     {
+        // M13.6: caps now default-deny, so the host buffer alloc behind a
+        // `&[u8]` arg needs an explicit Cap::Mem grant. Grant exactly that.
         let mut rt = Runtime::builder()
             .engine(Engine::best())
             .limits(sandbox_limits.clone())
+            .caps(Caps::empty().grant(Cap::Mem { read: 0..u64::MAX, write: 0..u64::MAX }))
             .build(&module)
             .unwrap();
         report("add_one(41)", add_one(&mut rt, &module, 41));

@@ -116,10 +116,12 @@ pub struct RuntimeConfig {
     /// Optional observability sink. `None` (default) means no tracing
     /// overhead. Set via [`RuntimeConfig::with_tracer`].
     pub tracer: Option<Arc<dyn Tracer>>,
-    /// Capabilities granted to the guest. Default is
-    /// [`Caps::permissive_legacy`] so pre-M13 code keeps working;
-    /// enforcement lands in M13.2. New code should construct via
-    /// [`Caps::empty`] and explicitly grant.
+    /// Capabilities granted to the guest. **Default is [`Caps::empty`] —
+    /// secure-by-default (M13.6)**: `host_alloc` and boundary-crossing
+    /// syscalls (openat/connect/getrandom/…) are denied unless explicitly
+    /// granted. Pre-M13 callers opt back into the old behavior with
+    /// [`Caps::permissive_legacy`]; the conformance suite and bench fixtures
+    /// do exactly that.
     pub caps: Caps,
     /// Plugin manifest — declares the capabilities the plugin requires.
     /// Validated against `caps` at instantiate time; mismatches fail
@@ -167,7 +169,7 @@ impl Default for RuntimeConfig {
             mode: RunMode::Userspace,
             engine: Engine::best(),
             tracer: None,
-            caps: Caps::permissive_legacy(),
+            caps: Caps::empty(),
             manifest: Manifest::empty(),
         }
     }

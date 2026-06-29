@@ -89,14 +89,25 @@ fn typed_call_with_buffer_allowed_with_cap_mem() {
 }
 
 #[test]
-fn permissive_legacy_default_keeps_host_alloc_working() {
-    // RuntimeConfig::default() = permissive_legacy → host_alloc must
-    // work without explicitly granting Cap::Mem. This is the
-    // backwards-compat path for pre-M13 callers.
+fn default_is_deny_but_permissive_legacy_opts_back_in() {
+    // M13.6: the default is now Caps::empty() (secure by default), so
+    // host_alloc is DENIED unless a cap is granted...
     let Some(module) = load_callable() else { return };
-    let mut rt = Runtime::builder().build(&module).unwrap(); // default caps
-    let addr = rt.host_alloc(64).expect("permissive_legacy includes Cap::Mem");
-    rt.host_free(addr, 64);
+    let mut deny_rt = Runtime::builder().build(&module).unwrap(); // default = empty
+    assert!(
+        matches!(deny_rt.host_alloc(64), Err(AllocError::Denied)),
+        "default config must default-deny host_alloc"
+    );
+
+    // ...and pre-M13 callers opt back in with permissive_legacy().
+    let mut allow_rt = Runtime::builder()
+        .caps(Caps::permissive_legacy())
+        .build(&module)
+        .unwrap();
+    let addr = allow_rt
+        .host_alloc(64)
+        .expect("permissive_legacy includes Cap::Mem");
+    allow_rt.host_free(addr, 64);
 }
 
 #[test]

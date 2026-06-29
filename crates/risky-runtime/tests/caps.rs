@@ -67,12 +67,12 @@ fn caps_chain_grants() {
 }
 
 #[test]
-fn default_config_carries_permissive_legacy() {
-    // Default RuntimeConfig must include permissive_legacy caps so
-    // pre-M13 code keeps working. M13.2 will flip this default.
+fn default_config_is_deny_by_default() {
+    // M13.6: the default is now secure-by-default — Caps::empty(). Pre-M13
+    // callers opt back in with `.caps(Caps::permissive_legacy())`.
     let cfg = RuntimeConfig::default();
-    assert!(!cfg.caps.is_empty(), "default caps must be permissive");
-    assert_eq!(cfg.caps.len(), 7);
+    assert!(cfg.caps.is_empty(), "default caps must be empty (default-deny)");
+    assert_eq!(Caps::permissive_legacy().len(), 7);
 }
 
 #[test]

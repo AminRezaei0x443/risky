@@ -106,8 +106,13 @@ fn instantiate_succeeds_when_manifest_satisfied() {
         read: 0..1024,
         write: 0..1024,
     });
-    // Default caps are permissive_legacy (includes Mem) → ok.
-    let _rt = Runtime::builder().manifest(manifest).build(&module).unwrap();
+    // M13.6: default caps are now empty, so the granted set must satisfy the
+    // manifest explicitly (here, via permissive_legacy which includes Mem).
+    let _rt = Runtime::builder()
+        .caps(Caps::permissive_legacy())
+        .manifest(manifest)
+        .build(&module)
+        .unwrap();
 }
 
 #[test]
