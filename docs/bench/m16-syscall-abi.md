@@ -33,3 +33,40 @@ The audit tracer is the right first step regardless: it turns "which syscalls
 does plugin X need?" from guesswork into a measured list, so the syscall
 additions in M16.2+ are driven by real M15-plugin audit output (exactly the
 roadmap's intended workflow) rather than speculative coverage.
+
+---
+
+## M16.3 update — driven by REAL guests (MicroPython + QuickJS)
+
+With real RV64 Linux runtimes now running (M15.3), the audit tracer was used
+as intended: run the guest, read the exact syscall surface, fix the gap.
+
+### Measured syscall surface (`risky run --audit`)
+
+| Runtime | syscalls observed |
+| --- | --- |
+| MicroPython | `set_tid_address`, `rt_sigaction`, `rt_sigprocmask`, `mmap`, `brk`, `readlinkat`, `getcwd`, `write`, `exit_group` |
+| QuickJS | `set_tid_address`, `readlinkat`, `brk`, `mmap`, `munmap`, `clock_gettime`, `ioctl`, `writev`, `madvise`, `exit_group` |
+
+**Result: zero capability denials, zero ENOSYS-induced failures.** risky's
+existing `LinuxLike` surface (real `write/writev/read/brk/mmap/munmap/
+clock_gettime/exit`, accept-and-ignore for `rt_sig*`/`madvise`/`ioctl`,
+`-EINVAL` for `readlinkat`) is **sufficient to run real MicroPython and
+QuickJS to correct results** — including `Math.random`, `Date`, `sys.version`.
+
+### The real gap was the ISA, not a syscall (M16.3)
+
+The audit workflow's first finding was a decode gap, not a missing syscall:
+QuickJS trapped `IllegalInstruction` on `c.fsdsp` (compressed FP double store).
+risky's RVC decompressor stubbed `C.FLD/FSD/FLDSP/FSDSP` as illegal; QuickJS
+emits them on every FP spill. Implementing the four (expand to 32-bit
+`FLD/FSD`) unblocked it. Conformance (18) + differential (8) stayed green.
+
+### Status
+
+- ✅ `SyscallAudit` tracer + `syscall_name` table (M16.1).
+- ✅ Audit-driven: surface measured for two real runtimes; the one gap found
+  (compressed FP) fixed (M16.3).
+- ✅ Existing syscall surface validated sufficient for real Python + JS.
+- ⏸ Threading/signals/epoll/`/proc` (roadmap M16): not needed by these
+  single-threaded REPL workloads; add when a guest's audit shows it.

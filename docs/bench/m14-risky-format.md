@@ -57,3 +57,30 @@ To actually hit the cold-start target the slot table must load by
 - Note: `Runtime::instantiate` still re-parses the ELF to stream PT_LOAD
   segments (`load_into`), a separate per-instance cost; a pre-extracted segment
   table in `.risky` would remove it.
+
+---
+
+## M14.3 update — the full design space, measured
+
+Tried three encodings of the `.risky` format and measured each (`from_elf` vs
+`from_risky`, release):
+
+| Encoding | musl_hello | qjs | blob size | verdict |
+| --- | --- | --- | --- | --- |
+| serde predecoded slots | 1.27 → **2.05 ms** | — | ~1x ELF | slower (per-Instr decode) |
+| raw zero-copy slot bytes | 1.07 → 1.05 ms | 7.5 → 13.1 ms | **10–11x ELF** | bloats + slower for code-heavy |
+| segments + re-predecode | 1.07 → 2.18 ms | 7.6 → 9.4 ms | ~1.0x ELF | compact but still slower |
+
+**Definitive finding: a pre-laid-out format cannot speed Module construction by
+skipping ELF parse / predecode — those are already cheap.** The predecoded slot
+table is ~16x the code size, so serializing it always loses to re-decoding; and
+even re-predecoding, the unavoidable ~1 MB bytes copy + symbol-table
+(de)serialization costs at least as much as `Elf64::parse` + predecode.
+
+The real cold-start cost is **JIT compilation** (the M11 numbers: a cold
+`musl_hello.jit` is ~2 ms, dominated by codegen). So `.risky`'s genuine value
+is **bundling pre-compiled JIT blocks** (skip the compile entirely), which is
+the roadmap's "optional pre-compiled JIT blocks" — and needs the cross-process
+helper-relocation fix deferred in M11.9. The current format ships as correct,
+compact (~1.0x ELF), version-tagged infrastructure for that, not as a Module-
+build speedup.
