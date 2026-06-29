@@ -81,7 +81,7 @@ mod typed;
 pub use async_run::Slice;
 pub use caps::{
     Cap, CapCheck, CapDecision, CapMediator, Caps, DenyReason, FileOps, Manifest, ManifestError,
-    Mediator, ModuleHash, NetTarget, PathPattern, RngSource,
+    Mediator, ModuleHash, NetTarget, PathPattern, RngSource, syscall_required_cap,
 };
 pub use limits::{CancelToken, LimitState, Limits};
 pub use module::{Module, ModuleConfig};

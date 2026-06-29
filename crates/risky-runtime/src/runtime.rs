@@ -811,28 +811,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                 state.retired += 1;
                 None
             }
-            RunMode::Userspace => {
-                state.syscalls += 1;
-                let (nr, args) = extract_args(&self.cpu);
-                self.trace_syscall(nr, &args);
-                let ctx = SyscallContext {
-                    cpu: &mut self.cpu,
-                    mem: &mut self.mem,
-                    nr,
-                    args,
-                };
-                match self.syscalls.dispatch(ctx) {
-                    SyscallOutcome::Continue => {
-                        self.cpu.pc = self.cpu.pc.wrapping_add(4);
-                        state.retired += 1;
-                        None
-                    }
-                    SyscallOutcome::Exit(code) => {
-                        self.finalize_run_state(state);
-                        Some(RunOutcome::Exited(code))
-                    }
-                }
-            }
+            RunMode::Userspace => self.run_syscall(state),
         }
     }
 
@@ -875,6 +854,51 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     fn trace_syscall(&self, nr: u64, args: &[u64; 6]) {
         if let Some(t) = &self.cfg.tracer {
             t.on_syscall(nr, args);
+        }
+    }
+
+    /// M13.5: consult the capability mediator before a boundary-crossing
+    /// syscall, firing the `on_cap_check` audit hook for the decision.
+    fn gate_syscall(&self, nr: u64, args: &[u64; 6]) -> CapDecision {
+        let op = CapCheck::Syscall { nr, args: *args };
+        let decision = self.mediator.check(op);
+        if let Some(t) = &self.cfg.tracer {
+            t.on_cap_check(&op, &decision);
+        }
+        decision
+    }
+
+    /// Trace + capability-gate + dispatch one Userspace syscall. Shared by
+    /// `run`, `run_fast`, and the JIT ecall path. Returns `Some(outcome)` when
+    /// the run should end (guest exit), `None` to keep looping. On a
+    /// capability denial the syscall is skipped and the guest sees `-EPERM`.
+    fn run_syscall(&mut self, state: &mut LimitState) -> Option<RunOutcome> {
+        state.syscalls += 1;
+        let (nr, args) = extract_args(&self.cpu);
+        self.trace_syscall(nr, &args);
+        if let CapDecision::Deny(_) = self.gate_syscall(nr, &args) {
+            // Capability denied: -EPERM in a0, step past the ecall, keep going.
+            self.cpu.set_x(10, (-1i64) as u64);
+            self.cpu.pc = self.cpu.pc.wrapping_add(4);
+            state.retired += 1;
+            return None;
+        }
+        let ctx = SyscallContext {
+            cpu: &mut self.cpu,
+            mem: &mut self.mem,
+            nr,
+            args,
+        };
+        match self.syscalls.dispatch(ctx) {
+            SyscallOutcome::Continue => {
+                self.cpu.pc = self.cpu.pc.wrapping_add(4);
+                state.retired += 1;
+                None
+            }
+            SyscallOutcome::Exit(code) => {
+                self.finalize_run_state(state);
+                Some(RunOutcome::Exited(code))
+            }
         }
     }
 
@@ -948,24 +972,8 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                             state.retired += 1;
                         }
                         RunMode::Userspace => {
-                            state.syscalls += 1;
-                            let (nr, args) = extract_args(&self.cpu);
-                            self.trace_syscall(nr, &args);
-                            let ctx = SyscallContext {
-                                cpu: &mut self.cpu,
-                                mem: &mut self.mem,
-                                nr,
-                                args,
-                            };
-                            match self.syscalls.dispatch(ctx) {
-                                SyscallOutcome::Continue => {
-                                    self.cpu.pc = self.cpu.pc.wrapping_add(4);
-                                    state.retired += 1;
-                                }
-                                SyscallOutcome::Exit(code) => {
-                                    self.finalize_run_state(&state);
-                                    return RunOutcome::Exited(code);
-                                }
+                            if let Some(outcome) = self.run_syscall(&mut state) {
+                                return outcome;
                             }
                         }
                     }
@@ -1014,24 +1022,8 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                             state.retired += 1;
                         }
                         RunMode::Userspace => {
-                            state.syscalls += 1;
-                            let (nr, args) = extract_args(&self.cpu);
-                            self.trace_syscall(nr, &args);
-                            let ctx = SyscallContext {
-                                cpu: &mut self.cpu,
-                                mem: &mut self.mem,
-                                nr,
-                                args,
-                            };
-                            match self.syscalls.dispatch(ctx) {
-                                SyscallOutcome::Continue => {
-                                    self.cpu.pc = self.cpu.pc.wrapping_add(4);
-                                    state.retired += 1;
-                                }
-                                SyscallOutcome::Exit(code) => {
-                                    self.finalize_run_state(&state);
-                                    return RunOutcome::Exited(code);
-                                }
+                            if let Some(outcome) = self.run_syscall(&mut state) {
+                                return outcome;
                             }
                         }
                     }

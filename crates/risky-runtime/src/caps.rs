@@ -233,6 +233,35 @@ pub enum CapCheck {
         /// Requested allocation length in bytes.
         len: u64,
     },
+    /// The guest issued a boundary-crossing syscall (M13.5). `nr` is the
+    /// syscall number; `args` are `a0..a5`. Gated on the capability kind the
+    /// syscall maps to (see [`syscall_required_cap`]) — `openat`→`File`,
+    /// `connect`→`Net`, etc. Non-boundary syscalls (`write`/`exit`/`brk`/…)
+    /// are always allowed. Argument-scoped checks (which path, which host)
+    /// are M13.7; M13.5 gates by kind.
+    Syscall {
+        /// RV64 Linux syscall number (`a7`).
+        nr: u64,
+        /// Argument registers `a0..a5`.
+        args: [u64; 6],
+    },
+}
+
+/// Map a RV64 (asm-generic) Linux syscall number to the [`Cap`] kind it
+/// requires, or `None` if it does not cross the trust boundary (always
+/// allowed). Capability semantics gate at *acquisition*: `openat` needs
+/// `File`, but `read`/`write`/`close` on an already-open fd do not.
+#[must_use]
+pub fn syscall_required_cap(nr: u64) -> Option<&'static str> {
+    match nr {
+        56 => Some("File"),                       // openat
+        198 | 199 | 200 | 201 | 202 | 203 | 206 | 207 => Some("Net"),
+        // socket/socketpair/bind/listen/accept/connect/sendto/recvfrom
+        113 | 169 => Some("Time"),                // clock_gettime / gettimeofday
+        278 => Some("Rng"),                       // getrandom
+        220 | 221 => Some("Spawn"),               // clone / execve
+        _ => None,
+    }
 }
 
 /// Mediator verdict for a [`CapCheck`].
@@ -328,6 +357,17 @@ impl Mediator for CapMediator {
                     CapDecision::Deny(DenyReason::NotGranted { cap_kind: "Mem" })
                 }
             }
+            CapCheck::Syscall { nr, .. } => match syscall_required_cap(nr) {
+                None => CapDecision::Allow,
+                Some(kind) => {
+                    let granted = self.caps.iter().any(|c| cap_kind_name(c) == kind);
+                    if granted {
+                        CapDecision::Allow
+                    } else {
+                        CapDecision::Deny(DenyReason::NotGranted { cap_kind: kind })
+                    }
+                }
+            },
         }
     }
 }
