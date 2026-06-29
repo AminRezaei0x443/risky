@@ -1166,7 +1166,8 @@ pub fn compile_ir_for(block: &ir::Block, _backend: BackendKind) -> Option<Compil
     emit_prologue_frame(&mut e, frame_size);
 
     for (idx, &op) in block.ops.iter().enumerate() {
-        emit_ir_op(&mut e, idx, op)?;
+        let prev = idx.checked_sub(1).map(|p| ir::ValueId(p as u16));
+        emit_ir_op(&mut e, idx, op, prev)?;
     }
 
     for &(xreg, value) in &block.live_out {
@@ -1268,47 +1269,59 @@ fn store_ir_value(e: &mut Emit, idx: usize, src: Reg64) {
     e.mov_mr64(Reg64::Rsp, ir_value_off(value), src);
 }
 
-fn emit_ir_op(e: &mut Emit, idx: usize, op: ir::IrOp) -> Option<()> {
+/// M11.8 peephole: load `a` into RAX unless it is already there. Every IR op
+/// leaves its result in RAX immediately before storing it to its slot, and the
+/// next op's first read happens before RAX is clobbered — so when this op's
+/// first operand is the previous op's value (`prev`), the slot reload is dead.
+/// Only the first-operand-into-RAX load is elided; every other read still goes
+/// through the slot, so the stack-slot model is otherwise unchanged.
+fn load_first(e: &mut Emit, a: ir::ValueId, prev: Option<ir::ValueId>) {
+    if prev.map(|p| p.idx()) != Some(a.idx()) {
+        load_ir_value(e, a, Reg64::Rax);
+    }
+}
+
+fn emit_ir_op(e: &mut Emit, idx: usize, op: ir::IrOp, prev: Option<ir::ValueId>) -> Option<()> {
     use ir::IrOp;
     match op {
         IrOp::ReadXreg(r) => load_xreg(e, Reg64::Rax, r),
         IrOp::ConstI64(c) => e.mov_ri64(Reg64::Rax, c as u64),
 
-        IrOp::Add(a, b) => emit_ir_bin(e, a, b, Alu::Add, false),
-        IrOp::Sub(a, b) => emit_ir_bin(e, a, b, Alu::Sub, false),
-        IrOp::And(a, b) => emit_ir_bin(e, a, b, Alu::And, false),
-        IrOp::Or(a, b) => emit_ir_bin(e, a, b, Alu::Or, false),
-        IrOp::Xor(a, b) => emit_ir_bin(e, a, b, Alu::Xor, false),
-        IrOp::Mul(a, b) => emit_ir_bin(e, a, b, Alu::Mul, false),
+        IrOp::Add(a, b) => emit_ir_bin(e, a, b, Alu::Add, false, prev),
+        IrOp::Sub(a, b) => emit_ir_bin(e, a, b, Alu::Sub, false, prev),
+        IrOp::And(a, b) => emit_ir_bin(e, a, b, Alu::And, false, prev),
+        IrOp::Or(a, b) => emit_ir_bin(e, a, b, Alu::Or, false, prev),
+        IrOp::Xor(a, b) => emit_ir_bin(e, a, b, Alu::Xor, false, prev),
+        IrOp::Mul(a, b) => emit_ir_bin(e, a, b, Alu::Mul, false, prev),
 
-        IrOp::AddI(a, imm) => emit_ir_imm(e, a, imm, Alu::Add, false),
-        IrOp::AndI(a, imm) => emit_ir_imm(e, a, imm, Alu::And, false),
-        IrOp::OrI(a, imm) => emit_ir_imm(e, a, imm, Alu::Or, false),
-        IrOp::XorI(a, imm) => emit_ir_imm(e, a, imm, Alu::Xor, false),
+        IrOp::AddI(a, imm) => emit_ir_imm(e, a, imm, Alu::Add, false, prev),
+        IrOp::AndI(a, imm) => emit_ir_imm(e, a, imm, Alu::And, false, prev),
+        IrOp::OrI(a, imm) => emit_ir_imm(e, a, imm, Alu::Or, false, prev),
+        IrOp::XorI(a, imm) => emit_ir_imm(e, a, imm, Alu::Xor, false, prev),
 
-        IrOp::SltS(a, b) => emit_ir_slt(e, a, b, XCond::L),
-        IrOp::SltU(a, b) => emit_ir_slt(e, a, b, XCond::B),
-        IrOp::SltIS(a, imm) => emit_ir_slti(e, a, imm, XCond::L),
-        IrOp::SltIU(a, imm) => emit_ir_slti(e, a, imm, XCond::B),
+        IrOp::SltS(a, b) => emit_ir_slt(e, a, b, XCond::L, prev),
+        IrOp::SltU(a, b) => emit_ir_slt(e, a, b, XCond::B, prev),
+        IrOp::SltIS(a, imm) => emit_ir_slti(e, a, imm, XCond::L, prev),
+        IrOp::SltIU(a, imm) => emit_ir_slti(e, a, imm, XCond::B, prev),
 
-        IrOp::Sll(a, b) => emit_ir_shift(e, a, b, Shift::Shl, false),
-        IrOp::Srl(a, b) => emit_ir_shift(e, a, b, Shift::Shr, false),
-        IrOp::Sra(a, b) => emit_ir_shift(e, a, b, Shift::Sar, false),
-        IrOp::SllI(a, shamt) => emit_ir_shift_imm(e, a, shamt, Shift::Shl, false),
-        IrOp::SrlI(a, shamt) => emit_ir_shift_imm(e, a, shamt, Shift::Shr, false),
-        IrOp::SraI(a, shamt) => emit_ir_shift_imm(e, a, shamt, Shift::Sar, false),
+        IrOp::Sll(a, b) => emit_ir_shift(e, a, b, Shift::Shl, false, prev),
+        IrOp::Srl(a, b) => emit_ir_shift(e, a, b, Shift::Shr, false, prev),
+        IrOp::Sra(a, b) => emit_ir_shift(e, a, b, Shift::Sar, false, prev),
+        IrOp::SllI(a, shamt) => emit_ir_shift_imm(e, a, shamt, Shift::Shl, false, prev),
+        IrOp::SrlI(a, shamt) => emit_ir_shift_imm(e, a, shamt, Shift::Shr, false, prev),
+        IrOp::SraI(a, shamt) => emit_ir_shift_imm(e, a, shamt, Shift::Sar, false, prev),
 
-        IrOp::SllW(a, b) => emit_ir_shift(e, a, b, Shift::Shl, true),
-        IrOp::SrlW(a, b) => emit_ir_shift(e, a, b, Shift::Shr, true),
-        IrOp::SraW(a, b) => emit_ir_shift(e, a, b, Shift::Sar, true),
-        IrOp::SllIW(a, shamt) => emit_ir_shift_imm(e, a, shamt, Shift::Shl, true),
-        IrOp::SrlIW(a, shamt) => emit_ir_shift_imm(e, a, shamt, Shift::Shr, true),
-        IrOp::SraIW(a, shamt) => emit_ir_shift_imm(e, a, shamt, Shift::Sar, true),
+        IrOp::SllW(a, b) => emit_ir_shift(e, a, b, Shift::Shl, true, prev),
+        IrOp::SrlW(a, b) => emit_ir_shift(e, a, b, Shift::Shr, true, prev),
+        IrOp::SraW(a, b) => emit_ir_shift(e, a, b, Shift::Sar, true, prev),
+        IrOp::SllIW(a, shamt) => emit_ir_shift_imm(e, a, shamt, Shift::Shl, true, prev),
+        IrOp::SrlIW(a, shamt) => emit_ir_shift_imm(e, a, shamt, Shift::Shr, true, prev),
+        IrOp::SraIW(a, shamt) => emit_ir_shift_imm(e, a, shamt, Shift::Sar, true, prev),
 
-        IrOp::AddIW(a, imm) => emit_ir_imm(e, a, imm, Alu::Add, true),
-        IrOp::AddW(a, b) => emit_ir_bin(e, a, b, Alu::Add, true),
-        IrOp::SubW(a, b) => emit_ir_bin(e, a, b, Alu::Sub, true),
-        IrOp::MulW(a, b) => emit_ir_bin(e, a, b, Alu::Mul, true),
+        IrOp::AddIW(a, imm) => emit_ir_imm(e, a, imm, Alu::Add, true, prev),
+        IrOp::AddW(a, b) => emit_ir_bin(e, a, b, Alu::Add, true, prev),
+        IrOp::SubW(a, b) => emit_ir_bin(e, a, b, Alu::Sub, true, prev),
+        IrOp::MulW(a, b) => emit_ir_bin(e, a, b, Alu::Mul, true, prev),
 
         IrOp::Load { .. }
         | IrOp::Store { .. }
@@ -1328,8 +1341,8 @@ fn emit_ir_op(e: &mut Emit, idx: usize, op: ir::IrOp) -> Option<()> {
     Some(())
 }
 
-fn emit_ir_bin(e: &mut Emit, a: ir::ValueId, b: ir::ValueId, op: Alu, word: bool) {
-    load_ir_value(e, a, Reg64::Rax);
+fn emit_ir_bin(e: &mut Emit, a: ir::ValueId, b: ir::ValueId, op: Alu, word: bool, prev: Option<ir::ValueId>) {
+    load_first(e, a, prev);
     load_ir_value(e, b, Reg64::Rcx);
     if word {
         match op {
@@ -1353,8 +1366,8 @@ fn emit_ir_bin(e: &mut Emit, a: ir::ValueId, b: ir::ValueId, op: Alu, word: bool
     }
 }
 
-fn emit_ir_imm(e: &mut Emit, a: ir::ValueId, imm: i64, op: Alu, word: bool) {
-    load_ir_value(e, a, Reg64::Rax);
+fn emit_ir_imm(e: &mut Emit, a: ir::ValueId, imm: i64, op: Alu, word: bool, prev: Option<ir::ValueId>) {
+    load_first(e, a, prev);
     if word {
         match op {
             Alu::Add => e.add_ri32_32(Reg64::Rax, imm as i32),
@@ -1393,20 +1406,20 @@ fn emit_ir_imm(e: &mut Emit, a: ir::ValueId, imm: i64, op: Alu, word: bool) {
     }
 }
 
-fn emit_ir_slt(e: &mut Emit, a: ir::ValueId, b: ir::ValueId, cond: XCond) {
-    load_ir_value(e, a, Reg64::Rax);
+fn emit_ir_slt(e: &mut Emit, a: ir::ValueId, b: ir::ValueId, cond: XCond, prev: Option<ir::ValueId>) {
+    load_first(e, a, prev);
     load_ir_value(e, b, Reg64::Rcx);
     emit_cmp_set(e, cond);
 }
 
-fn emit_ir_slti(e: &mut Emit, a: ir::ValueId, imm: i64, cond: XCond) {
-    load_ir_value(e, a, Reg64::Rax);
+fn emit_ir_slti(e: &mut Emit, a: ir::ValueId, imm: i64, cond: XCond, prev: Option<ir::ValueId>) {
+    load_first(e, a, prev);
     e.mov_ri64(Reg64::Rcx, imm as u64);
     emit_cmp_set(e, cond);
 }
 
-fn emit_ir_shift(e: &mut Emit, a: ir::ValueId, b: ir::ValueId, op: Shift, word: bool) {
-    load_ir_value(e, a, Reg64::Rax);
+fn emit_ir_shift(e: &mut Emit, a: ir::ValueId, b: ir::ValueId, op: Shift, word: bool, prev: Option<ir::ValueId>) {
+    load_first(e, a, prev);
     load_ir_value(e, b, Reg64::Rcx);
     if word {
         e.shift_rcl32(Reg64::Rax, op);
@@ -1416,8 +1429,8 @@ fn emit_ir_shift(e: &mut Emit, a: ir::ValueId, b: ir::ValueId, op: Shift, word: 
     }
 }
 
-fn emit_ir_shift_imm(e: &mut Emit, a: ir::ValueId, shamt: u8, op: Shift, word: bool) {
-    load_ir_value(e, a, Reg64::Rax);
+fn emit_ir_shift_imm(e: &mut Emit, a: ir::ValueId, shamt: u8, op: Shift, word: bool, prev: Option<ir::ValueId>) {
+    load_first(e, a, prev);
     if word {
         e.shift_ri32(Reg64::Rax, op, shamt);
         e.cdqe();
