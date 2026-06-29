@@ -618,3 +618,85 @@ neither re-hashes nor re-parses. Until then, the honest guidance is:
 - If a cheaper key is pursued before M14, keep SHA-256 *inside* the file and
   verify it on hit; only the *lookup* key may be cheap, and a verified strong
   hash must still gate acceptance.
+
+---
+
+## M11 close-out (M11.7–M11.9, 2026-06)
+
+Loose ends from the corrected M11.6 status, addressed (CI hardening
+intentionally postponed to a later milestone).
+
+### M11.7 — Independent JIT conformance pass
+
+The conformance suite (`tests/upstream_riscv_tests.rs`) previously ran only
+`Engine::{Ref, Fast}`; the JIT was checked only indirectly by the differential
+diff. Added a JIT leg that runs the full `rv64u*` corpus through `run_jit` and
+asserts the HTIF `tohost == 1` pass signal directly. A JIT regression now
+fails conformance on its own.
+
+It immediately paid for itself: it surfaced an **engine-wide FP bug** the
+differential diff could never catch (ref and jit were equally wrong, so they
+agreed). `fadd`/`fdiv`/`fsqrt` wrote the host FPU's NaN bits, but RISC-V
+mandates the canonical quiet NaN (f32 `0x7fc00000`, f64 `0x7ff8…`). e.g.
+`Inf + (-Inf)` failed the exact-bits check in `rv64uf/ud` `fadd` subtest 11 and
+`fdiv`. Fixed by canonicalizing NaN results across all FP arithmetic
+(add/sub/mul/div/sqrt/fma) and the both-NaN `fmin`/`fmax` case in
+`risky-core` — so all three engines benefit (the JIT routes FP through the
+interpreter step).
+
+**Result:** 6/6 conformance groups green across Ref, Fast, and JIT
+(18/18 tests, debug and release). The "6/6 / all green" claim is now true; it
+previously was not even for Ref (`fadd`/`fdiv` flag-subtests failed).
+
+### M11.8 — x86_64 IR peephole (redundant-reload elimination)
+
+The stack-slot IR backend reloaded every operand from its slot, even though
+each op leaves its result in RAX immediately before storing it. Added a
+forwarding peephole: when an op's first operand is the previous op's value, the
+slot reload into RAX is elided (the value is already there). Only the
+first-operand-into-RAX load is touched; every other read still goes through the
+slot, so the model is otherwise unchanged. Constant-building chains
+(`lui → addiw → slli → addi`, common in the corpus) drop one `mov` per op.
+
+Correctness verified against the **full conformance corpus × 3 engines + the
+differential diff, in both debug and release** — the strongest available net
+for a codegen change.
+
+This is a bounded win, not the full fix. **A real x86_64 IR register allocator
+remains future work** — the backend still spills every SSA value to a stack
+slot rather than keeping live values in registers, and loads/stores/div/rem/
+high-mul/indirect IR shapes still fall back to the direct emitter. x86_64 is at
+*correctness* parity with AArch64, not *performance* parity.
+
+### M11.9 — SparsePages cache sharing + backend-aware key + x86_64 coverage
+
+- SparsePages JIT cache moved from a private per-Runtime cache (recompiled for
+  every instance) to a Module-held `jit_cache_sparse`, shared across instances.
+  A `CompileCounter` test confirms the second SparsePages instance pays zero
+  cold-start compiles.
+- The OnDisk cache key is now backend-aware (`contig`/`sparse` filename tag),
+  so the two backends' caches can never cross-load — the prerequisite the
+  roadmap named for sparse persistence.
+- Enabled the SparsePages JIT runtime tests and the `.jit.sparse` Criterion
+  variant on x86_64 (were aarch64-only).
+
+**Deferred (documented):** on-disk *persistence* of compiled blocks is only
+safe same-process today. JIT'd helper calls bake absolute helper addresses
+(`mov rax, <addr>; call rax`), so a cross-process reload would call stale
+addresses — this affects ContigArena too, and is why even the corrected M11.6
+warm-cache reload is an in-process measurement. A correct cross-process cache
+needs helper relocation on reload, folded into the M14 `.risky` format work.
+
+### Status after close-out
+
+| Item | State |
+| --- | --- |
+| JIT conformance (independent, 6/6 × 3 engines) | ✅ done (M11.7) |
+| FP NaN canonicalization (all engines) | ✅ done (M11.7) |
+| x86_64 IR redundant-reload peephole | ✅ done (M11.8) |
+| x86_64 IR register allocator / full op coverage | ⏳ future perf work |
+| SparsePages cross-instance cache sharing | ✅ done (M11.9) |
+| Backend-aware OnDisk key | ✅ done (M11.9) |
+| x86_64 SparsePages JIT test + bench coverage | ✅ done (M11.9) |
+| Cross-process OnDisk persistence (helper relocation) | ⏳ deferred to M14 |
+| CI hardening (release leg, fixtures, run-not-compile) | ⏸ postponed (later milestone) |
