@@ -814,7 +814,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
             RunMode::Userspace => {
                 state.syscalls += 1;
                 let (nr, args) = extract_args(&self.cpu);
-                self.trace_syscall(nr);
+                self.trace_syscall(nr, &args);
                 let ctx = SyscallContext {
                     cpu: &mut self.cpu,
                     mem: &mut self.mem,
@@ -872,9 +872,9 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
 
     /// Fire the tracer's `on_syscall` hook, if a tracer is attached.
     #[inline]
-    fn trace_syscall(&self, nr: u64) {
+    fn trace_syscall(&self, nr: u64, args: &[u64; 6]) {
         if let Some(t) = &self.cfg.tracer {
-            t.on_syscall(nr);
+            t.on_syscall(nr, args);
         }
     }
 
@@ -950,7 +950,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                         RunMode::Userspace => {
                             state.syscalls += 1;
                             let (nr, args) = extract_args(&self.cpu);
-                            self.trace_syscall(nr);
+                            self.trace_syscall(nr, &args);
                             let ctx = SyscallContext {
                                 cpu: &mut self.cpu,
                                 mem: &mut self.mem,
@@ -1016,7 +1016,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                         RunMode::Userspace => {
                             state.syscalls += 1;
                             let (nr, args) = extract_args(&self.cpu);
-                            self.trace_syscall(nr);
+                            self.trace_syscall(nr, &args);
                             let ctx = SyscallContext {
                                 cpu: &mut self.cpu,
                                 mem: &mut self.mem,

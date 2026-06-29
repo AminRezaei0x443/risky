@@ -46,10 +46,13 @@ pub trait Tracer: Send + Sync {
         let _ = (pc, hit);
     }
 
-    /// The guest executed `ECALL`; `nr` is the syscall number in `a7`.
-    /// Fires before the handler runs, under every engine.
-    fn on_syscall(&self, nr: u64) {
-        let _ = nr;
+    /// The guest executed `ECALL`; `nr` is the syscall number in `a7`,
+    /// and `args` are the six argument registers `a0..a5` (M12.10). Fires
+    /// before the handler runs, under every engine. Surfacing the args lets
+    /// the capability layer (M13) audit or deny by argument — e.g. which path
+    /// an `openat` targets — not just by opcode.
+    fn on_syscall(&self, nr: u64, args: &[u64; 6]) {
+        let _ = (nr, args);
     }
 
     /// A resource limit was hit and the run is about to return

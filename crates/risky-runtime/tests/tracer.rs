@@ -27,7 +27,7 @@ impl Tracer for RecordingTracer {
     fn on_jit_dispatch(&self, _pc: u64, _hit: bool) {
         self.dispatches.fetch_add(1, Ordering::Relaxed);
     }
-    fn on_syscall(&self, _nr: u64) {
+    fn on_syscall(&self, _nr: u64, _args: &[u64; 6]) {
         self.syscalls.fetch_add(1, Ordering::Relaxed);
     }
     fn on_limit(&self, which: &str) {
@@ -112,4 +112,41 @@ fn no_tracer_by_default() {
     matches!(r, risky_runtime::CallResult::Returned { a0: 8, .. })
         .then_some(())
         .expect("add_one(7) should return 8");
+}
+
+/// M12.10: the syscall hook now receives the argument registers, not just the
+/// number — so the capability layer can gate by argument. The `hello` fixture
+/// does `write(fd=1, buf, len=17)`; assert the tracer observes those args.
+#[test]
+fn on_syscall_receives_args() {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../elfs/hello/target/riscv64imac-unknown-none-elf/release/hello");
+    if !p.exists() {
+        eprintln!("skip: {p:?} not built");
+        return;
+    }
+    let module = Module::from_elf(std::fs::read(&p).unwrap(), &ModuleConfig::new()).unwrap();
+
+    #[derive(Default)]
+    struct ArgCapture(Mutex<Vec<(u64, [u64; 6])>>);
+    impl Tracer for ArgCapture {
+        fn on_syscall(&self, nr: u64, args: &[u64; 6]) {
+            self.0.lock().unwrap().push((nr, *args));
+        }
+    }
+
+    let cap = Arc::new(ArgCapture::default());
+    let mut rt =
+        Runtime::instantiate(&module, RuntimeConfig::default().with_tracer(cap.clone())).unwrap();
+    rt.syscalls.passthrough_io = false;
+    let _ = rt.run();
+
+    let calls = cap.0.lock().unwrap();
+    // RV64 Linux `write` is syscall 64; a0 = fd (stdout = 1), a2 = len.
+    let write = calls
+        .iter()
+        .find(|(nr, _)| *nr == 64)
+        .expect("write syscall observed via tracer");
+    assert_eq!(write.1[0], 1, "write fd arg (a0) should be stdout");
+    assert_eq!(write.1[2], 17, "write len arg (a2) should be 17");
 }

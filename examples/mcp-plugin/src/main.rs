@@ -53,7 +53,7 @@ impl Tracer for Metering {
     fn on_block_compile(&self, _pc: u64, _ops: usize) {
         self.compiles.fetch_add(1, Ordering::Relaxed);
     }
-    fn on_syscall(&self, _nr: u64) {
+    fn on_syscall(&self, _nr: u64, _args: &[u64; 6]) {
         self.syscalls.fetch_add(1, Ordering::Relaxed);
     }
     fn on_cap_check(&self, _op: &CapCheck, decision: &CapDecision) {
