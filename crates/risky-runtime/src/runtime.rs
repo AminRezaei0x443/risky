@@ -686,13 +686,15 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
             cfg,
             limit_state: LimitState::new(),
             predecoded: module.predecoded.clone(),
-            // SparsePages JIT (M10.6): use a private cache, not the
-            // Module's. The Module's cache holds blocks compiled for
-            // `BackendKind::ContigArena`; sharing it across backends
-            // would dispatch wrong-backend code. A future enhancement
-            // could split Module's cache by backend.
+            // SparsePages JIT (M10.6 → M11.9): use the Module's dedicated
+            // SparsePages cache (`jit_cache_sparse`), compiled for
+            // `BackendKind::SparsePages`. It is kept separate from the
+            // ContigArena cache so a backend mismatch can never dispatch
+            // wrong-backend code, but is now shared across SparsePages
+            // instances of the same Module instead of being recompiled per
+            // instance.
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-            jit_cache: Arc::new(crate::jit::JitBlockCache::new()),
+            jit_cache: module.jit_cache_sparse.clone(),
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             jit_local: std::collections::HashMap::new(),
         })

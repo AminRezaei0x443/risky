@@ -62,6 +62,15 @@ pub struct Module {
     /// running on different threads.
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) jit_cache: Arc<crate::jit::JitBlockCache>,
+    /// Per-Module shared JIT cache for the SparsePages backend. SparsePages
+    /// emits different machine code than ContigArena (always-helper, no inline
+    /// fast path), so it needs its own cache. Holding it on the Module (it was
+    /// previously a private per-Runtime cache that recompiled for every
+    /// instance) lets multiple SparsePages instances share compiled blocks.
+    /// In-memory only for now — on-disk persistence waits on cross-process
+    /// helper relocation (M11.9 notes).
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    pub(crate) jit_cache_sparse: Arc<crate::jit::JitBlockCache>,
 }
 
 impl std::fmt::Debug for Module {
@@ -114,11 +123,16 @@ impl Module {
 
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         let jit_cache = if let Some(dir) = &cfg.code_cache_dir {
-            let disk = crate::jit::OnDiskCache::new(dir, &bytes);
+            let disk =
+                crate::jit::OnDiskCache::new(dir, &bytes, risky_jit::BackendKind::ContigArena);
             crate::jit::JitBlockCache::from_ondisk(disk)
         } else {
             Arc::new(crate::jit::JitBlockCache::new())
         };
+        // SparsePages gets a Module-shared in-memory cache so its instances
+        // reuse compiled blocks instead of recompiling per instance.
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        let jit_cache_sparse = Arc::new(crate::jit::JitBlockCache::new());
 
         Ok(Self {
             bytes,
@@ -128,6 +142,8 @@ impl Module {
             predecoded: Arc::new(predecoded),
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             jit_cache,
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            jit_cache_sparse,
         })
     }
 

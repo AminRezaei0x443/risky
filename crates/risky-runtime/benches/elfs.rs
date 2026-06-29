@@ -110,7 +110,9 @@ fn bench_fixture(c: &mut Criterion, name: &str, group: &str, path: PathBuf) {
             black_box(rt.run_fast());
         });
     });
-    #[cfg(target_arch = "aarch64")]
+    // M11.9: SparsePages JIT now runs on x86_64 too, so `.jit.sparse` is no
+    // longer an aarch64-only Criterion variant.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     g.bench_function(format!("{name}.jit.sparse"), |b| {
         b.iter(|| {
             let mut rt = Runtime::instantiate_sparse(black_box(&module), RuntimeConfig::default())
