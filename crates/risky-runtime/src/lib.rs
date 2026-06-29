@@ -68,6 +68,7 @@
 
 #[cfg(feature = "experimental-async")]
 mod async_run;
+mod audit;
 mod caps;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 mod jit;
@@ -90,6 +91,7 @@ pub use runtime::{
     RunOutcome, Runtime, RuntimeBuilder, RuntimeConfig, RuntimeError, Snapshot,
 };
 pub use risky_syscall::AllocError;
+pub use audit::{syscall_name, SyscallAudit, SyscallRecord};
 pub use tracer::Tracer;
 pub use typed::{HostArg, HostArgs, HostInt, StagedArgs, TypedCallError, TypedCallResult};
 
