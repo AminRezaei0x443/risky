@@ -17,7 +17,12 @@ use std::path::{Path, PathBuf};
 const ISA_DIR: &str = "../../.local/riscv-tests/isa";
 
 #[derive(Copy, Clone)]
-enum Engine { Ref, Fast }
+enum Engine {
+    Ref,
+    Fast,
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    Jit,
+}
 
 #[derive(Debug)]
 enum TestResult {
@@ -53,6 +58,8 @@ fn run_one_with(elf_path: &Path, engine: Engine) -> TestResult {
     let outcome = match engine {
         Engine::Ref => rt.run(),
         Engine::Fast => rt.run_fast(),
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        Engine::Jit => rt.run_jit(),
     };
     match outcome {
         RunOutcome::TestSignal { raw } => {
@@ -190,4 +197,41 @@ fn upstream_rv64uf_fast() {
 #[test]
 fn upstream_rv64ud_fast() {
     run_corpus_with("rv64ud[fast]", "rv64ud-p-", &[], Engine::Fast);
+}
+
+// ---- M11.7: independent JIT conformance pass. Previously the JIT was only
+// checked indirectly by the differential diff (jit-vs-ref); these run the full
+// rv64u* corpus *through the JIT* and assert the HTIF `tohost == 1` pass
+// signal directly, so a JIT regression fails conformance on its own.
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn upstream_rv64ui_jit() {
+    run_corpus_with("rv64ui[jit]", "rv64ui-p-",
+        &["rv64ui-p-ma_data", "rv64ui-p-ma_data.dump"], Engine::Jit);
+}
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn upstream_rv64um_jit() {
+    run_corpus_with("rv64um[jit]", "rv64um-p-", &[], Engine::Jit);
+}
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn upstream_rv64ua_jit() {
+    run_corpus_with("rv64ua[jit]", "rv64ua-p-", &[], Engine::Jit);
+}
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn upstream_rv64uc_jit() {
+    run_corpus_with("rv64uc[jit]", "rv64uc-p-", &[], Engine::Jit);
+}
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn upstream_rv64uf_jit() {
+    run_corpus_with("rv64uf[jit]", "rv64uf-p-", &[], Engine::Jit);
+}
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn upstream_rv64ud_jit() {
+    run_corpus_with("rv64ud[jit]", "rv64ud-p-", &[], Engine::Jit);
 }
