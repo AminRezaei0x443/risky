@@ -3,7 +3,7 @@
 //! v0 covers the unprivileged RV64I base. M/A/F/D/C land in M1.
 
 /// Decoded RV64I instruction. Field naming matches the ISA manual.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Instr {
     // ---- U-type
     Lui { rd: u8, imm: i64 },

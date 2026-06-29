@@ -13,7 +13,6 @@ workspace = true
 [dependencies]
 thiserror.workspace = true
 libm.workspace = true
-serde.workspace = true
 
 [dev-dependencies]
 risky-memory.workspace = true
