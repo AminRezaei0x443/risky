@@ -122,3 +122,31 @@ fn cap_variants_construct() {
     let _: Cap = Cap::Rng { source: RngSource::Deterministic { seed: 42 } };
     let _: Cap = Cap::Cycles { max: 0 };
 }
+
+/// M13.7: PathPattern matching (exact / prefix / glob) and Cap::File scope.
+#[test]
+fn path_pattern_matching_and_file_scope() {
+    use risky_runtime::{Cap, Caps, FileOps, PathPattern};
+
+    assert!(PathPattern::Exact("/etc/hosts".into()).matches("/etc/hosts"));
+    assert!(!PathPattern::Exact("/etc/hosts".into()).matches("/etc/hostsX"));
+    assert!(PathPattern::Prefix("/tmp/safe/".into()).matches("/tmp/safe/a.txt"));
+    assert!(!PathPattern::Prefix("/tmp/safe/".into()).matches("/etc/passwd"));
+    assert!(PathPattern::any().matches("/anything/at/all"));
+    assert!(PathPattern::Glob("/var/log/*.log".into()).matches("/var/log/app.log"));
+    assert!(!PathPattern::Glob("/var/log/*.log".into()).matches("/var/log/app.txt"));
+    assert!(PathPattern::Glob("/data/202?/*".into()).matches("/data/2026/jan"));
+
+    // Cap::File scope: only /tmp/safe/* is allowed.
+    let caps = Caps::empty().grant(Cap::File {
+        paths: vec![PathPattern::Prefix("/tmp/safe/".into())],
+        ops: FileOps::ALL,
+    });
+    assert!(caps.allows_file_path("/tmp/safe/data.bin"));
+    assert!(!caps.allows_file_path("/etc/passwd"));
+
+    // permissive_legacy allows every path.
+    assert!(Caps::permissive_legacy().allows_file_path("/etc/passwd"));
+    // empty grants nothing.
+    assert!(!Caps::empty().allows_file_path("/tmp/safe/x"));
+}

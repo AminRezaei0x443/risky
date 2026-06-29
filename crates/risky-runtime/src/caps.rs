@@ -104,6 +104,46 @@ impl PathPattern {
     pub fn any() -> Self {
         PathPattern::Prefix(String::new())
     }
+
+    /// M13.7: does this pattern match `path`? `Exact` is string equality,
+    /// `Prefix` is `starts_with` (so `Prefix("")` matches everything), and
+    /// `Glob` supports `*` (any run, non-`/`-crossing is *not* enforced) and
+    /// `?` (any single char).
+    #[must_use]
+    pub fn matches(&self, path: &str) -> bool {
+        match self {
+            PathPattern::Exact(p) => p == path,
+            PathPattern::Prefix(p) => path.starts_with(p.as_str()),
+            PathPattern::Glob(g) => glob_match(g.as_bytes(), path.as_bytes()),
+        }
+    }
+}
+
+/// Minimal shell-style glob: `*` matches any (possibly empty) run, `?` any
+/// single byte, everything else literal. Iterative backtracking — no regex.
+fn glob_match(pat: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star, mut mark) = (None, 0usize);
+    while t < text.len() {
+        if p < pat.len() && (pat[p] == b'?' || pat[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pat.len() && pat[p] == b'*' {
+            star = Some(p);
+            mark = t;
+            p += 1;
+        } else if let Some(sp) = star {
+            p = sp + 1;
+            mark += 1;
+            t = mark;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == b'*' {
+        p += 1;
+    }
+    p == pat.len()
 }
 
 /// Operation set for [`Cap::File`]. Each field independently grants
@@ -203,6 +243,17 @@ impl Caps {
     /// Iterate all granted caps in declaration order.
     pub fn iter(&self) -> impl Iterator<Item = &Cap> {
         self.granted.iter()
+    }
+
+    /// M13.7: is `path` within the scope of some granted [`Cap::File`]? True
+    /// iff at least one `Cap::File` carries a [`PathPattern`] matching `path`.
+    /// (`permissive_legacy` grants `PathPattern::any()`, so it matches all.)
+    #[must_use]
+    pub fn allows_file_path(&self, path: &str) -> bool {
+        self.iter().any(|c| match c {
+            Cap::File { paths, .. } => paths.iter().any(|p| p.matches(path)),
+            _ => false,
+        })
     }
 
     /// Number of grants in the set.

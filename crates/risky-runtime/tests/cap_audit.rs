@@ -33,6 +33,7 @@ impl Tracer for CapAuditTracer {
     fn on_cap_check(&self, op: &CapCheck, decision: &CapDecision) {
         let op_kind = match op {
             CapCheck::MemAlloc { .. } => "MemAlloc",
+            CapCheck::Syscall { .. } => "Syscall",
         };
         let decision_kind = match decision {
             CapDecision::Allow => "Allow".to_string(),

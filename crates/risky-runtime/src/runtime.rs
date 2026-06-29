@@ -1,6 +1,8 @@
 //! Mutable instance state and the M0 run loop.
 
-use crate::caps::{CapCheck, CapDecision, CapMediator, Caps, Manifest, ManifestError, Mediator};
+use crate::caps::{
+    CapCheck, CapDecision, CapMediator, Caps, DenyReason, Manifest, ManifestError, Mediator,
+};
 use crate::limits::{LimitState, Limits};
 use crate::module::Module;
 use crate::tracer::Tracer;
@@ -857,15 +859,42 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
         }
     }
 
-    /// M13.5: consult the capability mediator before a boundary-crossing
-    /// syscall, firing the `on_cap_check` audit hook for the decision.
+    /// M13.5/M13.7: consult the capability mediator before a boundary-crossing
+    /// syscall, firing the `on_cap_check` audit hook for the (single) final
+    /// decision. M13.7 adds `openat` path-scope: even when the `File` *kind*
+    /// is granted, the target path must match a granted `Cap::File` pattern.
     fn gate_syscall(&self, nr: u64, args: &[u64; 6]) -> CapDecision {
         let op = CapCheck::Syscall { nr, args: *args };
-        let decision = self.mediator.check(op);
+        let mut decision = self.mediator.check(op);
+        if matches!(decision, CapDecision::Allow) && nr == 56 {
+            // openat(dirfd, pathname, flags, mode): a1 is the path pointer.
+            if let Some(path) = self.read_cstr(args[1]) {
+                if !self.cfg.caps.allows_file_path(&path) {
+                    decision = CapDecision::Deny(DenyReason::OutOfScope {
+                        detail: format!("openat path `{path}` outside granted Cap::File scope"),
+                    });
+                }
+            }
+        }
         if let Some(t) = &self.cfg.tracer {
             t.on_cap_check(&op, &decision);
         }
         decision
+    }
+
+    /// Read a NUL-terminated C string from guest memory (capped at 4096
+    /// bytes). Returns `None` on a fault, non-UTF-8, or no terminator in range.
+    fn read_cstr(&self, mut addr: u64) -> Option<String> {
+        let mut bytes = Vec::new();
+        for _ in 0..4096 {
+            let b = self.mem.read_u8(addr).ok()?;
+            if b == 0 {
+                return String::from_utf8(bytes).ok();
+            }
+            bytes.push(b);
+            addr = addr.wrapping_add(1);
+        }
+        None
     }
 
     /// Trace + capability-gate + dispatch one Userspace syscall. Shared by
