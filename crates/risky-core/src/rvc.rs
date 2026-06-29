@@ -58,8 +58,20 @@ pub fn decompress(c: u16) -> u32 {
             let uimm = (bits(c, 12, 10) << 3) | (bits(c, 6, 5) << 6);
             encode_s(0b0100011, 0b011, rd_p(rs1p), rd_p(rs2p), uimm as i32)
         }
-        // c.fld / c.fsd are FP, not in M1-without-F/D
-        (0b00, 0b001) | (0b00, 0b101) => 0,
+        (0b00, 0b001) => {
+            // c.fld rd', uimm(rs1')  (FP dest; same offset layout as c.ld)
+            let rdp = bits(c, 4, 2) as u8;
+            let rs1p = bits(c, 9, 7) as u8;
+            let uimm = (bits(c, 12, 10) << 3) | (bits(c, 6, 5) << 6);
+            encode_i(0b0000111, rd_p(rdp), 0b011, rd_p(rs1p), uimm as i32)
+        }
+        (0b00, 0b101) => {
+            // c.fsd rs2', uimm(rs1')  (FP src; same offset layout as c.sd)
+            let rs2p = bits(c, 4, 2) as u8;
+            let rs1p = bits(c, 9, 7) as u8;
+            let uimm = (bits(c, 12, 10) << 3) | (bits(c, 6, 5) << 6);
+            encode_s(0b0100111, 0b011, rd_p(rs1p), rd_p(rs2p), uimm as i32)
+        }
         // 0b00, 0b100 is reserved
         (0b00, 0b100) => 0,
 
@@ -255,8 +267,18 @@ pub fn decompress(c: u16) -> u32 {
             let uimm = (bits(c, 9, 7) << 6) | (bits(c, 12, 10) << 3);
             encode_s(0b0100011, 0b011, REG_SP, rs2, uimm as i32)
         }
-        // FP-load/store with SP, and reserved
-        (0b10, 0b001) | (0b10, 0b101) => 0,
+        (0b10, 0b001) => {
+            // c.fldsp rd, uimm(sp)  (FP dest; f0 is valid, no rd!=0 check)
+            let rd = bits(c, 11, 7) as u8;
+            let uimm = (bits(c, 4, 2) << 6) | (bits(c, 12, 12) << 5) | (bits(c, 6, 5) << 3);
+            encode_i(0b0000111, rd, 0b011, REG_SP, uimm as i32)
+        }
+        (0b10, 0b101) => {
+            // c.fsdsp rs2, uimm(sp)  (FP src)
+            let rs2 = bits(c, 6, 2) as u8;
+            let uimm = (bits(c, 9, 7) << 6) | (bits(c, 12, 10) << 3);
+            encode_s(0b0100111, 0b011, REG_SP, rs2, uimm as i32)
+        }
 
         // Quadrant 3 is full 32-bit form; not handled here.
         _ => 0,
