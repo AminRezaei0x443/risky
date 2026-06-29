@@ -353,10 +353,22 @@ fn bench_module_load(c: &mut Criterion) {
     }
     let bytes = std::fs::read(&path).expect("read");
     let mut g = c.benchmark_group("module");
-    g.bench_function("musl_hello.load", |b| {
+    g.bench_function("musl_hello.from_elf", |b| {
         b.iter(|| {
             let module = Module::from_elf(black_box(bytes.clone()), &ModuleConfig::new())
                 .expect("parse");
+            black_box(module);
+        });
+    });
+    // M14: the same Module built from a pre-laid-out `.risky` blob, which skips
+    // ELF parsing and the predecode pass (only deserialization remains).
+    let blob = Module::from_elf(bytes.clone(), &ModuleConfig::new())
+        .expect("parse")
+        .to_risky();
+    g.bench_function("musl_hello.from_risky", |b| {
+        b.iter(|| {
+            let module =
+                Module::from_risky(black_box(&blob), &ModuleConfig::new()).expect("from_risky");
             black_box(module);
         });
     });

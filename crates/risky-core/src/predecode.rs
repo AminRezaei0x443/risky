@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 /// Slots that fall in the middle of a 4-byte instruction carry
 /// `length = 0` and `instr = Illegal` as a sentinel — they should never
 /// be entered directly via PC alignment with IALIGN = 16.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Slot {
     pub instr: Instr,
     pub length: u8,
@@ -28,7 +28,7 @@ impl Slot {
 }
 
 /// A contiguous region of predecoded executable bytes.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PredecodedRegion {
     /// Lowest guest PC covered by this region.
     pub base_pc: u64,
@@ -168,7 +168,7 @@ impl PredecodedRegion {
 /// Collection of predecoded regions for a module. Lookup is linear in the
 /// number of regions (typically 1–3 for a small binary) and O(1) within
 /// a region.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Predecoded {
     pub regions: Vec<PredecodedRegion>,
 }

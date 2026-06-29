@@ -84,7 +84,7 @@ pub use caps::{
     Mediator, ModuleHash, NetTarget, PathPattern, RngSource, syscall_required_cap,
 };
 pub use limits::{CancelToken, LimitState, Limits};
-pub use module::{Module, ModuleConfig};
+pub use module::{Module, ModuleConfig, ModuleError};
 pub use runtime::{
     CALL_RETURN_SENTINEL, CallError, CallResult, CallTarget, Engine, HeapLayout, RunMode,
     RunOutcome, Runtime, RuntimeBuilder, RuntimeConfig, RuntimeError, Snapshot,
