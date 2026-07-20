@@ -162,12 +162,26 @@ impl SparsePages {
     /// each successful read/write so subsequent accesses to the same
     /// page short-circuit the helper. Skipped (caller responsibility)
     /// when the page is being mutated via `map`/`unmap`/`protect`.
+    ///
+    /// M17.4 CoW safety: the cached perm **never advertises W for a
+    /// shared page**. The aarch64 inline-store fast path writes through
+    /// `jit_page_host` without consulting the `Arc` refcount, so a
+    /// still-shared page must fall to the store helper — whose
+    /// `data_mut()` does `Arc::make_mut` (the CoW copy) and then
+    /// re-refreshes this cache with the page uniquely owned, restoring
+    /// the inline-store path. Inline *loads* stay enabled on shared
+    /// pages (reads don't mutate).
     #[inline]
     fn refresh_jit_page_cache(&self, pn: u64) {
         if let Some(page) = self.pages.get(&pn) {
             self.jit_page_num.set(pn);
             self.jit_page_host.set(page.data.as_ptr());
-            self.jit_page_perm.set(page.perm.0);
+            let perm = if Arc::strong_count(&page.data) > 1 {
+                page.perm.0 & !Perm::W.0
+            } else {
+                page.perm.0
+            };
+            self.jit_page_perm.set(perm);
         } else {
             self.invalidate_jit_page_cache();
         }
@@ -667,5 +681,40 @@ mod tests {
         assert_eq!(writer.read_u64(0).unwrap(), 0xffff);
         assert_eq!(base.read_u64(0).unwrap(), 0);
         assert_eq!(clones[0].read_u64(0).unwrap(), 0);
+    }
+
+    #[test]
+    fn jit_cache_never_advertises_w_for_shared_pages() {
+        // M17.4: the aarch64 inline-store fast path writes through
+        // `jit_page_host` without a CoW check, so the cached perm must
+        // drop W while the page is shared — forcing the store helper,
+        // which does the `make_mut` copy.
+        let mut a = SparsePages::new();
+        a.map(0x1000, 0x1000, Perm::RW).unwrap();
+        a.write_u64(0x1000, 1).unwrap();
+        // Uniquely owned: full RW advertised after a refresh.
+        let _ = a.read_u64(0x1000).unwrap();
+        assert_eq!(a.jit_page_perm.get() & Perm::W.0, Perm::W.0);
+
+        // Shared with a clone: W masked on both sides after a refresh.
+        let b = a.cow_clone();
+        let _ = a.read_u64(0x1000).unwrap();
+        assert_eq!(a.jit_page_perm.get() & Perm::W.0, 0, "shared page must not cache W");
+        assert_eq!(a.jit_page_perm.get() & Perm::R.0, Perm::R.0, "inline loads stay enabled");
+        let _ = b.read_u64(0x1000).unwrap();
+        assert_eq!(b.jit_page_perm.get() & Perm::W.0, 0);
+
+        // A checked write unshares the page (make_mut); W comes back.
+        a.write_u64(0x1000, 2).unwrap();
+        assert_eq!(a.jit_page_perm.get() & Perm::W.0, Perm::W.0, "write unshares; W restored");
+        assert_eq!(b.read_u64(0x1000).unwrap(), 1, "clone kept the original bytes");
+
+        // Dropping the last sibling restores W on the survivor too.
+        let c = a.cow_clone();
+        let _ = a.read_u64(0x1000).unwrap();
+        assert_eq!(a.jit_page_perm.get() & Perm::W.0, 0);
+        drop(c);
+        let _ = a.read_u64(0x1000).unwrap();
+        assert_eq!(a.jit_page_perm.get() & Perm::W.0, Perm::W.0);
     }
 }

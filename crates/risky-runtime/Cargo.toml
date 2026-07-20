@@ -47,3 +47,7 @@ harness = false
 [[bench]]
 name = "compare"
 harness = false
+
+[[bench]]
+name = "cow"
+harness = false
