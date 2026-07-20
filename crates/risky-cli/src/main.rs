@@ -269,6 +269,10 @@ fn report(outcome: RunOutcome, instret: u64) -> ExitCode {
             eprintln!("risky: test signal {raw:#x} ({instret} instr)");
             ExitCode::from(1)
         }
+        RunOutcome::Halted(reason) => {
+            eprintln!("risky: halted by capability policy: {reason} ({instret} instr)");
+            ExitCode::from(126)
+        }
     }
 }
 

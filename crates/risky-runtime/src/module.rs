@@ -83,8 +83,10 @@ impl std::fmt::Debug for Module {
     }
 }
 
+/// Why building a [`Module`] failed.
 #[derive(Debug, Error)]
 pub enum ModuleError {
+    /// The ELF image failed to parse (bad header, unsupported layout).
     #[error("elf parse: {0}")]
     Elf(#[from] risky_elf::ElfError),
     /// The `.risky` blob did not start with the expected magic, used an

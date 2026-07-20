@@ -64,14 +64,16 @@ pub trait Tracer: Send + Sync {
     }
 
     /// The capability [`Mediator`](crate::Mediator) was consulted for
-    /// an operation (M13.2). Fires for both `Allow` and `Deny`
+    /// an operation (M13.2). Fires for `Allow`, `Deny`, and `Halt`
     /// decisions, before the gated operation runs. Use this to build
     /// an audit log of every capability a plugin touches.
     ///
-    /// Currently fires only from
-    /// [`Runtime::host_alloc`](crate::Runtime::host_alloc); future
-    /// M13.x gate sites (file/net/clock/rng/spawn syscalls) will all
-    /// route through this same hook.
+    /// Fire sites: [`Runtime::host_alloc`](crate::Runtime::host_alloc)
+    /// (M13.2) and every boundary-crossing syscall (M13.5/M13.7 —
+    /// file/net/clock/rng/spawn), including the M13.7 `openat`
+    /// path-scope check. When
+    /// [`halt_on_cap_deny`](crate::RuntimeConfig::halt_on_cap_deny)
+    /// escalates a denial, the hook sees the final `Halt` decision.
     fn on_cap_check(&self, op: &CapCheck, decision: &CapDecision) {
         let _ = (op, decision);
     }

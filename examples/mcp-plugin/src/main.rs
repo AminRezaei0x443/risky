@@ -59,7 +59,9 @@ impl Tracer for Metering {
     fn on_cap_check(&self, _op: &CapCheck, decision: &CapDecision) {
         match decision {
             CapDecision::Allow => self.cap_allows.fetch_add(1, Ordering::Relaxed),
-            CapDecision::Deny(_) => self.cap_denies.fetch_add(1, Ordering::Relaxed),
+            CapDecision::Deny(_) | CapDecision::Halt(_) => {
+                self.cap_denies.fetch_add(1, Ordering::Relaxed)
+            }
         };
     }
 }
@@ -207,6 +209,7 @@ fn report(label: &str, r: Result<TypedCallResult<u64>, TypedCallError>) {
         }
         Ok(TypedCallResult::Exited(c)) => println!("  {label} -> guest exited with {c}"),
         Ok(TypedCallResult::Trapped(t)) => println!("  {label} -> trap: {t:?}"),
+        Ok(TypedCallResult::Halted(r)) => println!("  {label} -> halted by policy: {r}"),
         Err(e) => println!("  {label} -> error: {e}"),
     }
 }

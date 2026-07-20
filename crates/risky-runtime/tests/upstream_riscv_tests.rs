@@ -72,6 +72,7 @@ fn run_one_with(elf_path: &Path, engine: Engine) -> TestResult {
         RunOutcome::Exited(c) => TestResult::Fail(format!("exited {c}")),
         RunOutcome::Trapped(t) => TestResult::Fail(trap_msg(&t)),
         RunOutcome::LimitReached(s) => TestResult::Fail(format!("limit: {s}")),
+        RunOutcome::Halted(r) => TestResult::Fail(format!("halted: {r}")),
     }
 }
 

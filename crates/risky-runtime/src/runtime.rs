@@ -37,6 +37,13 @@ pub enum RunOutcome {
         /// Raw `tohost` payload — encoded `(failcode << 1) | 1`; 1 == pass.
         raw: u64,
     },
+    /// M12.11: the capability layer requested a hard abort — a gate
+    /// returned [`CapDecision::Halt`] (e.g.
+    /// [`RuntimeConfig::halt_on_cap_deny`] escalating a denial). The
+    /// guest did **not** execute the offending syscall and the run
+    /// stopped immediately; CPU/memory state is inspectable but the
+    /// guest is mid-flight (PC still at the `ecall`).
+    Halted(DenyReason),
 }
 
 /// How the run loop interprets `ECALL` and the `tohost` poll.
@@ -128,6 +135,12 @@ pub struct RuntimeConfig {
     /// fast with [`RuntimeError::ManifestUnsatisfied`]. Default is
     /// [`Manifest::empty`] (no requirements, no validation).
     pub manifest: Manifest,
+    /// M12.11: escalate capability denials to a hard run abort. When
+    /// `true`, a syscall the mediator denies ends the run with
+    /// [`RunOutcome::Halted`] instead of returning `-EPERM` to the
+    /// guest and continuing. Default `false` (soft-deny) — the guest
+    /// keeps running and can handle the error like a real `EPERM`.
+    pub halt_on_cap_deny: bool,
 }
 
 impl std::fmt::Debug for RuntimeConfig {
@@ -147,6 +160,7 @@ impl std::fmt::Debug for RuntimeConfig {
             .field("tracer", &self.tracer.as_ref().map(|_| "<tracer>"))
             .field("caps", &self.caps)
             .field("manifest", &self.manifest)
+            .field("halt_on_cap_deny", &self.halt_on_cap_deny)
             .finish()
     }
 }
@@ -171,6 +185,7 @@ impl Default for RuntimeConfig {
             tracer: None,
             caps: Caps::empty(),
             manifest: Manifest::empty(),
+            halt_on_cap_deny: false,
         }
     }
 }
@@ -206,6 +221,14 @@ impl RuntimeConfig {
     #[must_use]
     pub fn with_manifest(mut self, manifest: Manifest) -> Self {
         self.manifest = manifest;
+        self
+    }
+
+    /// Fluent setter for [`halt_on_cap_deny`](Self::halt_on_cap_deny)
+    /// (M12.11). `true` turns capability denials into hard run aborts.
+    #[must_use]
+    pub fn with_halt_on_cap_deny(mut self, halt: bool) -> Self {
+        self.halt_on_cap_deny = halt;
         self
     }
 
@@ -366,6 +389,15 @@ impl RuntimeBuilder {
     #[must_use]
     pub fn manifest(mut self, manifest: Manifest) -> Self {
         self.cfg.manifest = manifest;
+        self
+    }
+
+    /// M12.11: escalate capability denials to a hard run abort
+    /// ([`RunOutcome::Halted`]) instead of a guest-visible `-EPERM`.
+    /// Default: off (soft-deny).
+    #[must_use]
+    pub fn halt_on_cap_deny(mut self, halt: bool) -> Self {
+        self.cfg.halt_on_cap_deny = halt;
         self
     }
 
@@ -740,7 +772,9 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
         }
         match decision {
             CapDecision::Allow => self.syscalls.host_alloc(len),
-            CapDecision::Deny(_) => Err(AllocError::Denied),
+            // Halt degrades to a deny here: host_alloc happens outside a
+            // run, so there is nothing to abort (M12.11).
+            CapDecision::Deny(_) | CapDecision::Halt(_) => Err(AllocError::Denied),
         }
     }
 
@@ -865,6 +899,9 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     /// syscall, firing the `on_cap_check` audit hook for the (single) final
     /// decision. M13.7 adds `openat` path-scope: even when the `File` *kind*
     /// is granted, the target path must match a granted `Cap::File` pattern.
+    /// M12.11: when [`RuntimeConfig::halt_on_cap_deny`] is set, a `Deny` from
+    /// either check escalates to `Halt` — the audit hook sees the final
+    /// (escalated) decision.
     fn gate_syscall(&self, nr: u64, args: &[u64; 6]) -> CapDecision {
         let op = CapCheck::Syscall { nr, args: *args };
         let mut decision = self.mediator.check(op);
@@ -876,6 +913,11 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                         detail: format!("openat path `{path}` outside granted Cap::File scope"),
                     });
                 }
+            }
+        }
+        if self.cfg.halt_on_cap_deny {
+            if let CapDecision::Deny(reason) = decision {
+                decision = CapDecision::Halt(reason);
             }
         }
         if let Some(t) = &self.cfg.tracer {
@@ -907,12 +949,21 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
         state.syscalls += 1;
         let (nr, args) = extract_args(&self.cpu);
         self.trace_syscall(nr, &args);
-        if let CapDecision::Deny(_) = self.gate_syscall(nr, &args) {
-            // Capability denied: -EPERM in a0, step past the ecall, keep going.
-            self.cpu.set_x(10, (-1i64) as u64);
-            self.cpu.pc = self.cpu.pc.wrapping_add(4);
-            state.retired += 1;
-            return None;
+        match self.gate_syscall(nr, &args) {
+            CapDecision::Deny(_) => {
+                // Capability denied: -EPERM in a0, step past the ecall, keep going.
+                self.cpu.set_x(10, (-1i64) as u64);
+                self.cpu.pc = self.cpu.pc.wrapping_add(4);
+                state.retired += 1;
+                return None;
+            }
+            CapDecision::Halt(reason) => {
+                // M12.11 hard abort: the syscall does not execute; PC stays
+                // at the ecall so the halt site is inspectable.
+                self.finalize_run_state(state);
+                return Some(RunOutcome::Halted(reason));
+            }
+            CapDecision::Allow => {}
         }
         let ctx = SyscallContext {
             cpu: &mut self.cpu,
@@ -1107,6 +1158,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
             RunOutcome::Trapped(t) => CallResult::Trapped(t),
             RunOutcome::Exited(c) => CallResult::Exited(c),
             RunOutcome::LimitReached(s) => CallResult::LimitReached(s),
+            RunOutcome::Halted(r) => CallResult::Halted(r),
             RunOutcome::TestSignal { raw } => CallResult::Trapped(Trap::IllegalInstruction {
                 pc: self.cpu.pc,
                 raw: raw as u32,
@@ -1576,6 +1628,9 @@ pub enum CallResult {
     Trapped(Trap),
     /// Hit a resource limit before returning.
     LimitReached(&'static str),
+    /// The capability layer hard-aborted the call (M12.11) — see
+    /// [`RunOutcome::Halted`].
+    Halted(DenyReason),
 }
 
 /// Errors from [`Runtime::call`] before the guest runs (e.g. symbol

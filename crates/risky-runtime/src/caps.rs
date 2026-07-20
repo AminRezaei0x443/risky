@@ -376,6 +376,16 @@ pub enum CapDecision {
     /// returning `-EPERM` from a syscall, or an alloc error from
     /// `host_alloc`).
     Deny(DenyReason),
+    /// M12.11: action denied **and the run must abort**. A syscall gate
+    /// returning `Halt` ends the run with
+    /// [`RunOutcome::Halted`](crate::RunOutcome::Halted) instead of
+    /// letting the guest continue past an `-EPERM`. Enable for the
+    /// built-in mediator via
+    /// [`RuntimeConfig::halt_on_cap_deny`](crate::RuntimeConfig::halt_on_cap_deny);
+    /// custom [`Mediator`]s may return it directly. Outside a run
+    /// (`host_alloc`), `Halt` degrades to a deny — there is no run to
+    /// abort.
+    Halt(DenyReason),
 }
 
 /// Why a [`CapDecision::Deny`] was returned.

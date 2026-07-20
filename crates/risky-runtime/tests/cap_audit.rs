@@ -41,6 +41,7 @@ impl Tracer for CapAuditTracer {
                 format!("Deny(NotGranted({cap_kind}))")
             }
             CapDecision::Deny(DenyReason::OutOfScope { .. }) => "Deny(OutOfScope)".to_string(),
+            CapDecision::Halt(r) => format!("Halt({r})"),
         };
         self.events.lock().unwrap().push((op_kind.to_string(), decision_kind));
     }
