@@ -23,8 +23,7 @@
 //!
 //! # Stability
 //!
-//! This crate is pre-`0.1` and the public surface may still shift —
-//! treat it as `0.0.x`-style unstable. The intent at `0.1.0` is:
+//! As of `0.1.0` the embedding surface below is the committed API:
 //!
 //! - **Stable**: `Module`, `Runtime`, `RuntimeBuilder`,
 //!   `RuntimeConfig`, `Limits`, `Engine`, `CallResult`,

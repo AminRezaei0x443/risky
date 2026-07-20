@@ -27,11 +27,15 @@ fn main() -> ExitCode {
 
 fn print_help() {
     eprintln!(
-        "risky — RISC-V userspace sandbox (M0)
+        "risky — RISC-V userspace sandbox
 
 Usage:
-  risky run <elf>             [--mem N] [--instructions N] [--mem-base ADDR]
+  risky run <elf>             [--engine ref|fast|jit] [--audit] [--mem N]
+                              [--instructions N] [--mem-base ADDR]
                               [--stack-top ADDR] [--no-stack] [-- guest-args...]
+                              --engine picks the interpreter/JIT tier
+                              (default ref); --audit prints the syscall
+                              surface + capability denials after the run.
 
   risky test <elf>            [--tohost NAME] [--mem N] [--instructions N]
                               Run an riscv-tests-style binary, watching the
