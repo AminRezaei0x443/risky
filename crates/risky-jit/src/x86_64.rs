@@ -227,7 +227,7 @@ enum BlockEnd {
 }
 
 fn classify(instr: &Instr) -> EmitClass {
-    use Instr::*;
+    use Instr::{Lui, Auipc, FusedLuiAddi, FusedAuipcAddi, FusedZext32, FusedSext32, Addi, Slti, Sltiu, Xori, Ori, Andi, Slli, Srli, Srai, Add, Sub, Sll, Slt, Sltu, Xor, Srl, Sra, Or, And, Addiw, Slliw, Srliw, Sraiw, Addw, Subw, Sllw, Srlw, Sraw, Mul, Mulw, Lb, Lh, Lw, Ld, Lbu, Lhu, Lwu, Sb, Sh, Sw, Sd, LrW, LrD, ScW, ScD, AmoSwapW, AmoAddW, AmoXorW, AmoAndW, AmoOrW, AmoMinW, AmoMaxW, AmoMinuW, AmoMaxuW, AmoSwapD, AmoAddD, AmoXorD, AmoAndD, AmoOrD, AmoMinD, AmoMaxD, AmoMinuD, AmoMaxuD, Flw, Fld, Fsw, Fsd, FaddS, FsubS, FmulS, FdivS, FsqrtS, FminS, FmaxS, FsgnjS, FsgnjnS, FsgnjxS, FmaddS, FmsubS, FnmaddS, FnmsubS, FcvtWS, FcvtWuS, FcvtLS, FcvtLuS, FcvtSW, FcvtSWu, FcvtSL, FcvtSLu, FmvXW, FmvWX, FeqS, FltS, FleS, FclassS, FaddD, FsubD, FmulD, FdivD, FsqrtD, FminD, FmaxD, FsgnjD, FsgnjnD, FsgnjxD, FmaddD, FmsubD, FnmaddD, FnmsubD, FcvtWD, FcvtWuD, FcvtLD, FcvtLuD, FcvtDW, FcvtDWu, FcvtDL, FcvtDLu, FcvtSD, FcvtDS, FmvXD, FmvDX, FeqD, FltD, FleD, FclassD, Csrrw, Csrrs, Csrrc, Csrrwi, Csrrsi, Csrrci, Wfi, Beq, Bne, Blt, Bge, Bltu, Bgeu, Jal, Jalr, FusedAuipcJalr, Mret, Sret};
     match instr {
         Lui { .. } | Auipc { .. } | FusedLuiAddi { .. } | FusedAuipcAddi { .. }
         | FusedZext32 { .. } | FusedSext32 { .. }
@@ -283,7 +283,7 @@ fn emit_instr(
     retired: u32,
     backend: BackendKind,
 ) {
-    use Instr::*;
+    use Instr::{Lui, FusedLuiAddi, Auipc, FusedAuipcAddi, FusedZext32, FusedSext32, Addi, Xori, Ori, Andi, Slti, Sltiu, Slli, Srli, Srai, Add, Sub, And, Or, Xor, Mul, Sll, Srl, Sra, Slt, Sltu, Addiw, Slliw, Srliw, Sraiw, Addw, Subw, Mulw, Sllw, Srlw, Sraw, Lb, Lh, Lw, Ld, Lbu, Lhu, Lwu, Sb, Sh, Sw, Sd, LrW, LrD, ScW, ScD, AmoSwapW, AmoAddW, AmoXorW, AmoAndW, AmoOrW, AmoMinW, AmoMaxW, AmoMinuW, AmoMaxuW, AmoSwapD, AmoAddD, AmoXorD, AmoAndD, AmoOrD, AmoMinD, AmoMaxD, AmoMinuD, AmoMaxuD, Flw, Fld, Fsw, Fsd, FaddS, FsubS, FmulS, FdivS, FsqrtS, FminS, FmaxS, FsgnjS, FsgnjnS, FsgnjxS, FmaddS, FmsubS, FnmaddS, FnmsubS, FcvtWS, FcvtWuS, FcvtLS, FcvtLuS, FcvtSW, FcvtSWu, FcvtSL, FcvtSLu, FmvXW, FmvWX, FeqS, FltS, FleS, FclassS, FaddD, FsubD, FmulD, FdivD, FsqrtD, FminD, FmaxD, FsgnjD, FsgnjnD, FsgnjxD, FmaddD, FmsubD, FnmaddD, FnmsubD, FcvtWD, FcvtWuD, FcvtLD, FcvtLuD, FcvtDW, FcvtDWu, FcvtDL, FcvtDLu, FcvtSD, FcvtDS, FmvXD, FmvDX, FeqD, FltD, FleD, FclassD, Csrrw, Csrrs, Csrrc, Csrrwi, Csrrsi, Csrrci, Wfi, Beq, Bne, Blt, Bge, Bltu, Bgeu, Jal, FusedAuipcJalr, Jalr, Mret, Sret};
     match instr {
         Lui { rd, imm } | FusedLuiAddi { rd, imm } => write_xreg_imm(e, rd, imm as u64),
         Auipc { rd, imm } | FusedAuipcAddi { rd, imm } => {
@@ -1862,7 +1862,7 @@ impl Emit {
     }
 
     fn align_to(&mut self, align: usize) {
-        while self.bytes.len() % align != 0 {
+        while !self.bytes.len().is_multiple_of(align) {
             self.bytes.push(0x90);
         }
     }
@@ -1910,6 +1910,8 @@ impl Emit {
     }
 
     #[inline]
+    // The four bools mirror the REX prefix bit fields (W/R/X/B).
+    #[allow(clippy::fn_params_excessive_bools)]
     fn rex(&mut self, w: bool, r: bool, x: bool, b: bool) {
         let byte = 0x40
             | (u8::from(w) << 3)

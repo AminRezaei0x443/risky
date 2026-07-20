@@ -191,11 +191,11 @@ impl JitBlockCache {
             pending: HashMap::new(),
         };
         preload_entries(&mut state, entries);
-        let cache = Self {
+        
+        Self {
             state: RwLock::new(state),
             disk: Some(disk),
-        };
-        cache
+        }
     }
 
     /// Snapshot the cache as a list of [`BlockStat`] rows. Diagnostic
@@ -556,9 +556,8 @@ impl OnDiskCache {
             file.write_all(&bytes)?;
             file.sync_all()?;
         }
-        fs::rename(&tmp, &self.path).or_else(|err| {
+        fs::rename(&tmp, &self.path).inspect_err(|_| {
             let _ = fs::remove_file(&tmp);
-            Err(err)
         })
     }
 }

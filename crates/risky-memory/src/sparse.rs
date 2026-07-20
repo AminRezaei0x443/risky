@@ -54,7 +54,7 @@ impl Page {
     /// whether the buffer was relocated, so the caller can invalidate the JIT
     /// page-host cache (its pointer would otherwise be stale).
     fn data_mut(&mut self) -> (&mut [u8; PAGE_SIZE as usize], bool) {
-        let before = Arc::as_ptr(&self.data) as *const u8;
+        let before = Arc::as_ptr(&self.data).cast::<u8>();
         let data = Arc::make_mut(&mut self.data);
         let relocated = data.as_ptr() != before;
         (data, relocated)
