@@ -163,25 +163,25 @@ pub unsafe extern "C" fn jit_store_u64_sparse(cpu: *mut Cpu64, arena: *mut Spars
 // ---- Helper address table — JIT codegen uses these to materialize
 // function pointers for BLR calls.
 
-pub fn addr_load_u8()  -> usize { jit_load_u8  as usize }
-pub fn addr_load_u16() -> usize { jit_load_u16 as usize }
-pub fn addr_load_u32() -> usize { jit_load_u32 as usize }
-pub fn addr_load_u64() -> usize { jit_load_u64 as usize }
-pub fn addr_store_u8()  -> usize { jit_store_u8  as usize }
-pub fn addr_store_u16() -> usize { jit_store_u16 as usize }
-pub fn addr_store_u32() -> usize { jit_store_u32 as usize }
-pub fn addr_store_u64() -> usize { jit_store_u64 as usize }
+pub fn addr_load_u8()  -> usize { jit_load_u8 as *const ()  as usize }
+pub fn addr_load_u16() -> usize { jit_load_u16 as *const () as usize }
+pub fn addr_load_u32() -> usize { jit_load_u32 as *const () as usize }
+pub fn addr_load_u64() -> usize { jit_load_u64 as *const () as usize }
+pub fn addr_store_u8()  -> usize { jit_store_u8 as *const ()  as usize }
+pub fn addr_store_u16() -> usize { jit_store_u16 as *const () as usize }
+pub fn addr_store_u32() -> usize { jit_store_u32 as *const () as usize }
+pub fn addr_store_u64() -> usize { jit_store_u64 as *const () as usize }
 
 // SparsePages variants. The runtime selects between these and the
 // ContigArena ones via `BackendKind` at JIT-compile time.
-pub fn addr_load_u8_sparse()  -> usize { jit_load_u8_sparse  as usize }
-pub fn addr_load_u16_sparse() -> usize { jit_load_u16_sparse as usize }
-pub fn addr_load_u32_sparse() -> usize { jit_load_u32_sparse as usize }
-pub fn addr_load_u64_sparse() -> usize { jit_load_u64_sparse as usize }
-pub fn addr_store_u8_sparse()  -> usize { jit_store_u8_sparse  as usize }
-pub fn addr_store_u16_sparse() -> usize { jit_store_u16_sparse as usize }
-pub fn addr_store_u32_sparse() -> usize { jit_store_u32_sparse as usize }
-pub fn addr_store_u64_sparse() -> usize { jit_store_u64_sparse as usize }
+pub fn addr_load_u8_sparse()  -> usize { jit_load_u8_sparse as *const ()  as usize }
+pub fn addr_load_u16_sparse() -> usize { jit_load_u16_sparse as *const () as usize }
+pub fn addr_load_u32_sparse() -> usize { jit_load_u32_sparse as *const () as usize }
+pub fn addr_load_u64_sparse() -> usize { jit_load_u64_sparse as *const () as usize }
+pub fn addr_store_u8_sparse()  -> usize { jit_store_u8_sparse as *const ()  as usize }
+pub fn addr_store_u16_sparse() -> usize { jit_store_u16_sparse as *const () as usize }
+pub fn addr_store_u32_sparse() -> usize { jit_store_u32_sparse as *const () as usize }
+pub fn addr_store_u64_sparse() -> usize { jit_store_u64_sparse as *const () as usize }
 
 // ---- A-extension helpers (M10.2).
 //
@@ -388,19 +388,19 @@ pub const AMO_MAX_S: u64 = 6;
 pub const AMO_MIN_U: u64 = 7;
 pub const AMO_MAX_U: u64 = 8;
 
-pub fn addr_lr_w() -> usize { jit_lr_w as usize }
-pub fn addr_lr_d() -> usize { jit_lr_d as usize }
-pub fn addr_sc_w() -> usize { jit_sc_w as usize }
-pub fn addr_sc_d() -> usize { jit_sc_d as usize }
-pub fn addr_amo_w() -> usize { jit_amo_w as usize }
-pub fn addr_amo_d() -> usize { jit_amo_d as usize }
+pub fn addr_lr_w() -> usize { jit_lr_w as *const () as usize }
+pub fn addr_lr_d() -> usize { jit_lr_d as *const () as usize }
+pub fn addr_sc_w() -> usize { jit_sc_w as *const () as usize }
+pub fn addr_sc_d() -> usize { jit_sc_d as *const () as usize }
+pub fn addr_amo_w() -> usize { jit_amo_w as *const () as usize }
+pub fn addr_amo_d() -> usize { jit_amo_d as *const () as usize }
 
-pub fn addr_lr_w_sparse() -> usize { jit_lr_w_sparse as usize }
-pub fn addr_lr_d_sparse() -> usize { jit_lr_d_sparse as usize }
-pub fn addr_sc_w_sparse() -> usize { jit_sc_w_sparse as usize }
-pub fn addr_sc_d_sparse() -> usize { jit_sc_d_sparse as usize }
-pub fn addr_amo_w_sparse() -> usize { jit_amo_w_sparse as usize }
-pub fn addr_amo_d_sparse() -> usize { jit_amo_d_sparse as usize }
+pub fn addr_lr_w_sparse() -> usize { jit_lr_w_sparse as *const () as usize }
+pub fn addr_lr_d_sparse() -> usize { jit_lr_d_sparse as *const () as usize }
+pub fn addr_sc_w_sparse() -> usize { jit_sc_w_sparse as *const () as usize }
+pub fn addr_sc_d_sparse() -> usize { jit_sc_d_sparse as *const () as usize }
+pub fn addr_amo_w_sparse() -> usize { jit_amo_w_sparse as *const () as usize }
+pub fn addr_amo_d_sparse() -> usize { jit_amo_d_sparse as *const () as usize }
 
 // ---- M10.3 F/D floating-point dispatch helper.
 //
@@ -608,8 +608,8 @@ pub unsafe extern "C" fn jit_fp_step_sparse(cpu: *mut Cpu64, arena: *mut SparseP
     unsafe { fp_step_impl(cpu, arena, op_id, regs, imm, pc) }
 }
 
-pub fn addr_fp_step() -> usize { jit_fp_step as usize }
-pub fn addr_fp_step_sparse() -> usize { jit_fp_step_sparse as usize }
+pub fn addr_fp_step() -> usize { jit_fp_step as *const () as usize }
+pub fn addr_fp_step_sparse() -> usize { jit_fp_step_sparse as *const () as usize }
 
 /// Pack `(rd, rs1, rs2, rs3)` for the `regs` arg of `jit_fp_step`.
 #[inline]
@@ -703,33 +703,33 @@ pub unsafe extern "C" fn jit_sret(cpu: *mut Cpu64) -> u64 {
     0
 }
 
-pub fn addr_csr_step() -> usize { jit_csr_step as usize }
-pub fn addr_csr_step_sparse() -> usize { jit_csr_step_sparse as usize }
-pub fn addr_mret() -> usize { jit_mret as usize }
-pub fn addr_sret() -> usize { jit_sret as usize }
+pub fn addr_csr_step() -> usize { jit_csr_step as *const () as usize }
+pub fn addr_csr_step_sparse() -> usize { jit_csr_step_sparse as *const () as usize }
+pub fn addr_mret() -> usize { jit_mret as *const () as usize }
+pub fn addr_sret() -> usize { jit_sret as *const () as usize }
 
 // Suppress dead-code warning when the JIT codegen module isn't built
 // (non-aarch64 hosts).
 #[allow(dead_code)]
 fn _force_keep() {
     let _ = (
-        addr_load_u8 as usize, addr_load_u16 as usize,
-        addr_load_u32 as usize, addr_load_u64 as usize,
-        addr_store_u8 as usize, addr_store_u16 as usize,
-        addr_store_u32 as usize, addr_store_u64 as usize,
-        addr_lr_w as usize, addr_lr_d as usize,
-        addr_sc_w as usize, addr_sc_d as usize,
-        addr_amo_w as usize, addr_amo_d as usize,
-        addr_fp_step as usize,
-        addr_csr_step as usize, addr_mret as usize, addr_sret as usize,
+        addr_load_u8 as *const () as usize, addr_load_u16 as *const () as usize,
+        addr_load_u32 as *const () as usize, addr_load_u64 as *const () as usize,
+        addr_store_u8 as *const () as usize, addr_store_u16 as *const () as usize,
+        addr_store_u32 as *const () as usize, addr_store_u64 as *const () as usize,
+        addr_lr_w as *const () as usize, addr_lr_d as *const () as usize,
+        addr_sc_w as *const () as usize, addr_sc_d as *const () as usize,
+        addr_amo_w as *const () as usize, addr_amo_d as *const () as usize,
+        addr_fp_step as *const () as usize,
+        addr_csr_step as *const () as usize, addr_mret as *const () as usize, addr_sret as *const () as usize,
         // SparsePages variants
-        addr_load_u8_sparse as usize, addr_load_u16_sparse as usize,
-        addr_load_u32_sparse as usize, addr_load_u64_sparse as usize,
-        addr_store_u8_sparse as usize, addr_store_u16_sparse as usize,
-        addr_store_u32_sparse as usize, addr_store_u64_sparse as usize,
-        addr_lr_w_sparse as usize, addr_lr_d_sparse as usize,
-        addr_sc_w_sparse as usize, addr_sc_d_sparse as usize,
-        addr_amo_w_sparse as usize, addr_amo_d_sparse as usize,
-        addr_fp_step_sparse as usize, addr_csr_step_sparse as usize,
+        addr_load_u8_sparse as *const () as usize, addr_load_u16_sparse as *const () as usize,
+        addr_load_u32_sparse as *const () as usize, addr_load_u64_sparse as *const () as usize,
+        addr_store_u8_sparse as *const () as usize, addr_store_u16_sparse as *const () as usize,
+        addr_store_u32_sparse as *const () as usize, addr_store_u64_sparse as *const () as usize,
+        addr_lr_w_sparse as *const () as usize, addr_lr_d_sparse as *const () as usize,
+        addr_sc_w_sparse as *const () as usize, addr_sc_d_sparse as *const () as usize,
+        addr_amo_w_sparse as *const () as usize, addr_amo_d_sparse as *const () as usize,
+        addr_fp_step_sparse as *const () as usize, addr_csr_step_sparse as *const () as usize,
     );
 }
