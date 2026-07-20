@@ -745,6 +745,46 @@ impl Runtime<LinuxLike, SparsePages> {
         rt.syscalls.configure(l.program_break, l.brk_max, l.mmap_floor, l.mmap_top);
         Ok(rt)
     }
+
+    /// M17.3: spawn a fresh Runtime from `template`, sharing its memory
+    /// image **copy-on-write**. No page bytes are copied and `load_into`
+    /// does not re-run — the new instance holds the same page buffers
+    /// (via [`SparsePages::cow_clone`]) and the first write to any
+    /// shared page copies just that 4 KiB page.
+    ///
+    /// This is the many-instance path: instantiate one template (or run
+    /// it to a warmed-up state first), then `instantiate_sparse_from`
+    /// per plugin invocation. N instances of the same image cost ~one
+    /// image of host RAM until they diverge.
+    ///
+    /// CPU state, heap layout, and `LinuxLike` handler state (brk /
+    /// mmap cursor / fd table modulo `dyn` vfs — see
+    /// [`LinuxLikeSnapshot`]) are cloned from the template. The
+    /// cumulative [`LimitState`] starts fresh; the JIT caches are the
+    /// Module-shared ones, so spawned instances pay zero cold-start
+    /// compiles for already-hot blocks.
+    ///
+    /// The `module` must be the same Module (or a clone) the template
+    /// was instantiated from — it supplies predecoded code + JIT cache.
+    pub fn instantiate_sparse_from(module: &Module, template: &Self) -> Self {
+        let mut syscalls = LinuxLike::new();
+        syscalls.restore_from(&template.syscalls.snapshot());
+        Self {
+            cpu: template.cpu.clone(),
+            mem: template.mem.cow_clone(),
+            syscalls,
+            tohost_addr: template.tohost_addr,
+            layout: template.layout,
+            mediator: Arc::clone(&template.mediator),
+            cfg: template.cfg.clone(),
+            limit_state: LimitState::new(),
+            predecoded: module.predecoded.clone(),
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            jit_cache: module.jit_cache_sparse.clone(),
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            jit_local: std::collections::HashMap::new(),
+        }
+    }
 }
 
 impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
