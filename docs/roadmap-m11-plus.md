@@ -572,10 +572,13 @@ prioritizes that use case.
   Python, or a many-instance host) needs a different memory
   shape than the current ContigArena/SparsePages duo offers.
 
-- M12.2-banks: syscall args in `on_syscall(nr, &args)`; halt
-  return for capability gates (design with M13); const-generic
-  `Tracer = NoopTracer` for zero-cost disabled path; debug/
-  breakpoint surface + GDB RSP.
+- M12.2-banks: syscall args in `on_syscall(nr, &args)` (done,
+  M12.10); halt return for capability gates (done, M12.11 —
+  `CapDecision::Halt` / `RunOutcome::Halted` /
+  `halt_on_cap_deny`); const-generic `Tracer = NoopTracer` for
+  zero-cost disabled path (deliberately not done — profiling
+  shows the `Option<Arc>` branch doesn't move the needle);
+  debug/breakpoint surface + GDB RSP (still open).
 - M12.5-banks: `#[risky::call]` attribute proc-macro shim
   (~50 lines token rewriting on top of `declare_calls!`).
 
@@ -749,8 +752,11 @@ Default-deny; the host explicitly grants.
     before any guest code runs.
   - **Banked**: TOML sidecar / ELF-embedded manifests (would
     add `toml` dep; defer until concrete use case). Scope
-    subsumption (path/range/port overlap) — needed once
-    relevant gates land.
+    subsumption — **done in M13.8**: `Manifest::validate` now
+    checks kind *and* scope (path coverage via
+    `PathPattern::covers`, ops subsets, Mem range containment,
+    Net dial/listen coverage, Spawn allowlists, Time/Rng/Cycles
+    budgets); mismatches fail with `ManifestError::OutOfScope`.
 
 **Deliverables:**
 
@@ -964,6 +970,15 @@ explaining why).
 ---
 
 ## M17 — SparsePages copy-on-write + many-instance scaling
+
+**Status (2026-07-20):** memory-layer CoW (M17.1), runtime-level
+CoW spawn `Runtime::instantiate_sparse_from` (M17.3), and the
+JIT store-path CoW safety fix + write-fault bench (M17.4) are
+done — spawning a 1 MiB image costs ~5 µs, the first-write page
+fault ~1.5 µs (target < 10 µs), and shared pages never advertise
+W to the JIT inline-store path. Remaining from the original
+scope: page-lifecycle diagnostics on `Module::stats()`, JIT
+cache eviction policy, and a `many_plugin` throughput bench.
 
 **Goal:** a host running 100s of plugin instances of the same
 module shares the unmodified-pages memory cost. Many-plugin
