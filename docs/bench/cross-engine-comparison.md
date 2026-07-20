@@ -1,6 +1,9 @@
 # Cross-engine RISC-V emulator comparison
 
 Captured 2026-05-25 on Apple Silicon (development host).
+**Fresh 2026-07-20 Linux x86_64 numbers (post-M11 JIT) live in
+`docs/RELEASE-v0.1.md` §3** — headline change: risky/jit now leads
+ckb-vm/asm on all seven fixtures.
 Run via `cargo bench -p risky-runtime --bench compare -- --quick`.
 
 ## Engines

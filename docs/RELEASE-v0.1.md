@@ -125,7 +125,16 @@ $ risky run elfs/runtimes/micropython --engine jit -- -c "print(6*7)"
 
 ### Fresh performance (2026-07-20, this host)
 
-<!--FRESH_RUNTIMES-->
+| Runtime / workload | retired instr | ref | fast | **jit** | jit speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MicroPython `fib(25)` | 226.5 M | 5277 ms · 42.9 MIPS | 2808 ms · 80.6 MIPS | **549 ms · 412 MIPS** | **9.6× / 5.1×** |
+| QuickJS `fib(30)` | 1858.8 M | 41 964 ms · 44.3 MIPS | 23 280 ms · 79.8 MIPS | **2899 ms · 641 MIPS** | **14.5× / 8.0×** |
+
+(Speedup columns: jit vs reference / jit vs fast interpreter. Measured
+via the release CLI — `risky run --engine {ref|fast|jit}` — one x86_64
+core; instruction counts are exact and identical across engines.
+Consistent with the M15 report's numbers within run-to-run variance on
+this shared host; single-shot wall-clock runs, not criterion medians.)
 
 ---
 
@@ -137,14 +146,51 @@ same host core, criterion medians. Competitors: **ckb-vm 0.24**
 (with binary translation enabled). Fixtures are compute-shaped RV64
 programs (~10–40 M retired instructions each).
 
-<!--FRESH_COMPARE-->
+Median wall time per fixture (lower is better):
+
+| Fixture | risky/fast | **risky/jit** | ckb-vm/interp | ckb-vm/asm | libriscv/bt |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `loop_int` | 11.10 ms | **2.50 ms** | 19.33 ms | 6.33 ms | 0.54 ms |
+| `loop_branch` | 3.35 ms | **0.70 ms** | 7.03 ms | 2.03 ms | 0.21 ms |
+| `memcpy` | 5.32 ms | **0.61 ms** | 11.60 ms | 1.34 ms | 0.37 ms |
+| `fib` | 157.9 ms | **23.8 ms** | 228.1 ms | 27.6 ms | 6.4 ms |
+| `sha256_1mib` | 588.7 ms | **36.0 ms** | 1163.5 ms | 94.1 ms | 14.0 ms |
+| `base64_decode` | 122.5 ms | **11.7 ms** | 202.7 ms | 34.2 ms | 3.2 ms |
+| `string_scan` | 286.7 ms | **24.8 ms** | 621.7 ms | 75.2 ms | 7.8 ms |
+
+Reading the table:
+
+- **risky/jit beats ckb-vm's asm engine on all seven fixtures** —
+  1.2× on `fib`, 2.2–3.0× everywhere else. This reverses the May 2026
+  (M6-era) result, where ckb-asm led risky/jit on the same-host
+  comparison (then Apple Silicon, now Linux x86_64 — each table is
+  same-host relative); block linking, the inline memory fast paths,
+  and the IR pipeline closed the gap and then some.
+- **risky/fast beats ckb-vm's interpreter 1.4–2.2×** on every fixture
+  (predecoded slots + batched limit checks).
+- **libriscv with binary translation remains the ceiling** — 1.6–4.6×
+  faster than risky/jit. It compiles whole programs to host code
+  ahead of execution; risky's baseline per-block JIT keeps cold-start
+  and memory costs low instead. Closing toward it (regalloc'd IR
+  backend, more fusion) is the stated post-0.1 perf roadmap.
+- risky numbers include full sandbox semantics (bounds/perm checks on
+  every access, cumulative limit checks every 256 instructions).
 
 Historical context (full methodology + per-fixture history):
 `docs/bench/cross-engine-comparison.md`.
 
 ### Cold start / module / instance costs
 
-<!--FRESH_COLD-->
+| Metric | Fresh number | Note |
+| --- | ---: | --- |
+| `one_shot` musl hello, ref / fast | 558 µs / 541 µs | parse + instantiate + run |
+| `one_shot` musl hello, jit (cold compile) | 1.92 ms | dominated by codegen |
+| `one_shot` jit, OnDisk cache reload | 1.29 ms | ≤ 1.5 ms target: **met** |
+| `one_shot` jit, in-process cache reuse | 552 µs | the many-invocations steady state |
+| `Module::from_elf` (musl hello) | 313 µs | parse + predecode |
+| `Runtime` instantiate only (small fixture) | 13.3 µs | per-instance cost, ContigArena |
+| CoW spawn, 1 MiB SparsePages image | ~4.9 µs | `instantiate_sparse_from` memory layer |
+| CoW first-write page fault (4 KiB) | ~1.5 µs | target < 10 µs: **met** |
 
 ### CoW multi-instance costs (M17, memory layer)
 
@@ -158,7 +204,16 @@ Historical context (full methodology + per-fixture history):
 
 ## 4. Test + verification status
 
-<!--FRESH_VERIFY-->
+Fresh local verification (2026-07-20, Linux x86_64, stable rustc):
+
+| Check | Result |
+| --- | --- |
+| `cargo test --workspace` (debug) | **242 passed, 0 failed** |
+| `cargo test --workspace --release` | **242 passed, 0 failed** |
+| `cargo test -p risky-runtime --features experimental-async` | 159 passed, 0 failed |
+| `cargo clippy --workspace --all-targets` (pedantic set) | 0 warnings |
+| `RUSTDOCFLAGS=-Dwarnings cargo doc` (both feature configs) | clean |
+| Compiler warnings | 0 |
 
 Verified locally (Linux x86_64):
 

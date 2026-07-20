@@ -10,7 +10,7 @@ It is built to host plugins: load an ELF once as a `Module`, spawn cheap
 functions with typed signatures, and audit every capability the guest
 touches. Real language runtimes run on it today: **MicroPython** and
 **QuickJS**, cross-compiled to RV64, execute correctly under all three
-engines — the JIT carries QuickJS at ~680 emulated MIPS on one x86_64
+engines — the JIT carries QuickJS at ~640 emulated MIPS on one x86_64
 core.
 
 ## Highlights
@@ -124,8 +124,9 @@ RV64 builds.
 v0.1.0 release candidate. The embedding API surface is documented and
 committed (see the `risky-runtime` crate docs); the `experimental-async`
 feature is explicitly unstable. Verified locally on Linux x86_64
-(238 tests, conformance + differential + real-runtime suites); the
-Linux/macOS AArch64 CI legs run in GitHub Actions.
+(242 tests in debug and release, conformance + differential +
+real-runtime suites, clippy-clean); the Linux/macOS AArch64 CI legs run
+in GitHub Actions.
 
 ## License
 

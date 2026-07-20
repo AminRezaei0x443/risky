@@ -66,8 +66,8 @@ prior version was published; the headline capabilities:
 - **MicroPython** (unix minimal, 138 KiB) and **QuickJS**
   (quickjs-ng `qjs`, 1.18 MiB) cross-compiled to static RV64 run
   correctly under all three engines; JIT executes MicroPython at
-  ~353 MIPS and QuickJS at ~684 MIPS on one x86_64 core (fib
-  workloads). Zero ENOSYS failures, zero capability denials under
+  ~412 MIPS and QuickJS at ~641 MIPS on one x86_64 core (fib
+  workloads, fresh 2026-07-20 release-build numbers). Zero ENOSYS failures, zero capability denials under
   the audited syscall surface.
 
 [0.1.0]: https://github.com/AminRezaei0x443/risky/releases/tag/v0.1.0
