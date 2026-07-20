@@ -3,4 +3,4 @@ target/
 Cargo.lock.bak
 *.swp
 .DS_Store
-.zig-cache
+.zig-cache.idea/
