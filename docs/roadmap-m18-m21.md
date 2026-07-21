@@ -258,3 +258,12 @@ with its own bench/report doc, per house style.
 - **Determinism claims**: once threads + timers exist, "deterministic
   by default" must be tested, not asserted — identical-interleaving
   tests run in CI on every engine.
+
+---
+
+## After this arc
+
+Assurance/formal-verification, gas metering, and an optimizing
+Cranelift JIT tier are planned in **`docs/roadmap-m22-m24.md`** —
+each grounded in a probe already in-tree (`tests/gas_probe.rs`,
+`tests/cap_properties.rs`, `lab/cranelift-draft/`).

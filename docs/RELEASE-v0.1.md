@@ -325,6 +325,13 @@ GitHub-hosted runners — the repo has no pushed refs yet:
   (`docs/SECURITY.md`).
 - `experimental-async` surface may change; feature-gated.
 
+Post-0.1 direction is planned in `docs/roadmap-m18-m21.md` (syscalls /
+threading / I-O) and `docs/roadmap-m22-m24.md` (assurance & formal
+verification, consensus-grade gas metering, an optimizing Cranelift
+JIT tier). The gas and Cranelift plans are each backed by a committed
+probe (`tests/gas_probe.rs`, `lab/cranelift-draft/` +
+`docs/bench/cranelift-draft.md`).
+
 ## 7. Release checklist state
 
 - [x] All milestone leftovers closed or explicitly deferred with

@@ -13,7 +13,7 @@ members = [
 # Cross-compiled RV64 test fixtures live here; each is its own standalone
 # Cargo package with a different target. Don't pull them into the host
 # workspace.
-exclude = ["elfs"]
+exclude = ["elfs", "lab"]
 
 [workspace.package]
 version = "0.1.0"
