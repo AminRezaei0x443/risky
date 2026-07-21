@@ -136,6 +136,25 @@ core; instruction counts are exact and identical across engines.
 Consistent with the M15 report's numbers within run-to-run variance on
 this shared host; single-shot wall-clock runs, not criterion medians.)
 
+### Real runtimes vs competitor emulators (11-workload suite)
+
+`docs/bench/real-runtimes-showdown.md` runs both runtimes through the
+competitor emulators too, on 11 workloads (recursion, loops,
+dict/object churn, sort, string work, real FP). Headlines:
+
+- **risky is the only engine that runs all 11** — ckb-vm cannot load
+  either binary (4 MiB fixed address space, no F/D), and libriscv's
+  default Linux emulation aborts on the two allocation-heavy QuickJS
+  workloads (guest OOM-abort). Coverage is the moat for the plugin
+  use case.
+- Where libriscv-bt runs it is 2.3–4.9× faster than risky-jit — at
+  the cost of **~14 minutes of host GCC** the first time it sees the
+  1.18 MiB qjs binary (28 MB of emitted C; cached thereafter). risky
+  JIT-compiles lazily, in-process, ~70 ms cold for qjs startup.
+- risky and libriscv agree on retired instruction counts within
+  ~0.01 % on every workload — strong cross-validation of both
+  implementations.
+
 ---
 
 ## 3. Benchmarks vs competitors (fresh, 2026-07-20)
@@ -199,6 +218,14 @@ Historical context (full methodology + per-fixture history):
 | `cow_clone` of a 1 MiB (256-page) image | ~4.9 µs |
 | First-write CoW page fault (4 KiB copy) | ~1.5 µs (target: <10 µs) |
 | Same write, unshared page (baseline) | ~24 ns |
+
+### On the targets themselves
+
+Most of the absolute targets above (1.5 ms warm start, <10 µs CoW
+fault) were implementation-derived and are now audited in
+`docs/bench/targets-methodology.md` — including what v0.2 targets
+should look like instead (use-case budgets, p50/p99, same-host
+competitor-relative gates, criterion baseline regression gates in CI).
 
 ---
 

@@ -53,6 +53,15 @@ Compute workload (recursive fib), one host x86_64 core:
    format's value is bundling pre-compiled JIT blocks (future work). Numbers in
    `docs/bench/m14-risky-format.md`.
 
+## Cross-emulator comparison (added 2026-07-21)
+
+An 11-workload suite (not just fib) now runs both runtimes across
+risky, libriscv-bt, and ckb-vm — see
+`docs/bench/real-runtimes-showdown.md`. Short version: risky is the
+only engine that runs everything; libriscv is 2.3–4.9× faster where it
+runs but pays minutes of host GCC per new binary and aborts on the
+allocation-heavy workloads; ckb-vm can't load these binaries at all.
+
 ## CLI for reproduction
 
 ```
