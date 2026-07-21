@@ -148,9 +148,10 @@ dict/object churn, sort, string work, real FP). Headlines:
   workloads (guest OOM-abort). Coverage is the moat for the plugin
   use case.
 - Where libriscv-bt runs it is 2.3–4.9× faster than risky-jit — at
-  the cost of **~14 minutes of host GCC** the first time it sees the
-  1.18 MiB qjs binary (28 MB of emitted C; cached thereafter). risky
-  JIT-compiles lazily, in-process, ~70 ms cold for qjs startup.
+  the cost of **7¼ minutes of blocking host GCC** (measured: 435 s)
+  the first time it sees the 1.18 MiB qjs binary (28 MB of emitted C;
+  cached thereafter). risky JIT-compiles lazily, in-process, ~70 ms
+  cold for qjs startup.
 - risky and libriscv agree on retired instruction counts within
   ~0.01 % on every workload — strong cross-validation of both
   implementations.

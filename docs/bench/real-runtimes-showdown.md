@@ -29,11 +29,12 @@ cross-compiles (MicroPython minimal 138 KiB, quickjs-ng `qjs`
   under its default syscall emulation. risky runs all eleven
   workloads to correct output.
 - Where libriscv-bt runs, it is **2.3–4.9× faster** than risky-jit —
-  bought with a *first-ever-binary* translation cost of **~14 minutes
-  of host GCC** for qjs (it emits 28 MB of C and compiles it at -O2;
-  cached thereafter, ~10 ms warm load). risky's lazy per-block JIT
-  compiles qjs's startup path inline in ~70 ms with no toolchain
-  dependency.
+  bought with a *first-ever-binary* translation cost, measured clean:
+  **435 s (7¼ min) of blocking wall time** for qjs (it emits 28 MB of
+  C and compiles it with host `cc -O2`, single-core, synchronously
+  inside machine construction; cached thereafter, ~10 ms warm load).
+  risky's lazy per-block JIT compiles qjs's startup path inline in
+  ~70 ms with no toolchain dependency.
 
 ## MicroPython (unix minimal) — 5 workloads
 
@@ -73,12 +74,16 @@ All outputs exact on every engine that runs.
   helper-call-heavy (loads/stores dominate); that's precisely the
   x86_64 regalloc/IR-coverage gap called out as post-0.1 perf work.
 - **The libriscv comparison is a cold-start trade, not a strict
-  ranking.** Its 2.3–4.9× advantage assumes the ~14-minute
-  GCC translation of a new binary already happened (or ~seconds for
-  the 138 KiB MicroPython). Per-invocation sandboxes that see new
-  binaries can't amortize that; risky compiles lazily per block with
-  no external compiler and starts qjs in tens of ms cold. (libriscv
-  caches translations in `/tmp/rvbintr-*`, keyed by segment CRC.)
+  ranking.** Its 2.3–4.9× advantage assumes the 7¼-minute GCC
+  translation of a new binary already happened (measured: 435 s
+  blocking in `Machine::new` for qjs, cold cache; ~seconds for the
+  138 KiB MicroPython). Through the Rust crate the wait is
+  unavoidable — upstream C++ libriscv offers background live-patch
+  translation and an embedded-TCC mode, but the wrapper exposes
+  neither. Per-invocation sandboxes that see new binaries can't
+  amortize that; risky compiles lazily per block with no external
+  compiler and starts qjs in tens of ms cold. (libriscv caches
+  translations in `/tmp/rvbintr-*`, keyed by segment CRC.)
 - Engine-agreement instruction counts also pin the *workload sizes*:
   the suite spans 179 M – 1.86 B retired instructions per run.
 
