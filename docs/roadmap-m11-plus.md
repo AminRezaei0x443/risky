@@ -1026,6 +1026,14 @@ agent step) become cheap.
 
 ---
 
+## What comes after this arc
+
+The syscall/threading/I-O growth this doc's M16 deferred ("add when a
+guest's audit shows it") is now planned in **`docs/roadmap-m18-m21.md`**:
+M18 files + VFS v2 + fd rights, M19 green-thread clone/futex on a
+deterministic scheduler, M20 synthetic signals + virtual timers, M21
+epoll + mediated networking + the async bridge.
+
 ## What's deliberately past M17
 
 Genuinely speculative items with no current driver:

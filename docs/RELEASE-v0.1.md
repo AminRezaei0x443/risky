@@ -317,8 +317,9 @@ GitHub-hosted runners — the repo has no pushed refs yet:
   predecode is already cheap); its value is as a distributable and
   the future carrier of pre-compiled JIT blocks.
 - Threading (`clone`/`futex`), signals, and epoll-style async I/O in
-  guests: not implemented — no audited workload needs them yet; the
-  audit tracer is the tool to find out when one does.
+  guests: not implemented — no audited workload needs them yet. The
+  post-0.1 plan for this surface (with the sandboxing design) is
+  `docs/roadmap-m18-m21.md`.
 - Side channels / Spectre: out of scope in-process; run
   mutually-distrustful guests in separate host processes
   (`docs/SECURITY.md`).
