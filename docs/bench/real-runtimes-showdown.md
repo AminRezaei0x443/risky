@@ -87,6 +87,40 @@ All outputs exact on every engine that runs.
 - Engine-agreement instruction counts also pin the *workload sizes*:
   the suite spans 179 M – 1.86 B retired instructions per run.
 
+## Appendix: libriscv's translation pipeline, file by file
+
+For the record (vendored sources in
+`libriscv_sys-0.1.0/libriscv-c/lib/libriscv/`, mirroring upstream
+`github.com/libriscv/libriscv`):
+
+1. **`tr_emit.cpp` / `tr_emit_rvc.cpp`** — walk the decoded execute
+   segment and emit the guest program as one C99 source string
+   (28 MB for qjs; visible as `/tmp/rvtrcode-*` during compilation).
+2. **`tr_translate.cpp`** — orchestration: CRC32C of the segment +
+   cflags names the cache file `/tmp/rvbintr-<HASH>` (~line 247); a
+   cache miss runs `compilation_step` synchronously (~line 934) and
+   `activate_dylib` patches the translated entry points into the
+   decoder cache.
+3. **`tr_compiler.cpp::compile()`** (~line 53) — the actual
+   translation backend: `mkstemp` the C file, build the command from
+   `$CC`/`"cc"` + `-O2 -s -std=c99 -fPIC -shared -rdynamic …`
+   (+`$CFLAGS`), **`popen()`** it (blocking, single compiler
+   process), then **`dlopen(outfile, RTLD_LAZY)`**.
+4. **`tr_tcc.cpp`** — the embedded-libtcc alternative (in-process,
+   no subprocess, much faster compile / slower code). Compiled out
+   in the Rust crate: `libriscv_sys-0.1.0/build.rs` hardcodes
+   `/* #undef RISCV_LIBTCC */`; the only feature toggle is
+   `RISCV_BINARY_TRANSLATION` itself. Background live-patch
+   translation (interpret now, hot-swap when the compile lands) is
+   likewise upstream-only — not reachable from the wrapper.
+
+Deployment consequences of the default pipeline: the host needs a C
+toolchain at runtime, translation output transits a world-writable
+`/tmp` as plain `.so` files that get `dlopen`ed into the sandbox
+host process (compare the cache-trust discussion for risky's OnDisk
+cache in `docs/SECURITY.md`), and machine construction blocks for
+the full compile.
+
 ## Reproduce
 
 ```console

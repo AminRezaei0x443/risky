@@ -196,6 +196,40 @@ Reading the table:
 - risky numbers include full sandbox semantics (bounds/perm checks on
   every access, cumulative limit checks every 256 instructions).
 
+### How the competitors execute (what the numbers buy)
+
+The comparison is only meaningful with the execution models on the
+table:
+
+- **ckb-vm** (interp + asm): pure-Rust interpreter and a hand-written
+  x86_64/aarch64 assembly dispatch loop. No JIT, no F/D extension
+  (RV64IMC+A+B), fixed 4 MiB guest address space — built for
+  blockchain-consensus scripts, not Linux userspace binaries (it
+  cannot load MicroPython or QuickJS at all).
+- **libriscv (binary-translation build)**: ahead-of-time whole-program
+  translation — it *emits the guest program as C source* (28 MB for
+  the 1.18 MiB qjs) and **shells out to the host C compiler**
+  (`popen("cc -O2 -std=c99 -fPIC -shared …")`), then `dlopen`s the
+  resulting shared object and patches it into its dispatch tables.
+  Measured cost: 435 s of blocking wall time the first time it sees
+  qjs; cached afterward as world-readable `.so` files in
+  `/tmp/rvbintr-<CRC32>`. Upstream also has an embedded-libtcc mode
+  (in-process, no subprocess) and background live-patch translation,
+  but the Rust wrapper compiles both out (`build.rs` hardcodes
+  `#undef RISCV_LIBTCC`). Two deployment consequences: the sandbox
+  host needs a **C toolchain at runtime**, and it executes code
+  produced by an unsandboxed compiler subprocess through a
+  world-writable temp directory — the same cache-trust class we
+  document for risky's OnDisk cache in `docs/SECURITY.md`, with a
+  larger surface. (Code pointers: `lib/libriscv/tr_emit.cpp`,
+  `tr_translate.cpp`, `tr_compiler.cpp` in the vendored
+  `libriscv_sys` sources; details in
+  `docs/bench/real-runtimes-showdown.md`.)
+- **risky/jit**: lazy per-block baseline JIT, fully in-process — no
+  external compiler, no temp files, W^X code pages, opt-in OnDisk
+  cache keyed by module hash + JIT version + arch/OS/ABI. qjs starts
+  ~70 ms cold.
+
 Historical context (full methodology + per-fixture history):
 `docs/bench/cross-engine-comparison.md`.
 
