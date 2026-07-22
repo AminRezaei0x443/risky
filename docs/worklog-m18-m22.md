@@ -181,3 +181,22 @@ Workspace: 296 tests, 0 failed.
   1493 → 13.5M → 9.6B → 20.8M → 74.5M instrs to a clean 42.
 - glibc-static bring-up proven (glibc_hello). Report:
   docs/bench/m25-cpython.md.
+
+## Session close — deep-audit + M23/M24/M25.1 (2026-07-22)
+
+Final state, all on `milestones/m18-m22`:
+- **Toolchain**: riscv64-linux-gnu gcc + qemu + rustup targets, Kani 0.67,
+  TLA+ 1.8, cargo-fuzz — all installed and used (not just planned).
+- **M22 audit** (multi-tool, real): TLA+ safety proved unconditionally +
+  liveness under round-robin; Kani 6 harnesses (0/60 checks failed);
+  libFuzzer ~97M runs, 0 crashes; property tests ~21k+200k cases.
+- **M23 gas**: weighted CostModel + fuel-exact GasMeter + ConsensusConfig.
+- **M24 Cranelift**: feature-gated tier-2, div/rem coverage, differential-
+  tested.
+- **M25.1**: real CPython 3.12 prints 42 + runs a real script under
+  risky on ref/fast/jit — fixing 4 real risky bugs (mmap layout, getcwd,
+  getdents64 loop, fcntl).
+
+Verification: 298 default tests + 205 experimental-async, 0 failed;
+clippy clean (default + cranelift feature); doc -Dwarnings clean.
+Unpushed per the standing CI-later instruction.
