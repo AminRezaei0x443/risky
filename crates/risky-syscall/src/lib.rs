@@ -15,6 +15,7 @@ use std::io::{self, Write};
 
 pub mod nr;
 pub mod vfs;
+pub mod vfs_v2;
 
 use vfs::{VirtualFs, vfs_errno};
 

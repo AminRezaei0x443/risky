@@ -68,6 +68,29 @@ pub trait VirtualFs {
     fn readlinkat(&mut self, _dirfd: i32, _path: &[u8], _buf: &mut [u8]) -> Result<usize, VfsError> {
         Err(VfsError::Unsupported)
     }
+
+    // ---- M18 extensions (default: unsupported) ----
+
+    /// Write `buf` to a writable fd. Read-only backends leave the default.
+    fn write(&mut self, _fd: i32, _buf: &[u8]) -> Result<usize, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    /// Path-based stat (`newfstatat`/`statx`), resolved from the mount.
+    fn statat(&mut self, _dirfd: i32, _path: &[u8]) -> Result<VfsStat, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    /// List a directory fd's entries (`getdents64`). The syscall layer
+    /// serializes these into the kernel dirent format.
+    fn readdir(&mut self, _fd: i32) -> Result<Vec<crate::vfs_v2::DirEntry>, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    /// Remove a file or (empty) directory (`unlinkat`).
+    fn unlinkat(&mut self, _dirfd: i32, _path: &[u8]) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported)
+    }
 }
 
 // -------- Empty: refuse everything cleanly.
