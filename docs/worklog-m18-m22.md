@@ -54,3 +54,16 @@ M22 assurance. Each lands sandbox-first with tests + a report doc.
   clone/futex mapping) staged behind a fixture CI leg. Cap::Threads
   designed, lands with that integration.
 - This is the M22.3 TLA+ anchor. Report: docs/bench/m19-threading.md.
+
+## M20 — signals & virtual timers (done)
+
+- `risky-runtime::signals`: SignalState (handlers/mask/pending),
+  delivery at batch boundaries, lowest-number-first ordering, handler
+  masking + sigreturn, uncatchable SIGKILL/SIGSTOP, VirtualTimer on the
+  instruction-count clock (SIGALRM), opt-in fault→SIGSEGV.
+- **Numbers**: 9 tests green — blocking, ignore, default-terminate,
+  ordering, handler-mask+sigreturn, uncatchable, timer one-shot/periodic,
+  timer→SIGALRM→handler, fault→SIGSEGV opt-in vs terminate.
+- **Bottleneck**: no guest → drove the state machine directly; frame
+  layout + rt_sigreturn wiring stages behind the fixture CI leg.
+  Report: docs/bench/m20-signals-timers.md.

@@ -75,6 +75,7 @@ mod limits;
 mod module;
 mod runtime;
 pub mod sched;
+pub mod signals;
 mod tracer;
 mod typed;
 
