@@ -82,3 +82,16 @@ M22 assurance. Each lands sandbox-first with tests + a report doc.
 - **Bottleneck**: no guest → tested policy+readiness directly; socket/
   epoll syscall wiring stages behind fixture CI leg. CIDR is literal
   (subnet math is the dialer's job). Report: docs/bench/m21-netpoll.md.
+
+## M22 — assurance (done)
+
+- `tests/assurance_properties.rs`: property tests for M18-M21 invariants
+  (sampled form of the planned Kani/TLA+ proofs). 4 tests, ~21k random
+  cases total: scheduler determinism + budget-exact (3k), signal
+  never-deliver-blocked (5k), sigreturn-restores-mask (2k), allows_dial
+  scope (4k). Existing fuzz_lite.rs (6 tests) covers decoder/ELF/arena/
+  interp robustness.
+- `docs/assurance.md`: honest per-invariant map (proved/model-checked/
+  fuzzed/property-tested/assumed) with the proof target for each. Nothing
+  claims "proved" — the table shows exactly where each invariant stands
+  and how to lift property tests to Kani.
