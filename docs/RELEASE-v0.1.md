@@ -330,7 +330,9 @@ threading / I-O) and `docs/roadmap-m22-m24.md` (assurance & formal
 verification, consensus-grade gas metering, an optimizing Cranelift
 JIT tier). The gas and Cranelift plans are each backed by a committed
 probe (`tests/gas_probe.rs`, `lab/cranelift-draft/` +
-`docs/bench/cranelift-draft.md`).
+`docs/bench/cranelift-draft.md`). The north-star target — real
+CPython and a production JS engine (incl. hosting their own JITs) — is
+`docs/roadmap-m25-moonshot.md`.
 
 ## 7. Release checklist state
 

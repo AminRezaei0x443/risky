@@ -237,3 +237,15 @@ banked, so it can wait for a workload that the baseline tier
 demonstrably leaves on the table (the showdown's allocation-heavy qjs
 numbers are the current candidate). None of the three block the v0.1
 release.
+
+---
+
+## The north star beyond these
+
+**`docs/roadmap-m25-moonshot.md`** sets the long-shot target the
+M18–M24 work aims at: running **real CPython** and a **production JS
+engine** (V8/JSC/SpiderMonkey), not the embedded-class MicroPython /
+QuickJS we ship today. Its lower rungs are the most demanding
+acceptance test for the M18–M21 syscall/thread/IO arc; its top rung
+(risky's JIT hosting a JS engine's *own* JIT — guest self-modifying
+code) is genuinely novel for this class of sandbox.
