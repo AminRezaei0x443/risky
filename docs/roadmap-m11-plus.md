@@ -102,7 +102,7 @@ after M10 ISA coverage took priority over multi-arch/cache work.
 | M11.3 — Memory + helper parity | Done | x86_64 helper-call path for ContigArena and SparsePages load/store, AMO, FP, CSR, WFI, MRET, and SRET dispatch. | ContigArena region-cache inline load/store fast path deferred because correctness parity and SparsePages enablement were the gating risk. |
 | M11.4 — ContigArena inline path + IR / optimizer parity | Done | x86_64 region-cache inline load/store fast path plus a conservative stack-slot `compile_ir` backend for ALU/control-flow optimized blocks. | Full optimizer/perf parity still needs x86_64 register-allocation tuning and broader IR op coverage; unsupported IR shapes fall back to the direct emitter. |
 | M11.5 — OnDisk cache | Done | Versioned persistent cache keyed by module hash + JIT version + host arch + host OS + cache ABI, with reload into executable mappings and documented invalidation rules. | SparsePages private JIT caches remain intentionally non-persistent until the cache key is split by memory backend. Warm-cache performance signoff is covered by M11.6. |
-| M11.6 — CI + bench signoff | Done locally; pending remote CI | Added a GitHub Actions native-JIT matrix for Linux x86_64, Linux AArch64, and macOS AArch64, focused runtime/JIT tests, benchmark compile smoke, process-local OnDisk cache reuse, exact-byte SHA memoization, warm-cache benchmark signoff, and local Linux x86_64 long-bench measurements after building the RV64 fixtures. | Local warm-cache `musl_hello` is `[588.87 µs 602.37 µs 615.06 µs]` in the focused run and `744.59 µs` in the full sweep, below the ≤ 1.5 ms target. Still external/skipped: CI needs to run on GitHub-hosted runners and cross-host long-bench ratios need comparable AArch64/macOS data. SparsePages `.jit.sparse` remains an AArch64-only Criterion variant. |
+| M11.6 — CI + bench signoff | **Not signed off** (2026-06-24 correction) | Added a GitHub Actions native-JIT matrix for Linux x86_64, Linux AArch64, and macOS AArch64, focused runtime/JIT tests, benchmark compile smoke, process-local OnDisk cache reuse, exact-byte SHA memoization, and local Linux x86_64 long-bench measurements after building the RV64 fixtures. | The original warm-cache "signoff" was a benchmark artifact: it kept the producer `Module` alive, so it timed in-process registry reuse, not a disk reload. Corrected numbers (`docs/bench/m11-x86_64-backend.md`): a **true cold start with the cache is ~4.8 ms — slower than the ~2.7 ms recompile baseline**, so the ≤ 1.5 ms target is **NOT met** (per-load SHA-256 over the module dominates). Separately, the differential JIT suite **`SIGSEGV`s in release** on x86_64 (debug passes), and the conformance suite runs only Ref+Fast — so "conformance green" is **NOT met**. CI runs debug-only and builds no fixtures, so most focused tests skip. Cross-host ratio still has no macOS/AArch64 data. |
 
 **Subphase details:**
 
@@ -136,33 +136,81 @@ after M10 ISA coverage took priority over multi-arch/cache work.
   runtime still uses a separate backend-specific cache there. The cache
   path avoids recompilation on warm reload; local performance signoff
   lands in M11.6.
-- **M11.6 — CI + bench signoff (done locally; remote CI pending).** Add the
-  Linux x86_64, Linux AArch64, and macOS AArch64 CI matrix with focused
-  native-JIT tests and benchmark compile smoke. Warm-cache `musl_hello`
-  now meets the ≤ 1.5 ms target locally via process-local OnDisk cache
-  reuse, exact-byte SHA memoization, and an `Arc<[u8]>` one-shot benchmark
-  input. The local Linux x86_64 long workloads were measured after building
-  the RV64 fixtures; ContigArena JIT is faster than the fast interpreter
-  across the measured long workload set. Remaining skipped/external items:
-  the matrix still needs to run on GitHub-hosted runners, cross-host
-  long-bench ratios need comparable AArch64/macOS data, and the Criterion
-  `.jit.sparse` variant remains AArch64-only.
+- **M11.6 — CI + bench signoff (NOT signed off — 2026-06-24 correction).**
+  Added the Linux x86_64 / Linux AArch64 / macOS AArch64 CI matrix with
+  focused native-JIT tests and benchmark compile smoke, and the local
+  Linux x86_64 long-bench measurements. The warm-cache claim was withdrawn:
+  the benchmark kept the producer `Module` alive, so `from_ondisk` returned
+  the rehydrated cache from the process-local registry and never called
+  `disk.load()` — it measured in-process reuse, not a cold start. Corrected
+  measurement: a true cold start with the cache is **~4.8 ms**, *slower* than
+  recompiling from scratch (**~2.7 ms**), because the per-load SHA-256 over
+  the 1 MiB module dominates; the ≤ 1.5 ms target is **not met**. The
+  long-bench ContigArena JIT speedups over the fast interpreter are real and
+  unaffected. Open blockers before signoff: (1) **[FIXED]** the differential
+  JIT suite `SIGSEGV`'d in release on x86_64 — an `imm8` stack-frame overflow
+  in the IR prologue (`sub rsp, 0x88` decoding as `sub rsp, -120`); fixed, and
+  the suite now passes in debug and release; (2) conformance is checked only by
+  the differential diff, not an independent JIT pass (`upstream_riscv_tests.rs`
+  runs only Ref+Fast); (3) CI runs debug-only and builds no RV64 fixtures, so
+  most focused tests skip vacuously — and being debug-only it would not have
+  caught (1); (4) cross-host AArch64/macOS long-bench data still missing;
+  (5) the Criterion `.jit.sparse` variant remains AArch64-only; (6) cold-start
+  cache perf is documented-not-optimized (deferred to the M14 `.risky` format).
 
-**Success criteria:**
+**Success criteria** (status verified 2026-06-24):
 
-- 109/109 upstream conformance × 3 engines × 2 arches = all
-  green. Differential runner extended for x86_64.
-- Cold-start `musl_hello` with warm cache: ≤ 1.5 ms (down from
-  ~2.7 ms today, dominated by parse + JIT compile).
-- Linux x86_64 numbers within 20-30% of macOS aarch64 on long
-  benches (absolute speed varies with CPU; *ratio* between
-  engines should stay consistent).
-- OnDisk cache format documented; forward-compat policy spelled
-  out (hash both module bytes + JIT version string; invalidate on
-  mismatch).
-- x86_64 helper parity alone is not a performance signoff: the
-  ContigArena inline memory fast path must land before claiming parity
-  with the AArch64 optimized tier.
+- ⚠️ **Partially met.** 109/109 upstream conformance × 3 engines × 2 arches
+  all green. The release-mode JIT `SIGSEGV` (an `imm8` stack-frame overflow)
+  is now **fixed**, and the differential runner agrees ref/fast/JIT on the
+  rv64u* corpus in both debug and release on x86_64. Still open: the
+  conformance suite (`upstream_riscv_tests.rs`) runs only Ref+Fast — the JIT
+  is exercised only by the differential diff, so add an independent JIT
+  conformance pass; and the aarch64 arch leg has not been run.
+- ❌ **NOT met.** Cold-start `musl_hello` with warm cache ≤ 1.5 ms. Corrected
+  measurement is **~4.8 ms** — above the target and above the ~2.7 ms
+  recompile baseline; the cache currently *regresses* cold start because the
+  per-load SHA-256 over the module is the dominant cost. (The ~602 µs once
+  reported here measured in-process registry reuse, not a cold start.)
+- ⚠️ **Unverified.** Linux x86_64 within 20-30% of macOS aarch64 on long
+  benches. No macOS/AArch64 long-bench data exists yet; deferred to the
+  GitHub-hosted matrix.
+- ✅ **Met.** OnDisk cache format documented; forward-compat policy spelled
+  out (hash module bytes + JIT version string; invalidate on mismatch).
+  Implemented in `risky-runtime/src/jit.rs` (magic `RSKJITC1`, versioned
+  header, mismatch → miss).
+- ✅ **Met (as a gating caveat).** x86_64 helper parity alone is not a perf
+  signoff: the ContigArena inline memory fast path landed in M11.4, and the
+  doc correctly still refrains from claiming AArch64-optimized-tier parity
+  (no x86_64 IR register allocator yet; memory/div/indirect shapes fall back
+  to the direct emitter).
+
+**Is the x86_64 JIT "done" relative to AArch64? — No: correctness parity,
+not performance parity.**
+
+- **Correctness: at parity.** With the release `SIGSEGV` fixed, the x86_64
+  JIT runs the full RV64GC surface (I/M/A/F/D/C + Zicsr + MRET/SRET, both
+  ContigArena and SparsePages) and agrees with ref/fast across the rv64u*
+  differential corpus in debug and release. Helper parity and the ContigArena
+  inline memory fast path landed (M11.3/M11.4).
+- **Performance: NOT at parity.** AArch64 has a real host-register allocator
+  for the IR tier; x86_64 has only the M11.4 **stack-slot** backend — every
+  SSA value spills to an 8-byte stack slot (every op is load-from-slot →
+  compute → store-to-slot, as the `rv64ui-p-or` disassembly shows). And the
+  IR backend only accepts ALU + direct branch/jump shapes: **loads, stores,
+  div/rem, high-multiply, and indirect jumps all fall back to the direct
+  emitter** (`compile_ir_for`/`emit_ir_op` return `None`). So memory-heavy and
+  divide-heavy blocks get no IR optimization on x86_64 at all.
+- **Coverage gaps vs AArch64.** SparsePages JIT correctness on x86_64 is
+  covered only by `risky-jit` unit tests (the `sparse_runtime` JIT tests are
+  aarch64-gated); the `.jit.sparse` Criterion variant is aarch64-only; and no
+  macOS/AArch64-vs-x86_64 cross-host ratio has been measured.
+- **Verdict.** x86_64 is a *correct, shippable* second backend but a
+  *performance tier behind* AArch64. "Done" in the M11 sense (multi-arch
+  correctness + OnDisk format) — **not** "done" as a perf-equal peer. Closing
+  the gap needs an x86_64 IR register allocator and IR coverage for
+  memory/divide ops; until then x86_64 optimized-tier blocks lean on the
+  direct emitter. Rename the M11.4 "optimizer parity" wording accordingly.
 
 **Risks:**
 
@@ -524,10 +572,13 @@ prioritizes that use case.
   Python, or a many-instance host) needs a different memory
   shape than the current ContigArena/SparsePages duo offers.
 
-- M12.2-banks: syscall args in `on_syscall(nr, &args)`; halt
-  return for capability gates (design with M13); const-generic
-  `Tracer = NoopTracer` for zero-cost disabled path; debug/
-  breakpoint surface + GDB RSP.
+- M12.2-banks: syscall args in `on_syscall(nr, &args)` (done,
+  M12.10); halt return for capability gates (done, M12.11 —
+  `CapDecision::Halt` / `RunOutcome::Halted` /
+  `halt_on_cap_deny`); const-generic `Tracer = NoopTracer` for
+  zero-cost disabled path (deliberately not done — profiling
+  shows the `Option<Arc>` branch doesn't move the needle);
+  debug/breakpoint surface + GDB RSP (still open).
 - M12.5-banks: `#[risky::call]` attribute proc-macro shim
   (~50 lines token rewriting on top of `declare_calls!`).
 
@@ -701,8 +752,11 @@ Default-deny; the host explicitly grants.
     before any guest code runs.
   - **Banked**: TOML sidecar / ELF-embedded manifests (would
     add `toml` dep; defer until concrete use case). Scope
-    subsumption (path/range/port overlap) — needed once
-    relevant gates land.
+    subsumption — **done in M13.8**: `Manifest::validate` now
+    checks kind *and* scope (path coverage via
+    `PathPattern::covers`, ops subsets, Mem range containment,
+    Net dial/listen coverage, Spawn allowlists, Time/Rng/Cycles
+    budgets); mismatches fail with `ManifestError::OutOfScope`.
 
 **Deliverables:**
 
@@ -917,6 +971,15 @@ explaining why).
 
 ## M17 — SparsePages copy-on-write + many-instance scaling
 
+**Status (2026-07-20):** memory-layer CoW (M17.1), runtime-level
+CoW spawn `Runtime::instantiate_sparse_from` (M17.3), and the
+JIT store-path CoW safety fix + write-fault bench (M17.4) are
+done — spawning a 1 MiB image costs ~5 µs, the first-write page
+fault ~1.5 µs (target < 10 µs), and shared pages never advertise
+W to the JIT inline-store path. Remaining from the original
+scope: page-lifecycle diagnostics on `Module::stats()`, JIT
+cache eviction policy, and a `many_plugin` throughput bench.
+
 **Goal:** a host running 100s of plugin instances of the same
 module shares the unmodified-pages memory cost. Many-plugin
 scenarios (e.g. an agentic framework with one plugin per
@@ -962,6 +1025,14 @@ agent step) become cheap.
   state, then capabilities, in that order.
 
 ---
+
+## What comes after this arc
+
+The syscall/threading/I-O growth this doc's M16 deferred ("add when a
+guest's audit shows it") is now planned in **`docs/roadmap-m18-m21.md`**:
+M18 files + VFS v2 + fd rights, M19 green-thread clone/futex on a
+deterministic scheduler, M20 synthetic signals + virtual timers, M21
+epoll + mediated networking + the async bridge.
 
 ## What's deliberately past M17
 

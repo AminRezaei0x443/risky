@@ -626,19 +626,19 @@ fn execute<M: GuestMemory>(
                 if (r as f64) != exact { flags |= FFLAG_NX; }
             }
             cpu.raise_fflags(flags);
-            cpu.write_f32_bits(rd, r.to_bits());
+            cpu.write_f32_bits(rd, canonical_f32(r));
         }
         Instr::FminS { rd, rs1, rs2 } => {
             let ab = cpu.read_f32_bits(rs1);
             let bb = cpu.read_f32_bits(rs2);
             if is_snan_f32(ab) || is_snan_f32(bb) { cpu.raise_fflags(FFLAG_NV); }
-            cpu.write_f32_bits(rd, f32_min(f32::from_bits(ab), f32::from_bits(bb)).to_bits());
+            cpu.write_f32_bits(rd, canonical_f32(f32_min(f32::from_bits(ab), f32::from_bits(bb))));
         }
         Instr::FmaxS { rd, rs1, rs2 } => {
             let ab = cpu.read_f32_bits(rs1);
             let bb = cpu.read_f32_bits(rs2);
             if is_snan_f32(ab) || is_snan_f32(bb) { cpu.raise_fflags(FFLAG_NV); }
-            cpu.write_f32_bits(rd, f32_max(f32::from_bits(ab), f32::from_bits(bb)).to_bits());
+            cpu.write_f32_bits(rd, canonical_f32(f32_max(f32::from_bits(ab), f32::from_bits(bb))));
         }
 
         // ---- F FMA: result = ±(a * b ± c). We use f32::mul_add for
@@ -729,19 +729,19 @@ fn execute<M: GuestMemory>(
                 if resid != 0.0 { flags |= FFLAG_NX; }
             }
             cpu.raise_fflags(flags);
-            cpu.write_f64_bits(rd, r.to_bits());
+            cpu.write_f64_bits(rd, canonical_f64(r));
         }
         Instr::FminD { rd, rs1, rs2 } => {
             let ab = cpu.read_f64_bits(rs1);
             let bb = cpu.read_f64_bits(rs2);
             if is_snan_f64(ab) || is_snan_f64(bb) { cpu.raise_fflags(FFLAG_NV); }
-            cpu.write_f64_bits(rd, f64_min(f64::from_bits(ab), f64::from_bits(bb)).to_bits());
+            cpu.write_f64_bits(rd, canonical_f64(f64_min(f64::from_bits(ab), f64::from_bits(bb))));
         }
         Instr::FmaxD { rd, rs1, rs2 } => {
             let ab = cpu.read_f64_bits(rs1);
             let bb = cpu.read_f64_bits(rs2);
             if is_snan_f64(ab) || is_snan_f64(bb) { cpu.raise_fflags(FFLAG_NV); }
-            cpu.write_f64_bits(rd, f64_max(f64::from_bits(ab), f64::from_bits(bb)).to_bits());
+            cpu.write_f64_bits(rd, canonical_f64(f64_max(f64::from_bits(ab), f64::from_bits(bb))));
         }
         Instr::FmaddD  { rd, rs1, rs2, rs3 } => f64_fma(cpu, rd, rs1, rs2, rs3, false, false),
         Instr::FmsubD  { rd, rs1, rs2, rs3 } => f64_fma(cpu, rd, rs1, rs2, rs3, false, true),
@@ -857,6 +857,25 @@ const FFLAG_OF: u32 = 0x04; // overflow
 const FFLAG_DZ: u32 = 0x08; // divide by zero
 const FFLAG_NV: u32 = 0x10; // invalid operation
 
+/// RISC-V canonical quiet NaNs. Any FP arithmetic result that is NaN must be
+/// emitted as the architectural canonical NaN, regardless of the host FPU's
+/// NaN sign/payload (e.g. `Inf + (-Inf)` yields a host NaN whose bits differ
+/// from `0x7fc00000`). The upstream `rv64uf/ud` fadd/fdiv/fsqrt vectors check
+/// these bits exactly. Shared by all engines (the JIT routes FP through this
+/// interpreter step).
+const CANONICAL_NAN_F32: u32 = 0x7fc0_0000;
+const CANONICAL_NAN_F64: u64 = 0x7ff8_0000_0000_0000;
+
+#[inline]
+fn canonical_f32(r: f32) -> u32 {
+    if r.is_nan() { CANONICAL_NAN_F32 } else { r.to_bits() }
+}
+
+#[inline]
+fn canonical_f64(r: f64) -> u64 {
+    if r.is_nan() { CANONICAL_NAN_F64 } else { r.to_bits() }
+}
+
 #[inline]
 fn is_snan_f32(bits: u32) -> bool {
     let exp = (bits >> 23) & 0xff;
@@ -913,7 +932,7 @@ fn f32_arith(cpu: &mut Cpu64, rd: u8, rs1: u8, rs2: u8, op: FOp) {
         }
     }
     cpu.raise_fflags(flags);
-    cpu.write_f32_bits(rd, r.to_bits());
+    cpu.write_f32_bits(rd, canonical_f32(r));
 }
 
 fn f64_arith(cpu: &mut Cpu64, rd: u8, rs1: u8, rs2: u8, op: FOp) {
@@ -960,7 +979,7 @@ fn f64_arith(cpu: &mut Cpu64, rd: u8, rs1: u8, rs2: u8, op: FOp) {
         if err != 0.0 { flags |= FFLAG_NX; }
     }
     cpu.raise_fflags(flags);
-    cpu.write_f64_bits(rd, r.to_bits());
+    cpu.write_f64_bits(rd, canonical_f64(r));
 }
 
 
@@ -989,7 +1008,7 @@ fn f32_fma(cpu: &mut Cpu64, rd: u8, rs1: u8, rs2: u8, rs3: u8, neg: bool, sub: b
         if (r as f64) != exact { flags |= FFLAG_NX; }
     }
     cpu.raise_fflags(flags);
-    cpu.write_f32_bits(rd, r.to_bits());
+    cpu.write_f32_bits(rd, canonical_f32(r));
 }
 
 #[inline]
@@ -1025,7 +1044,7 @@ fn f64_fma(cpu: &mut Cpu64, rd: u8, rs1: u8, rs2: u8, rs3: u8, neg: bool, sub: b
         }
     }
     cpu.raise_fflags(flags);
-    cpu.write_f64_bits(rd, r.to_bits());
+    cpu.write_f64_bits(rd, canonical_f64(r));
 }
 
 /// Spec semantics for FMIN.S/FMAX.S: if either is NaN, return the non-NaN

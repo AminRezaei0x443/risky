@@ -26,6 +26,8 @@ risky-syscall.workspace = true
 risky-jit.workspace = true
 thiserror.workspace = true
 sha2.workspace = true
+serde.workspace = true
+postcard.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
@@ -44,4 +46,8 @@ harness = false
 
 [[bench]]
 name = "compare"
+harness = false
+
+[[bench]]
+name = "cow"
 harness = false

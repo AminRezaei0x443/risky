@@ -1,25 +1,28 @@
-//! Capability vocabulary for the M13 sandbox.
+//! Capability vocabulary and enforcement for the M13 sandbox.
 //!
-//! **M13.1 — vocabulary only.** This module defines the *shape* of
-//! the capability system. Embedders can already declare what a plugin
-//! is allowed to do via [`Caps`] + [`RuntimeBuilder::caps`], but
-//! **enforcement is not yet wired**. M13.2 will land the `Mediator`
-//! trait that gates syscalls against the declared caps; M13.3 wires
-//! audit hooks through the M12.2 tracer; M13.4 adds compile-time
-//! manifest validation.
+//! The pieces, in the order they landed:
 //!
-//! The intent of shipping vocabulary before enforcement is to lock
-//! the public API shape early — so embedders writing M13.x callers
-//! don't have to rewrite once gating lands.
+//! - **Vocabulary** ([`Cap`], [`Caps`], M13.1): declares what a plugin
+//!   is allowed to do, via [`Caps`] + `RuntimeBuilder::caps`.
+//! - **Mediation** ([`Mediator`], [`CapMediator`], M13.2): every
+//!   boundary-crossing operation is checked against the granted set.
+//! - **Auditing** (M13.3): each check fires
+//!   `Tracer::on_cap_check(op, decision)` for a complete audit trail.
+//! - **Manifest validation** ([`Manifest`], M13.4 + M13.8): plugins
+//!   declare required caps; instantiate fails fast on a grant set that
+//!   doesn't cover them — kind *and* scope (see
+//!   [`Manifest::validate`]).
+//! - **Syscall gating** (M13.5): boundary-crossing syscalls map to cap
+//!   kinds via [`syscall_required_cap`]; a deny surfaces as `-EPERM`.
+//! - **Path scoping** (M13.7): `openat` checks the guest-supplied path
+//!   against the granted [`PathPattern`]s.
 //!
-//! # Default-deny is the eventual discipline
+//! # Default-deny
 //!
-//! M13's design (per `docs/roadmap-m11-plus.md`) is "default-deny;
-//! the host explicitly grants." For M13.1 the default is
-//! [`Caps::permissive_legacy`] so existing code keeps working without
-//! changes; M13.2 will flip the default to [`Caps::empty`] and
-//! existing call sites will need to opt into `permissive_legacy()`
-//! explicitly or migrate to a tighter cap set.
+//! Since M13.6 the [`RuntimeConfig`](crate::RuntimeConfig) default is
+//! [`Caps::empty`] — secure by default. Pre-M13 callers opt into
+//! [`Caps::permissive_legacy`] explicitly; new code grants only what
+//! the plugin needs.
 
 use std::ops::Range;
 use std::time::Duration;
@@ -104,6 +107,85 @@ impl PathPattern {
     pub fn any() -> Self {
         PathPattern::Prefix(String::new())
     }
+
+    /// M13.7: does this pattern match `path`? `Exact` is string equality,
+    /// `Prefix` is `starts_with` (so `Prefix("")` matches everything), and
+    /// `Glob` supports `*` (any run, non-`/`-crossing is *not* enforced) and
+    /// `?` (any single char).
+    #[must_use]
+    pub fn matches(&self, path: &str) -> bool {
+        match self {
+            PathPattern::Exact(p) => p == path,
+            PathPattern::Prefix(p) => path.starts_with(p.as_str()),
+            PathPattern::Glob(g) => glob_match(g.as_bytes(), path.as_bytes()),
+        }
+    }
+
+    /// M13.8: does this pattern (a *grant*) cover every path that
+    /// `required` (a manifest requirement) can match?
+    ///
+    /// Conservative — returns `false` whenever coverage can't be proven
+    /// cheaply. What is proven:
+    ///
+    /// - identical patterns cover each other;
+    /// - `Prefix(g)` covers `Exact(p)` / `Prefix(p)` when `p` starts
+    ///   with `g`, and covers `Glob(p)` when the glob's leading literal
+    ///   run starts with `g` (every glob match begins with that run);
+    /// - `Glob(g)` covers `Exact(p)` when the glob matches `p`.
+    ///
+    /// Notably *not* proven: glob-covers-glob and glob-covers-prefix
+    /// beyond string equality.
+    #[must_use]
+    pub fn covers(&self, required: &PathPattern) -> bool {
+        match (self, required) {
+            (PathPattern::Exact(g), PathPattern::Exact(r)) => g == r,
+            (PathPattern::Prefix(g), PathPattern::Exact(r) | PathPattern::Prefix(r)) => {
+                r.starts_with(g.as_str())
+            }
+            (PathPattern::Prefix(g), PathPattern::Glob(r)) => {
+                glob_literal_prefix(r).starts_with(g.as_str())
+            }
+            (PathPattern::Glob(g), PathPattern::Exact(r)) => {
+                glob_match(g.as_bytes(), r.as_bytes())
+            }
+            (PathPattern::Glob(g), PathPattern::Glob(r)) => g == r,
+            _ => false,
+        }
+    }
+}
+
+/// The leading literal run of a glob pattern (everything before the first
+/// `*` or `?`). Every path the glob can match starts with this.
+fn glob_literal_prefix(glob: &str) -> &str {
+    let end = glob.find(['*', '?']).unwrap_or(glob.len());
+    &glob[..end]
+}
+
+/// Minimal shell-style glob: `*` matches any (possibly empty) run, `?` any
+/// single byte, everything else literal. Iterative backtracking — no regex.
+fn glob_match(pat: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star, mut mark) = (None, 0usize);
+    while t < text.len() {
+        if p < pat.len() && (pat[p] == b'?' || pat[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pat.len() && pat[p] == b'*' {
+            star = Some(p);
+            mark = t;
+            p += 1;
+        } else if let Some(sp) = star {
+            p = sp + 1;
+            mark += 1;
+            t = mark;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == b'*' {
+        p += 1;
+    }
+    p == pat.len()
 }
 
 /// Operation set for [`Cap::File`]. Each field independently grants
@@ -125,6 +207,15 @@ impl FileOps {
     pub const READ: Self = Self { read: true, write: false, stat: true };
     /// Full filesystem access: read + write + stat.
     pub const ALL: Self = Self { read: true, write: true, stat: true };
+
+    /// M13.8: does this op set (a grant) include every op that
+    /// `required` asks for?
+    #[must_use]
+    pub const fn covers(self, required: Self) -> bool {
+        (self.read || !required.read)
+            && (self.write || !required.write)
+            && (self.stat || !required.stat)
+    }
 }
 
 /// Network endpoint for [`Cap::Net`].
@@ -205,6 +296,17 @@ impl Caps {
         self.granted.iter()
     }
 
+    /// M13.7: is `path` within the scope of some granted [`Cap::File`]? True
+    /// iff at least one `Cap::File` carries a [`PathPattern`] matching `path`.
+    /// (`permissive_legacy` grants `PathPattern::any()`, so it matches all.)
+    #[must_use]
+    pub fn allows_file_path(&self, path: &str) -> bool {
+        self.iter().any(|c| match c {
+            Cap::File { paths, .. } => paths.iter().any(|p| p.matches(path)),
+            _ => false,
+        })
+    }
+
     /// Number of grants in the set.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -233,6 +335,35 @@ pub enum CapCheck {
         /// Requested allocation length in bytes.
         len: u64,
     },
+    /// The guest issued a boundary-crossing syscall (M13.5). `nr` is the
+    /// syscall number; `args` are `a0..a5`. Gated on the capability kind the
+    /// syscall maps to (see [`syscall_required_cap`]) — `openat`→`File`,
+    /// `connect`→`Net`, etc. Non-boundary syscalls (`write`/`exit`/`brk`/…)
+    /// are always allowed. Argument-scoped checks (which path, which host)
+    /// are M13.7; M13.5 gates by kind.
+    Syscall {
+        /// RV64 Linux syscall number (`a7`).
+        nr: u64,
+        /// Argument registers `a0..a5`.
+        args: [u64; 6],
+    },
+}
+
+/// Map a RV64 (asm-generic) Linux syscall number to the [`Cap`] kind it
+/// requires, or `None` if it does not cross the trust boundary (always
+/// allowed). Capability semantics gate at *acquisition*: `openat` needs
+/// `File`, but `read`/`write`/`close` on an already-open fd do not.
+#[must_use]
+pub fn syscall_required_cap(nr: u64) -> Option<&'static str> {
+    match nr {
+        56 => Some("File"),                       // openat
+        198 | 199 | 200 | 201 | 202 | 203 | 206 | 207 => Some("Net"),
+        // socket/socketpair/bind/listen/accept/connect/sendto/recvfrom
+        113 | 169 => Some("Time"),                // clock_gettime / gettimeofday
+        278 => Some("Rng"),                       // getrandom
+        220 | 221 => Some("Spawn"),               // clone / execve
+        _ => None,
+    }
 }
 
 /// Mediator verdict for a [`CapCheck`].
@@ -245,6 +376,16 @@ pub enum CapDecision {
     /// returning `-EPERM` from a syscall, or an alloc error from
     /// `host_alloc`).
     Deny(DenyReason),
+    /// M12.11: action denied **and the run must abort**. A syscall gate
+    /// returning `Halt` ends the run with
+    /// [`RunOutcome::Halted`](crate::RunOutcome::Halted) instead of
+    /// letting the guest continue past an `-EPERM`. Enable for the
+    /// built-in mediator via
+    /// [`RuntimeConfig::halt_on_cap_deny`](crate::RuntimeConfig::halt_on_cap_deny);
+    /// custom [`Mediator`]s may return it directly. Outside a run
+    /// (`host_alloc`), `Halt` degrades to a deny — there is no run to
+    /// abort.
+    Halt(DenyReason),
 }
 
 /// Why a [`CapDecision::Deny`] was returned.
@@ -328,6 +469,17 @@ impl Mediator for CapMediator {
                     CapDecision::Deny(DenyReason::NotGranted { cap_kind: "Mem" })
                 }
             }
+            CapCheck::Syscall { nr, .. } => match syscall_required_cap(nr) {
+                None => CapDecision::Allow,
+                Some(kind) => {
+                    let granted = self.caps.iter().any(|c| cap_kind_name(c) == kind);
+                    if granted {
+                        CapDecision::Allow
+                    } else {
+                        CapDecision::Deny(DenyReason::NotGranted { cap_kind: kind })
+                    }
+                }
+            },
         }
     }
 }
@@ -340,9 +492,10 @@ impl Mediator for CapMediator {
 /// `Cap::File`, instantiation fails fast with a clear error instead
 /// of the guest hitting a denial mid-execution.
 ///
-/// **M13.4 v1**: kind-only check. Future M13.x will tighten to
-/// scope subsumption (e.g. required path prefix is covered by the
-/// granted prefix).
+/// Since M13.8 validation checks kind **and scope**: a required
+/// `Cap::File` for `/tmp/safe/` is only satisfied by a grant whose
+/// path patterns cover that prefix (see [`Manifest::validate`] for
+/// the per-kind rules).
 ///
 /// Currently constructed inline via the fluent API:
 ///
@@ -391,34 +544,189 @@ impl Manifest {
         self.required.is_empty()
     }
 
-    /// Verify the granted [`Caps`] satisfy every requirement. v1
-    /// check is **kind-only**: each required cap variant must
-    /// appear in `granted` at least once; inner-scope subsumption
-    /// (path prefix, address range) is not yet enforced.
+    /// Verify the granted [`Caps`] satisfy every requirement, by kind
+    /// **and scope** (M13.8).
+    ///
+    /// A requirement with no same-kind grant fails with
+    /// [`ManifestError::Unsatisfied`]. A requirement whose scope is not
+    /// covered by the same-kind grants fails with
+    /// [`ManifestError::OutOfScope`]. Per-kind coverage rules
+    /// (conservative — unprovable coverage is treated as a mismatch):
+    ///
+    /// - **Mem** — required read/write ranges contained in one grant's
+    ///   ranges.
+    /// - **File** — each required path pattern covered by some grant
+    ///   whose ops include the required ops
+    ///   ([`PathPattern::covers`], [`FileOps::covers`]); coverage may
+    ///   come from different grants per pattern.
+    /// - **Net** — each required dial target covered by some grant
+    ///   (`Any` covers all; `Host`/`Cidr` by equality) and each
+    ///   required listen port granted.
+    /// - **Spawn** — each required child hash present in some grant's
+    ///   allowlist.
+    /// - **Time** — some grant offers a resolution at least as fine as
+    ///   required.
+    /// - **Rng** — some grant has the same source kind (the seed of a
+    ///   deterministic source is a replay parameter, not a scope).
+    /// - **Cycles** — some grant's budget is `>=` the required budget;
+    ///   `0` and `u64::MAX` both read as unlimited.
     pub fn validate(&self, granted: &Caps) -> Result<(), ManifestError> {
         for req in self.required.iter() {
-            let satisfied = granted
-                .iter()
-                .any(|g| std::mem::discriminant(g) == std::mem::discriminant(req));
-            if !satisfied {
-                return Err(ManifestError::Unsatisfied {
-                    cap_kind: cap_kind_name(req),
-                });
+            let kind = cap_kind_name(req);
+            let same_kind: Vec<&Cap> =
+                granted.iter().filter(|g| cap_kind_name(g) == kind).collect();
+            if same_kind.is_empty() {
+                return Err(ManifestError::Unsatisfied { cap_kind: kind });
+            }
+            if let Err(detail) = requirement_covered(req, &same_kind) {
+                return Err(ManifestError::OutOfScope { cap_kind: kind, detail });
             }
         }
         Ok(())
     }
 }
 
+/// M13.8: is `req`'s scope covered by the same-kind grants? `Err`
+/// carries a human-readable description of the first uncovered piece.
+fn requirement_covered(req: &Cap, grants: &[&Cap]) -> Result<(), String> {
+    match req {
+        Cap::Mem { read, write } => {
+            let ok = grants.iter().any(|g| match g {
+                Cap::Mem { read: gr, write: gw } => {
+                    range_covers(gr, read) && range_covers(gw, write)
+                }
+                _ => false,
+            });
+            ok.then_some(()).ok_or_else(|| {
+                format!("required read {read:?} / write {write:?} not contained in any granted Mem range")
+            })
+        }
+        Cap::File { paths, ops } => {
+            for p in paths {
+                let ok = grants.iter().any(|g| match g {
+                    Cap::File { paths: gp, ops: go } => {
+                        go.covers(*ops) && gp.iter().any(|gpat| gpat.covers(p))
+                    }
+                    _ => false,
+                });
+                if !ok {
+                    return Err(format!(
+                        "required path {p:?} with ops {ops:?} not covered by any granted File cap"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Cap::Net { dial, listen } => {
+            for d in dial {
+                let ok = grants.iter().any(|g| match g {
+                    Cap::Net { dial: gd, .. } => gd.iter().any(|gt| net_target_covers(gt, d)),
+                    _ => false,
+                });
+                if !ok {
+                    return Err(format!("required dial target {d:?} not covered by any granted Net cap"));
+                }
+            }
+            for port in listen {
+                let ok = grants.iter().any(|g| match g {
+                    Cap::Net { listen: gl, .. } => gl.contains(port),
+                    _ => false,
+                });
+                if !ok {
+                    return Err(format!("required listen port {port} not granted by any Net cap"));
+                }
+            }
+            Ok(())
+        }
+        Cap::Spawn { children } => {
+            for c in children {
+                let ok = grants.iter().any(|g| match g {
+                    Cap::Spawn { children: gc } => gc.contains(c),
+                    _ => false,
+                });
+                if !ok {
+                    return Err(format!(
+                        "required child module {:02x}{:02x}{:02x}{:02x}… not in any granted Spawn allowlist",
+                        c[0], c[1], c[2], c[3]
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Cap::Time { resolution } => {
+            let ok = grants.iter().any(
+                |g| matches!(g, Cap::Time { resolution: gr } if gr <= resolution),
+            );
+            ok.then_some(()).ok_or_else(|| {
+                format!("required clock resolution {resolution:?} is finer than any granted Time cap")
+            })
+        }
+        Cap::Rng { source } => {
+            let ok = grants.iter().any(|g| match g {
+                Cap::Rng { source: gs } => {
+                    std::mem::discriminant(gs) == std::mem::discriminant(source)
+                }
+                _ => false,
+            });
+            ok.then_some(())
+                .ok_or_else(|| format!("required Rng source {source:?} kind not granted"))
+        }
+        Cap::Cycles { max } => {
+            let ok = grants.iter().any(|g| match g {
+                Cap::Cycles { max: gm } => {
+                    cycles_unlimited(*gm) || (*max != 0 && *gm >= *max)
+                }
+                _ => false,
+            });
+            ok.then_some(()).ok_or_else(|| {
+                format!("required cycle budget {max} exceeds every granted Cycles budget")
+            })
+        }
+    }
+}
+
+/// Range containment for [`Cap::Mem`] subsumption. An empty required
+/// range is vacuously covered.
+fn range_covers(granted: &Range<u64>, required: &Range<u64>) -> bool {
+    required.is_empty() || (granted.start <= required.start && required.end <= granted.end)
+}
+
+/// [`NetTarget`] subsumption: `Any` covers everything; `Host` and
+/// `Cidr` cover by equality (no CIDR-in-CIDR math — conservative).
+fn net_target_covers(granted: &NetTarget, required: &NetTarget) -> bool {
+    match (granted, required) {
+        (NetTarget::Any, _) => true,
+        (NetTarget::Host(gh, gp), NetTarget::Host(rh, rp)) => gh == rh && gp == rp,
+        (NetTarget::Cidr(gc), NetTarget::Cidr(rc)) => gc == rc,
+        _ => false,
+    }
+}
+
+/// `Cap::Cycles` convention: `0` means unlimited (matching `Limits`);
+/// `u64::MAX` (what [`Caps::permissive_legacy`] grants) is treated the
+/// same for subsumption.
+const fn cycles_unlimited(max: u64) -> bool {
+    max == 0 || max == u64::MAX
+}
+
 /// Why a [`Manifest::validate`] check failed.
 #[derive(Debug, Clone)]
 pub enum ManifestError {
     /// A required capability kind was not present in the granted
-    /// set. (Inner-scope mismatches will get a more specific variant
-    /// once subsumption checking lands.)
+    /// set at all.
     Unsatisfied {
         /// Name of the missing cap kind (`"Mem"`, `"File"`, …).
         cap_kind: &'static str,
+    },
+    /// The capability kind was granted, but the required scope is not
+    /// covered by the grants (M13.8) — e.g. a required path prefix
+    /// outside every granted pattern, or a memory range wider than
+    /// granted.
+    OutOfScope {
+        /// Name of the cap kind whose scope check failed.
+        cap_kind: &'static str,
+        /// Human-readable description of the first uncovered piece.
+        detail: String,
     },
 }
 
@@ -427,6 +735,9 @@ impl std::fmt::Display for ManifestError {
         match self {
             ManifestError::Unsatisfied { cap_kind } => {
                 write!(f, "manifest requires `Cap::{cap_kind}` but it was not granted")
+            }
+            ManifestError::OutOfScope { cap_kind, detail } => {
+                write!(f, "manifest requires `Cap::{cap_kind}` beyond the granted scope: {detail}")
             }
         }
     }

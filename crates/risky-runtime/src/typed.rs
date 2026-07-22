@@ -61,6 +61,9 @@ pub enum TypedCallResult<T> {
     Trapped(Trap),
     /// Hit a resource limit before returning.
     LimitReached(&'static str),
+    /// The capability layer hard-aborted the call (M12.11) — see
+    /// [`RunOutcome::Halted`](crate::RunOutcome::Halted).
+    Halted(crate::DenyReason),
 }
 
 /// Error from a typed call. Covers symbol lookup, host-side allocation,
@@ -317,6 +320,7 @@ fn map_result<R: HostInt>(r: CallResult) -> TypedCallResult<R> {
         CallResult::Exited(c) => TypedCallResult::Exited(c),
         CallResult::Trapped(t) => TypedCallResult::Trapped(t),
         CallResult::LimitReached(s) => TypedCallResult::LimitReached(s),
+        CallResult::Halted(r) => TypedCallResult::Halted(r),
     }
 }
 

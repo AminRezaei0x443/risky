@@ -23,8 +23,7 @@
 //!
 //! # Stability
 //!
-//! This crate is pre-`0.1` and the public surface may still shift —
-//! treat it as `0.0.x`-style unstable. The intent at `0.1.0` is:
+//! As of `0.1.0` the embedding surface below is the committed API:
 //!
 //! - **Stable**: `Module`, `Runtime`, `RuntimeBuilder`,
 //!   `RuntimeConfig`, `Limits`, `Engine`, `CallResult`,
@@ -68,6 +67,7 @@
 
 #[cfg(feature = "experimental-async")]
 mod async_run;
+mod audit;
 mod caps;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 mod jit;
@@ -81,15 +81,16 @@ mod typed;
 pub use async_run::Slice;
 pub use caps::{
     Cap, CapCheck, CapDecision, CapMediator, Caps, DenyReason, FileOps, Manifest, ManifestError,
-    Mediator, ModuleHash, NetTarget, PathPattern, RngSource,
+    Mediator, ModuleHash, NetTarget, PathPattern, RngSource, syscall_required_cap,
 };
 pub use limits::{CancelToken, LimitState, Limits};
-pub use module::{Module, ModuleConfig};
+pub use module::{Module, ModuleConfig, ModuleError};
 pub use runtime::{
     CALL_RETURN_SENTINEL, CallError, CallResult, CallTarget, Engine, HeapLayout, RunMode,
     RunOutcome, Runtime, RuntimeBuilder, RuntimeConfig, RuntimeError, Snapshot,
 };
 pub use risky_syscall::AllocError;
+pub use audit::{syscall_name, SyscallAudit, SyscallRecord};
 pub use tracer::Tracer;
 pub use typed::{HostArg, HostArgs, HostInt, StagedArgs, TypedCallError, TypedCallResult};
 

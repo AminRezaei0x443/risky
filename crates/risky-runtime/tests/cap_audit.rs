@@ -33,6 +33,7 @@ impl Tracer for CapAuditTracer {
     fn on_cap_check(&self, op: &CapCheck, decision: &CapDecision) {
         let op_kind = match op {
             CapCheck::MemAlloc { .. } => "MemAlloc",
+            CapCheck::Syscall { .. } => "Syscall",
         };
         let decision_kind = match decision {
             CapDecision::Allow => "Allow".to_string(),
@@ -40,6 +41,7 @@ impl Tracer for CapAuditTracer {
                 format!("Deny(NotGranted({cap_kind}))")
             }
             CapDecision::Deny(DenyReason::OutOfScope { .. }) => "Deny(OutOfScope)".to_string(),
+            CapDecision::Halt(r) => format!("Halt({r})"),
         };
         self.events.lock().unwrap().push((op_kind.to_string(), decision_kind));
     }

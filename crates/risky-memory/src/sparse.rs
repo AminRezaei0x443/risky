@@ -20,6 +20,7 @@
 use core::cell::Cell;
 use risky_core::{GuestMemory, LoaderMemory, MemFault, Perm};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub const PAGE_BITS: u32 = 12;
 pub const PAGE_SIZE: u64 = 1 << PAGE_BITS;
@@ -32,7 +33,10 @@ struct Page {
     /// Per-page generation bumped on permission changes so the future
     /// JIT can invalidate cached code mappings.
     generation: u32,
-    data: Box<[u8; PAGE_SIZE as usize]>,
+    /// M17: `Arc` so cloning a `SparsePages` (e.g. instantiating another
+    /// instance of the same module) shares the page byte buffer copy-on-write.
+    /// The first write to a shared page copies it via `Arc::make_mut`.
+    data: Arc<[u8; PAGE_SIZE as usize]>,
 }
 
 impl Page {
@@ -41,8 +45,19 @@ impl Page {
             perm,
             dirty: false,
             generation: 0,
-            data: Box::new([0u8; PAGE_SIZE as usize]),
+            data: Arc::new([0u8; PAGE_SIZE as usize]),
         }
+    }
+
+    /// CoW-aware mutable access to the page bytes. If the buffer is shared,
+    /// `make_mut` copies it first (this is the copy-on-write fault). Returns
+    /// whether the buffer was relocated, so the caller can invalidate the JIT
+    /// page-host cache (its pointer would otherwise be stale).
+    fn data_mut(&mut self) -> (&mut [u8; PAGE_SIZE as usize], bool) {
+        let before = Arc::as_ptr(&self.data).cast::<u8>();
+        let data = Arc::make_mut(&mut self.data);
+        let relocated = data.as_ptr() != before;
+        (data, relocated)
     }
 }
 
@@ -109,16 +124,64 @@ impl SparsePages {
         }
     }
 
+    /// M17: copy-on-write clone. Shares every page's byte buffer with `self`
+    /// via `Arc` (cheap — no page bytes copied), so instantiating many
+    /// instances of one module costs ~one image, not N. The first write to a
+    /// shared page copies just that page. The fresh instance starts with an
+    /// empty JIT page-host cache (the shared pages may relocate under CoW).
+    #[must_use]
+    pub fn cow_clone(&self) -> Self {
+        Self {
+            pages: self.pages.clone(), // clones the map; each Page clones its Arc (shares bytes)
+            last_page: Cell::new(NO_PAGE),
+            generation: self.generation,
+            jit_page_num: Cell::new(NO_PAGE),
+            jit_page_host: Cell::new(core::ptr::null()),
+            jit_page_perm: Cell::new(0),
+        }
+    }
+
+    /// Number of resident (mapped) pages.
+    #[must_use]
+    pub fn resident_pages(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// M17 diagnostics: how many resident pages are still shared copy-on-write
+    /// with another `SparsePages` (i.e. their byte buffer has >1 owner). After
+    /// a CoW write to a page it drops out of this count.
+    #[must_use]
+    pub fn shared_pages(&self) -> usize {
+        self.pages
+            .values()
+            .filter(|p| Arc::strong_count(&p.data) > 1)
+            .count()
+    }
+
     /// Update the JIT page-walk cache to point at `pn`. Called from
     /// each successful read/write so subsequent accesses to the same
     /// page short-circuit the helper. Skipped (caller responsibility)
     /// when the page is being mutated via `map`/`unmap`/`protect`.
+    ///
+    /// M17.4 CoW safety: the cached perm **never advertises W for a
+    /// shared page**. The aarch64 inline-store fast path writes through
+    /// `jit_page_host` without consulting the `Arc` refcount, so a
+    /// still-shared page must fall to the store helper — whose
+    /// `data_mut()` does `Arc::make_mut` (the CoW copy) and then
+    /// re-refreshes this cache with the page uniquely owned, restoring
+    /// the inline-store path. Inline *loads* stay enabled on shared
+    /// pages (reads don't mutate).
     #[inline]
     fn refresh_jit_page_cache(&self, pn: u64) {
         if let Some(page) = self.pages.get(&pn) {
             self.jit_page_num.set(pn);
             self.jit_page_host.set(page.data.as_ptr());
-            self.jit_page_perm.set(page.perm.0);
+            let perm = if Arc::strong_count(&page.data) > 1 {
+                page.perm.0 & !Perm::W.0
+            } else {
+                page.perm.0
+            };
+            self.jit_page_perm.set(perm);
         } else {
             self.invalidate_jit_page_cache();
         }
@@ -231,8 +294,12 @@ impl SparsePages {
                 addr: p,
                 len: chunk as u64,
             })?;
-            page.data[in_page..in_page + chunk].copy_from_slice(&src[written..written + chunk]);
+            let (data, relocated) = page.data_mut();
+            data[in_page..in_page + chunk].copy_from_slice(&src[written..written + chunk]);
             page.dirty = true;
+            if relocated {
+                self.jit_page_num.set(NO_PAGE);
+            }
             p += chunk as u64;
             written += chunk;
         }
@@ -329,8 +396,13 @@ impl SparsePages {
             let remaining_in_page = PAGE_SIZE as usize - in_page;
             let chunk = remaining_in_page.min(src.len() - written);
             let page = self.pages.get_mut(&(p >> PAGE_BITS)).unwrap();
-            page.data[in_page..in_page + chunk].copy_from_slice(&src[written..written + chunk]);
+            let (data, relocated) = page.data_mut();
+            data[in_page..in_page + chunk].copy_from_slice(&src[written..written + chunk]);
             page.dirty = true;
+            if relocated {
+                // CoW copied this page; the JIT page-host cache is now stale.
+                self.jit_page_num.set(NO_PAGE);
+            }
             p += chunk as u64;
             written += chunk;
         }
@@ -564,5 +636,85 @@ mod tests {
         s.map(high, 0x1000, Perm::RW).unwrap();
         s.write_u64(high + 0x10, 42).unwrap();
         assert_eq!(s.read_u64(high + 0x10).unwrap(), 42);
+    }
+
+    #[test]
+    fn cow_clone_shares_pages_until_written() {
+        let mut a = SparsePages::new();
+        a.map(0x1000, 0x3000, Perm::RW).unwrap(); // 3 pages
+        a.write_u64(0x1000, 0xdead).unwrap();
+        a.write_u64(0x2000, 0xbeef).unwrap();
+        a.write_u64(0x3000, 0xcafe).unwrap();
+        assert_eq!(a.resident_pages(), 3);
+        assert_eq!(a.shared_pages(), 0);
+
+        // CoW clone shares all 3 pages (no bytes copied).
+        let mut b = a.cow_clone();
+        assert_eq!(b.resident_pages(), 3);
+        assert_eq!(a.shared_pages(), 3);
+        assert_eq!(b.shared_pages(), 3);
+        assert_eq!(b.read_u64(0x1000).unwrap(), 0xdead);
+
+        // Write one page in b -> CoW copies just that page.
+        b.write_u64(0x1000, 0x1234).unwrap();
+        assert_eq!(b.read_u64(0x1000).unwrap(), 0x1234);
+        assert_eq!(a.read_u64(0x1000).unwrap(), 0xdead, "a's page must be unaffected");
+        assert_eq!(a.shared_pages(), 2);
+        assert_eq!(b.shared_pages(), 2);
+    }
+
+    #[test]
+    fn many_cow_clones_share_one_image() {
+        let mut base = SparsePages::new();
+        base.map(0, 0x10000, Perm::RW).unwrap(); // 16 pages
+        for i in 0..16u64 {
+            base.write_u64(i * 0x1000, i).unwrap();
+        }
+        // 1000 CoW clones of the same module share the same 16 page buffers.
+        let clones: Vec<_> = (0..1000).map(|_| base.cow_clone()).collect();
+        assert_eq!(base.shared_pages(), 16, "all pages shared across clones");
+        assert_eq!(clones[500].read_u64(0).unwrap(), 0);
+        assert_eq!(clones[999].read_u64(15 * 0x1000).unwrap(), 15);
+        // A write in one clone doesn't disturb the others or the base.
+        let mut writer = base.cow_clone();
+        writer.write_u64(0, 0xffff).unwrap();
+        assert_eq!(writer.read_u64(0).unwrap(), 0xffff);
+        assert_eq!(base.read_u64(0).unwrap(), 0);
+        assert_eq!(clones[0].read_u64(0).unwrap(), 0);
+    }
+
+    #[test]
+    fn jit_cache_never_advertises_w_for_shared_pages() {
+        // M17.4: the aarch64 inline-store fast path writes through
+        // `jit_page_host` without a CoW check, so the cached perm must
+        // drop W while the page is shared — forcing the store helper,
+        // which does the `make_mut` copy.
+        let mut a = SparsePages::new();
+        a.map(0x1000, 0x1000, Perm::RW).unwrap();
+        a.write_u64(0x1000, 1).unwrap();
+        // Uniquely owned: full RW advertised after a refresh.
+        let _ = a.read_u64(0x1000).unwrap();
+        assert_eq!(a.jit_page_perm.get() & Perm::W.0, Perm::W.0);
+
+        // Shared with a clone: W masked on both sides after a refresh.
+        let b = a.cow_clone();
+        let _ = a.read_u64(0x1000).unwrap();
+        assert_eq!(a.jit_page_perm.get() & Perm::W.0, 0, "shared page must not cache W");
+        assert_eq!(a.jit_page_perm.get() & Perm::R.0, Perm::R.0, "inline loads stay enabled");
+        let _ = b.read_u64(0x1000).unwrap();
+        assert_eq!(b.jit_page_perm.get() & Perm::W.0, 0);
+
+        // A checked write unshares the page (make_mut); W comes back.
+        a.write_u64(0x1000, 2).unwrap();
+        assert_eq!(a.jit_page_perm.get() & Perm::W.0, Perm::W.0, "write unshares; W restored");
+        assert_eq!(b.read_u64(0x1000).unwrap(), 1, "clone kept the original bytes");
+
+        // Dropping the last sibling restores W on the survivor too.
+        let c = a.cow_clone();
+        let _ = a.read_u64(0x1000).unwrap();
+        assert_eq!(a.jit_page_perm.get() & Perm::W.0, 0);
+        drop(c);
+        let _ = a.read_u64(0x1000).unwrap();
+        assert_eq!(a.jit_page_perm.get() & Perm::W.0, Perm::W.0);
     }
 }

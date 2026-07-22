@@ -1,0 +1,25 @@
+[package]
+name = "cranelift-draft"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Standalone lab — NOT part of the risky workspace (excluded in the
+# root Cargo.toml). Explores an experimental Cranelift codegen tier for
+# risky-jit's existing IR. Reuses risky-jit's ir/lower via path deps.
+
+[dependencies]
+risky-core = { path = "../../crates/risky-core" }
+risky-jit = { path = "../../crates/risky-jit" }
+cranelift-codegen = "0.116"
+cranelift-frontend = "0.116"
+cranelift-jit = "0.116"
+cranelift-module = "0.116"
+target-lexicon = "0.13"
+
+[[bin]]
+name = "cranelift-draft"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3

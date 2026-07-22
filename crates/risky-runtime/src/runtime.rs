@@ -1,6 +1,8 @@
 //! Mutable instance state and the M0 run loop.
 
-use crate::caps::{CapCheck, CapDecision, CapMediator, Caps, Manifest, ManifestError, Mediator};
+use crate::caps::{
+    CapCheck, CapDecision, CapMediator, Caps, DenyReason, Manifest, ManifestError, Mediator,
+};
 use crate::limits::{LimitState, Limits};
 use crate::module::Module;
 use crate::tracer::Tracer;
@@ -35,6 +37,13 @@ pub enum RunOutcome {
         /// Raw `tohost` payload — encoded `(failcode << 1) | 1`; 1 == pass.
         raw: u64,
     },
+    /// M12.11: the capability layer requested a hard abort — a gate
+    /// returned [`CapDecision::Halt`] (e.g.
+    /// [`RuntimeConfig::halt_on_cap_deny`] escalating a denial). The
+    /// guest did **not** execute the offending syscall and the run
+    /// stopped immediately; CPU/memory state is inspectable but the
+    /// guest is mid-flight (PC still at the `ecall`).
+    Halted(DenyReason),
 }
 
 /// How the run loop interprets `ECALL` and the `tohost` poll.
@@ -114,16 +123,24 @@ pub struct RuntimeConfig {
     /// Optional observability sink. `None` (default) means no tracing
     /// overhead. Set via [`RuntimeConfig::with_tracer`].
     pub tracer: Option<Arc<dyn Tracer>>,
-    /// Capabilities granted to the guest. Default is
-    /// [`Caps::permissive_legacy`] so pre-M13 code keeps working;
-    /// enforcement lands in M13.2. New code should construct via
-    /// [`Caps::empty`] and explicitly grant.
+    /// Capabilities granted to the guest. **Default is [`Caps::empty`] —
+    /// secure-by-default (M13.6)**: `host_alloc` and boundary-crossing
+    /// syscalls (openat/connect/getrandom/…) are denied unless explicitly
+    /// granted. Pre-M13 callers opt back into the old behavior with
+    /// [`Caps::permissive_legacy`]; the conformance suite and bench fixtures
+    /// do exactly that.
     pub caps: Caps,
     /// Plugin manifest — declares the capabilities the plugin requires.
     /// Validated against `caps` at instantiate time; mismatches fail
     /// fast with [`RuntimeError::ManifestUnsatisfied`]. Default is
     /// [`Manifest::empty`] (no requirements, no validation).
     pub manifest: Manifest,
+    /// M12.11: escalate capability denials to a hard run abort. When
+    /// `true`, a syscall the mediator denies ends the run with
+    /// [`RunOutcome::Halted`] instead of returning `-EPERM` to the
+    /// guest and continuing. Default `false` (soft-deny) — the guest
+    /// keeps running and can handle the error like a real `EPERM`.
+    pub halt_on_cap_deny: bool,
 }
 
 impl std::fmt::Debug for RuntimeConfig {
@@ -143,6 +160,7 @@ impl std::fmt::Debug for RuntimeConfig {
             .field("tracer", &self.tracer.as_ref().map(|_| "<tracer>"))
             .field("caps", &self.caps)
             .field("manifest", &self.manifest)
+            .field("halt_on_cap_deny", &self.halt_on_cap_deny)
             .finish()
     }
 }
@@ -165,8 +183,9 @@ impl Default for RuntimeConfig {
             mode: RunMode::Userspace,
             engine: Engine::best(),
             tracer: None,
-            caps: Caps::permissive_legacy(),
+            caps: Caps::empty(),
             manifest: Manifest::empty(),
+            halt_on_cap_deny: false,
         }
     }
 }
@@ -202,6 +221,14 @@ impl RuntimeConfig {
     #[must_use]
     pub fn with_manifest(mut self, manifest: Manifest) -> Self {
         self.manifest = manifest;
+        self
+    }
+
+    /// Fluent setter for [`halt_on_cap_deny`](Self::halt_on_cap_deny)
+    /// (M12.11). `true` turns capability denials into hard run aborts.
+    #[must_use]
+    pub fn with_halt_on_cap_deny(mut self, halt: bool) -> Self {
+        self.halt_on_cap_deny = halt;
         self
     }
 
@@ -362,6 +389,15 @@ impl RuntimeBuilder {
     #[must_use]
     pub fn manifest(mut self, manifest: Manifest) -> Self {
         self.cfg.manifest = manifest;
+        self
+    }
+
+    /// M12.11: escalate capability denials to a hard run abort
+    /// ([`RunOutcome::Halted`]) instead of a guest-visible `-EPERM`.
+    /// Default: off (soft-deny).
+    #[must_use]
+    pub fn halt_on_cap_deny(mut self, halt: bool) -> Self {
+        self.cfg.halt_on_cap_deny = halt;
         self
     }
 
@@ -686,13 +722,15 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
             cfg,
             limit_state: LimitState::new(),
             predecoded: module.predecoded.clone(),
-            // SparsePages JIT (M10.6): use a private cache, not the
-            // Module's. The Module's cache holds blocks compiled for
-            // `BackendKind::ContigArena`; sharing it across backends
-            // would dispatch wrong-backend code. A future enhancement
-            // could split Module's cache by backend.
+            // SparsePages JIT (M10.6 → M11.9): use the Module's dedicated
+            // SparsePages cache (`jit_cache_sparse`), compiled for
+            // `BackendKind::SparsePages`. It is kept separate from the
+            // ContigArena cache so a backend mismatch can never dispatch
+            // wrong-backend code, but is now shared across SparsePages
+            // instances of the same Module instead of being recompiled per
+            // instance.
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-            jit_cache: Arc::new(crate::jit::JitBlockCache::new()),
+            jit_cache: module.jit_cache_sparse.clone(),
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             jit_local: std::collections::HashMap::new(),
         })
@@ -706,6 +744,46 @@ impl Runtime<LinuxLike, SparsePages> {
         let l = rt.layout;
         rt.syscalls.configure(l.program_break, l.brk_max, l.mmap_floor, l.mmap_top);
         Ok(rt)
+    }
+
+    /// M17.3: spawn a fresh Runtime from `template`, sharing its memory
+    /// image **copy-on-write**. No page bytes are copied and `load_into`
+    /// does not re-run — the new instance holds the same page buffers
+    /// (via [`SparsePages::cow_clone`]) and the first write to any
+    /// shared page copies just that 4 KiB page.
+    ///
+    /// This is the many-instance path: instantiate one template (or run
+    /// it to a warmed-up state first), then `instantiate_sparse_from`
+    /// per plugin invocation. N instances of the same image cost ~one
+    /// image of host RAM until they diverge.
+    ///
+    /// CPU state, heap layout, and `LinuxLike` handler state (brk /
+    /// mmap cursor / fd table modulo `dyn` vfs — see
+    /// [`LinuxLikeSnapshot`]) are cloned from the template. The
+    /// cumulative [`LimitState`] starts fresh; the JIT caches are the
+    /// Module-shared ones, so spawned instances pay zero cold-start
+    /// compiles for already-hot blocks.
+    ///
+    /// The `module` must be the same Module (or a clone) the template
+    /// was instantiated from — it supplies predecoded code + JIT cache.
+    pub fn instantiate_sparse_from(module: &Module, template: &Self) -> Self {
+        let mut syscalls = LinuxLike::new();
+        syscalls.restore_from(&template.syscalls.snapshot());
+        Self {
+            cpu: template.cpu.clone(),
+            mem: template.mem.cow_clone(),
+            syscalls,
+            tohost_addr: template.tohost_addr,
+            layout: template.layout,
+            mediator: Arc::clone(&template.mediator),
+            cfg: template.cfg.clone(),
+            limit_state: LimitState::new(),
+            predecoded: module.predecoded.clone(),
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            jit_cache: module.jit_cache_sparse.clone(),
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            jit_local: std::collections::HashMap::new(),
+        }
     }
 }
 
@@ -734,7 +812,9 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
         }
         match decision {
             CapDecision::Allow => self.syscalls.host_alloc(len),
-            CapDecision::Deny(_) => Err(AllocError::Denied),
+            // Halt degrades to a deny here: host_alloc happens outside a
+            // run, so there is nothing to abort (M12.11).
+            CapDecision::Deny(_) | CapDecision::Halt(_) => Err(AllocError::Denied),
         }
     }
 
@@ -809,28 +889,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                 state.retired += 1;
                 None
             }
-            RunMode::Userspace => {
-                state.syscalls += 1;
-                let (nr, args) = extract_args(&self.cpu);
-                self.trace_syscall(nr);
-                let ctx = SyscallContext {
-                    cpu: &mut self.cpu,
-                    mem: &mut self.mem,
-                    nr,
-                    args,
-                };
-                match self.syscalls.dispatch(ctx) {
-                    SyscallOutcome::Continue => {
-                        self.cpu.pc = self.cpu.pc.wrapping_add(4);
-                        state.retired += 1;
-                        None
-                    }
-                    SyscallOutcome::Exit(code) => {
-                        self.finalize_run_state(state);
-                        Some(RunOutcome::Exited(code))
-                    }
-                }
-            }
+            RunMode::Userspace => self.run_syscall(state),
         }
     }
 
@@ -870,9 +929,98 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
 
     /// Fire the tracer's `on_syscall` hook, if a tracer is attached.
     #[inline]
-    fn trace_syscall(&self, nr: u64) {
+    fn trace_syscall(&self, nr: u64, args: &[u64; 6]) {
         if let Some(t) = &self.cfg.tracer {
-            t.on_syscall(nr);
+            t.on_syscall(nr, args);
+        }
+    }
+
+    /// M13.5/M13.7: consult the capability mediator before a boundary-crossing
+    /// syscall, firing the `on_cap_check` audit hook for the (single) final
+    /// decision. M13.7 adds `openat` path-scope: even when the `File` *kind*
+    /// is granted, the target path must match a granted `Cap::File` pattern.
+    /// M12.11: when [`RuntimeConfig::halt_on_cap_deny`] is set, a `Deny` from
+    /// either check escalates to `Halt` — the audit hook sees the final
+    /// (escalated) decision.
+    fn gate_syscall(&self, nr: u64, args: &[u64; 6]) -> CapDecision {
+        let op = CapCheck::Syscall { nr, args: *args };
+        let mut decision = self.mediator.check(op);
+        if matches!(decision, CapDecision::Allow) && nr == 56 {
+            // openat(dirfd, pathname, flags, mode): a1 is the path pointer.
+            if let Some(path) = self.read_cstr(args[1]) {
+                if !self.cfg.caps.allows_file_path(&path) {
+                    decision = CapDecision::Deny(DenyReason::OutOfScope {
+                        detail: format!("openat path `{path}` outside granted Cap::File scope"),
+                    });
+                }
+            }
+        }
+        if self.cfg.halt_on_cap_deny {
+            if let CapDecision::Deny(reason) = decision {
+                decision = CapDecision::Halt(reason);
+            }
+        }
+        if let Some(t) = &self.cfg.tracer {
+            t.on_cap_check(&op, &decision);
+        }
+        decision
+    }
+
+    /// Read a NUL-terminated C string from guest memory (capped at 4096
+    /// bytes). Returns `None` on a fault, non-UTF-8, or no terminator in range.
+    fn read_cstr(&self, mut addr: u64) -> Option<String> {
+        let mut bytes = Vec::new();
+        for _ in 0..4096 {
+            let b = self.mem.read_u8(addr).ok()?;
+            if b == 0 {
+                return String::from_utf8(bytes).ok();
+            }
+            bytes.push(b);
+            addr = addr.wrapping_add(1);
+        }
+        None
+    }
+
+    /// Trace + capability-gate + dispatch one Userspace syscall. Shared by
+    /// `run`, `run_fast`, and the JIT ecall path. Returns `Some(outcome)` when
+    /// the run should end (guest exit), `None` to keep looping. On a
+    /// capability denial the syscall is skipped and the guest sees `-EPERM`.
+    fn run_syscall(&mut self, state: &mut LimitState) -> Option<RunOutcome> {
+        state.syscalls += 1;
+        let (nr, args) = extract_args(&self.cpu);
+        self.trace_syscall(nr, &args);
+        match self.gate_syscall(nr, &args) {
+            CapDecision::Deny(_) => {
+                // Capability denied: -EPERM in a0, step past the ecall, keep going.
+                self.cpu.set_x(10, (-1i64) as u64);
+                self.cpu.pc = self.cpu.pc.wrapping_add(4);
+                state.retired += 1;
+                return None;
+            }
+            CapDecision::Halt(reason) => {
+                // M12.11 hard abort: the syscall does not execute; PC stays
+                // at the ecall so the halt site is inspectable.
+                self.finalize_run_state(state);
+                return Some(RunOutcome::Halted(reason));
+            }
+            CapDecision::Allow => {}
+        }
+        let ctx = SyscallContext {
+            cpu: &mut self.cpu,
+            mem: &mut self.mem,
+            nr,
+            args,
+        };
+        match self.syscalls.dispatch(ctx) {
+            SyscallOutcome::Continue => {
+                self.cpu.pc = self.cpu.pc.wrapping_add(4);
+                state.retired += 1;
+                None
+            }
+            SyscallOutcome::Exit(code) => {
+                self.finalize_run_state(state);
+                Some(RunOutcome::Exited(code))
+            }
         }
     }
 
@@ -946,24 +1094,8 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                             state.retired += 1;
                         }
                         RunMode::Userspace => {
-                            state.syscalls += 1;
-                            let (nr, args) = extract_args(&self.cpu);
-                            self.trace_syscall(nr);
-                            let ctx = SyscallContext {
-                                cpu: &mut self.cpu,
-                                mem: &mut self.mem,
-                                nr,
-                                args,
-                            };
-                            match self.syscalls.dispatch(ctx) {
-                                SyscallOutcome::Continue => {
-                                    self.cpu.pc = self.cpu.pc.wrapping_add(4);
-                                    state.retired += 1;
-                                }
-                                SyscallOutcome::Exit(code) => {
-                                    self.finalize_run_state(&state);
-                                    return RunOutcome::Exited(code);
-                                }
+                            if let Some(outcome) = self.run_syscall(&mut state) {
+                                return outcome;
                             }
                         }
                     }
@@ -1012,24 +1144,8 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                             state.retired += 1;
                         }
                         RunMode::Userspace => {
-                            state.syscalls += 1;
-                            let (nr, args) = extract_args(&self.cpu);
-                            self.trace_syscall(nr);
-                            let ctx = SyscallContext {
-                                cpu: &mut self.cpu,
-                                mem: &mut self.mem,
-                                nr,
-                                args,
-                            };
-                            match self.syscalls.dispatch(ctx) {
-                                SyscallOutcome::Continue => {
-                                    self.cpu.pc = self.cpu.pc.wrapping_add(4);
-                                    state.retired += 1;
-                                }
-                                SyscallOutcome::Exit(code) => {
-                                    self.finalize_run_state(&state);
-                                    return RunOutcome::Exited(code);
-                                }
+                            if let Some(outcome) = self.run_syscall(&mut state) {
+                                return outcome;
                             }
                         }
                     }
@@ -1082,6 +1198,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
             RunOutcome::Trapped(t) => CallResult::Trapped(t),
             RunOutcome::Exited(c) => CallResult::Exited(c),
             RunOutcome::LimitReached(s) => CallResult::LimitReached(s),
+            RunOutcome::Halted(r) => CallResult::Halted(r),
             RunOutcome::TestSignal { raw } => CallResult::Trapped(Trap::IllegalInstruction {
                 pc: self.cpu.pc,
                 raw: raw as u32,
@@ -1551,6 +1668,9 @@ pub enum CallResult {
     Trapped(Trap),
     /// Hit a resource limit before returning.
     LimitReached(&'static str),
+    /// The capability layer hard-aborted the call (M12.11) — see
+    /// [`RunOutcome::Halted`].
+    Halted(DenyReason),
 }
 
 /// Errors from [`Runtime::call`] before the guest runs (e.g. symbol

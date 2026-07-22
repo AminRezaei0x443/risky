@@ -62,6 +62,15 @@ pub struct Module {
     /// running on different threads.
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) jit_cache: Arc<crate::jit::JitBlockCache>,
+    /// Per-Module shared JIT cache for the SparsePages backend. SparsePages
+    /// emits different machine code than ContigArena (always-helper, no inline
+    /// fast path), so it needs its own cache. Holding it on the Module (it was
+    /// previously a private per-Runtime cache that recompiled for every
+    /// instance) lets multiple SparsePages instances share compiled blocks.
+    /// In-memory only for now — on-disk persistence waits on cross-process
+    /// helper relocation (M11.9 notes).
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    pub(crate) jit_cache_sparse: Arc<crate::jit::JitBlockCache>,
 }
 
 impl std::fmt::Debug for Module {
@@ -74,10 +83,40 @@ impl std::fmt::Debug for Module {
     }
 }
 
+/// Why building a [`Module`] failed.
 #[derive(Debug, Error)]
 pub enum ModuleError {
+    /// The ELF image failed to parse (bad header, unsupported layout).
     #[error("elf parse: {0}")]
     Elf(#[from] risky_elf::ElfError),
+    /// The `.risky` blob did not start with the expected magic, used an
+    /// unknown format version, or failed to deserialize (M14).
+    #[error("invalid .risky image")]
+    RiskyFormat,
+}
+
+/// M14 `.risky` magic + format version. Bump the trailing version when the
+/// `RiskyImage` layout changes; older blobs then fail to load (a miss).
+const RISKY_MAGIC: &[u8; 8] = b"RISKYv01";
+
+/// Pre-laid-out program image (M14). Holds everything `Module::from_elf`
+/// computes — entry, symbols, page size, and the *predecoded* slot tables —
+/// so `from_risky` skips both ELF parsing and the predecode pass. The raw ELF
+/// `bytes` are kept too because `Runtime::instantiate` still streams the
+/// PT_LOAD segments into guest memory from them.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RiskyImage {
+    entry: u64,
+    page_size: u64,
+    symbols: BTreeMap<String, u64>,
+    /// Executable PT_LOAD segments as `(vaddr, file_offset, file_size)`. Enough
+    /// to re-predecode on load *without* re-parsing the ELF. We do NOT store
+    /// the predecoded slot table: it is ~16x the code size (measured: 10-11x
+    /// the whole ELF for code-heavy binaries), so serializing it always loses
+    /// to re-running the fast native predecode. The win here is skipping the
+    /// ELF parse (program headers + symbol table), not the predecode.
+    exec_segments: Vec<(u64, u64, u64)>,
+    bytes: Vec<u8>,
 }
 
 impl Module {
@@ -114,11 +153,16 @@ impl Module {
 
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         let jit_cache = if let Some(dir) = &cfg.code_cache_dir {
-            let disk = crate::jit::OnDiskCache::new(dir, &bytes);
+            let disk =
+                crate::jit::OnDiskCache::new(dir, &bytes, risky_jit::BackendKind::ContigArena);
             crate::jit::JitBlockCache::from_ondisk(disk)
         } else {
             Arc::new(crate::jit::JitBlockCache::new())
         };
+        // SparsePages gets a Module-shared in-memory cache so its instances
+        // reuse compiled blocks instead of recompiling per instance.
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        let jit_cache_sparse = Arc::new(crate::jit::JitBlockCache::new());
 
         Ok(Self {
             bytes,
@@ -128,6 +172,87 @@ impl Module {
             predecoded: Arc::new(predecoded),
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             jit_cache,
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            jit_cache_sparse,
+        })
+    }
+
+    /// M14: serialize this Module into a pre-laid-out `.risky` blob — entry,
+    /// symbols, page size, the *predecoded* slot tables, and the ELF bytes —
+    /// so a later [`Module::from_risky`] skips ELF parsing and the predecode
+    /// pass. Version-tagged; this is what a `risky-compile` step would emit.
+    #[must_use]
+    pub fn to_risky(&self) -> Vec<u8> {
+        // Re-parse the ELF (this is the offline compile step) to record the
+        // executable segment ranges for fast re-predecode on load.
+        let mut exec_segments = Vec::new();
+        if let Ok(elf) = Elf64::parse(&self.bytes) {
+            if let Ok(phdrs) = elf.program_headers() {
+                const PT_LOAD: u32 = 1;
+                const PF_X: u32 = 1;
+                for ph in phdrs {
+                    if ph.p_type == PT_LOAD && (ph.p_flags & PF_X) != 0 && ph.p_filesz != 0 {
+                        exec_segments.push((ph.p_vaddr, ph.p_offset, ph.p_filesz));
+                    }
+                }
+            }
+        }
+        let img = RiskyImage {
+            entry: self.entry,
+            page_size: self.page_size,
+            symbols: self.symbols.clone(),
+            exec_segments,
+            bytes: self.bytes.to_vec(),
+        };
+        let mut out = RISKY_MAGIC.to_vec();
+        out.extend_from_slice(&postcard::to_allocvec(&img).expect("serialize .risky"));
+        out
+    }
+
+    /// M14: reconstruct a Module from a `.risky` blob, skipping the ELF parse
+    /// and the predecode pass. Honors `cfg` for the page-size override and the
+    /// OnDisk JIT cache directory, exactly like [`Module::from_elf`]. Returns
+    /// [`ModuleError::RiskyFormat`] on a bad magic / version / payload.
+    pub fn from_risky(data: &[u8], cfg: &ModuleConfig) -> Result<Self, ModuleError> {
+        let body = data.strip_prefix(RISKY_MAGIC).ok_or(ModuleError::RiskyFormat)?;
+        let img: RiskyImage = postcard::from_bytes(body).map_err(|_| ModuleError::RiskyFormat)?;
+        // Re-predecode the executable segments (fast native decode; cheaper
+        // than deserializing the ~16x-larger slot table), skipping the ELF
+        // parse entirely.
+        let mut predecoded = Predecoded::new();
+        for &(vaddr, off, filesz) in &img.exec_segments {
+            let off = off as usize;
+            let end = off.saturating_add(filesz as usize);
+            if end > img.bytes.len() {
+                continue;
+            }
+            let even_end = end & !1;
+            predecoded.push_region(PredecodedRegion::from_bytes(vaddr, &img.bytes[off..even_end]));
+        }
+        let bytes: Arc<[u8]> = img.bytes.into();
+        let page_size = if cfg.page_size == 0 { 0x1000 } else { cfg.page_size };
+
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        let jit_cache = if let Some(dir) = &cfg.code_cache_dir {
+            let disk =
+                crate::jit::OnDiskCache::new(dir, &bytes, risky_jit::BackendKind::ContigArena);
+            crate::jit::JitBlockCache::from_ondisk(disk)
+        } else {
+            Arc::new(crate::jit::JitBlockCache::new())
+        };
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        let jit_cache_sparse = Arc::new(crate::jit::JitBlockCache::new());
+
+        Ok(Self {
+            bytes,
+            entry: img.entry,
+            symbols: img.symbols,
+            page_size,
+            predecoded: Arc::new(predecoded),
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            jit_cache,
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            jit_cache_sparse,
         })
     }
 

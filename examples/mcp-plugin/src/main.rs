@@ -53,13 +53,15 @@ impl Tracer for Metering {
     fn on_block_compile(&self, _pc: u64, _ops: usize) {
         self.compiles.fetch_add(1, Ordering::Relaxed);
     }
-    fn on_syscall(&self, _nr: u64) {
+    fn on_syscall(&self, _nr: u64, _args: &[u64; 6]) {
         self.syscalls.fetch_add(1, Ordering::Relaxed);
     }
     fn on_cap_check(&self, _op: &CapCheck, decision: &CapDecision) {
         match decision {
             CapDecision::Allow => self.cap_allows.fetch_add(1, Ordering::Relaxed),
-            CapDecision::Deny(_) => self.cap_denies.fetch_add(1, Ordering::Relaxed),
+            CapDecision::Deny(_) | CapDecision::Halt(_) => {
+                self.cap_denies.fetch_add(1, Ordering::Relaxed)
+            }
         };
     }
 }
@@ -107,9 +109,12 @@ fn main() -> ExitCode {
     //    the payload in, and hands the guest (ptr, len) — exactly
     //    as if the guest had called mmap itself.
     {
+        // M13.6: caps now default-deny, so the host buffer alloc behind a
+        // `&[u8]` arg needs an explicit Cap::Mem grant. Grant exactly that.
         let mut rt = Runtime::builder()
             .engine(Engine::best())
             .limits(sandbox_limits.clone())
+            .caps(Caps::empty().grant(Cap::Mem { read: 0..u64::MAX, write: 0..u64::MAX }))
             .build(&module)
             .unwrap();
         report("add_one(41)", add_one(&mut rt, &module, 41));
@@ -204,6 +209,7 @@ fn report(label: &str, r: Result<TypedCallResult<u64>, TypedCallError>) {
         }
         Ok(TypedCallResult::Exited(c)) => println!("  {label} -> guest exited with {c}"),
         Ok(TypedCallResult::Trapped(t)) => println!("  {label} -> trap: {t:?}"),
+        Ok(TypedCallResult::Halted(r)) => println!("  {label} -> halted by policy: {r}"),
         Err(e) => println!("  {label} -> error: {e}"),
     }
 }

@@ -67,12 +67,12 @@ fn caps_chain_grants() {
 }
 
 #[test]
-fn default_config_carries_permissive_legacy() {
-    // Default RuntimeConfig must include permissive_legacy caps so
-    // pre-M13 code keeps working. M13.2 will flip this default.
+fn default_config_is_deny_by_default() {
+    // M13.6: the default is now secure-by-default — Caps::empty(). Pre-M13
+    // callers opt back in with `.caps(Caps::permissive_legacy())`.
     let cfg = RuntimeConfig::default();
-    assert!(!cfg.caps.is_empty(), "default caps must be permissive");
-    assert_eq!(cfg.caps.len(), 7);
+    assert!(cfg.caps.is_empty(), "default caps must be empty (default-deny)");
+    assert_eq!(Caps::permissive_legacy().len(), 7);
 }
 
 #[test]
@@ -121,4 +121,32 @@ fn cap_variants_construct() {
     let _: Cap = Cap::Time { resolution: Duration::from_micros(100) };
     let _: Cap = Cap::Rng { source: RngSource::Deterministic { seed: 42 } };
     let _: Cap = Cap::Cycles { max: 0 };
+}
+
+/// M13.7: PathPattern matching (exact / prefix / glob) and Cap::File scope.
+#[test]
+fn path_pattern_matching_and_file_scope() {
+    use risky_runtime::{Cap, Caps, FileOps, PathPattern};
+
+    assert!(PathPattern::Exact("/etc/hosts".into()).matches("/etc/hosts"));
+    assert!(!PathPattern::Exact("/etc/hosts".into()).matches("/etc/hostsX"));
+    assert!(PathPattern::Prefix("/tmp/safe/".into()).matches("/tmp/safe/a.txt"));
+    assert!(!PathPattern::Prefix("/tmp/safe/".into()).matches("/etc/passwd"));
+    assert!(PathPattern::any().matches("/anything/at/all"));
+    assert!(PathPattern::Glob("/var/log/*.log".into()).matches("/var/log/app.log"));
+    assert!(!PathPattern::Glob("/var/log/*.log".into()).matches("/var/log/app.txt"));
+    assert!(PathPattern::Glob("/data/202?/*".into()).matches("/data/2026/jan"));
+
+    // Cap::File scope: only /tmp/safe/* is allowed.
+    let caps = Caps::empty().grant(Cap::File {
+        paths: vec![PathPattern::Prefix("/tmp/safe/".into())],
+        ops: FileOps::ALL,
+    });
+    assert!(caps.allows_file_path("/tmp/safe/data.bin"));
+    assert!(!caps.allows_file_path("/etc/passwd"));
+
+    // permissive_legacy allows every path.
+    assert!(Caps::permissive_legacy().allows_file_path("/etc/passwd"));
+    // empty grants nothing.
+    assert!(!Caps::empty().allows_file_path("/tmp/safe/x"));
 }

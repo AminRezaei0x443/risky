@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use risky_runtime::{
-    HostInt, Limits, Module, ModuleConfig, Runtime, RuntimeConfig, TypedCallError,
+    Caps, HostInt, Limits, Module, ModuleConfig, Runtime, RuntimeConfig, TypedCallError,
     TypedCallResult, declare_calls,
 };
 
@@ -171,8 +171,15 @@ fn buffer_typed_call_errors_with_handler_lacking_host_alloc() {
     // the default `Unsupported` impl, that surfaces cleanly as
     // TypedCallError::HostAlloc instead of a panic or silent error.
     let Some(module) = load_callable() else { return };
-    let mut rt =
-        Runtime::instantiate_with(&module, RuntimeConfig::default(), MinimalHandler).unwrap();
+    // M13.6: grant Cap::Mem so the *mediator* allows the alloc — we want to
+    // exercise the handler's missing-host_alloc path (Unsupported), not the
+    // capability default-deny (which is covered in cap_gating).
+    let mut rt = Runtime::instantiate_with(
+        &module,
+        RuntimeConfig::default().with_caps(Caps::permissive_legacy()),
+        MinimalHandler,
+    )
+    .unwrap();
     let r: Result<TypedCallResult<u64>, _> =
         rt.typed_call(&module, "sum_bytes", (b"hi" as &[u8],));
     assert!(matches!(

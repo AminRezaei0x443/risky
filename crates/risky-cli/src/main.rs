@@ -1,6 +1,10 @@
 //! `risky` CLI. M0: load an ELF and run it under the reference interpreter.
 
-use risky_runtime::{Module, ModuleConfig, RunOutcome, Runtime, RuntimeConfig};
+use risky_runtime::{
+    Caps, Engine, Module, ModuleConfig, RunOutcome, Runtime, RuntimeConfig, SyscallAudit,
+};
+use std::sync::Arc;
+use std::time::Instant;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -23,11 +27,15 @@ fn main() -> ExitCode {
 
 fn print_help() {
     eprintln!(
-        "risky — RISC-V userspace sandbox (M0)
+        "risky — RISC-V userspace sandbox
 
 Usage:
-  risky run <elf>             [--mem N] [--instructions N] [--mem-base ADDR]
+  risky run <elf>             [--engine ref|fast|jit] [--audit] [--mem N]
+                              [--instructions N] [--mem-base ADDR]
                               [--stack-top ADDR] [--no-stack] [-- guest-args...]
+                              --engine picks the interpreter/JIT tier
+                              (default ref); --audit prints the syscall
+                              surface + capability denials after the run.
 
   risky test <elf>            [--tohost NAME] [--mem N] [--instructions N]
                               Run an riscv-tests-style binary, watching the
@@ -53,6 +61,8 @@ struct RunOpts {
     instructions: Option<u64>,
     stack_top: Option<u64>,
     no_stack: bool,
+    engine: String,
+    audit: bool,
     guest_args: Vec<String>,
 }
 
@@ -79,6 +89,8 @@ impl Cmd {
                         "--instructions" => o.instructions = Some(parse_u64(iter.next())?),
                         "--stack-top" => o.stack_top = Some(parse_u64(iter.next())?),
                         "--no-stack" => o.no_stack = true,
+                        "--engine" => o.engine = required(iter.next(), "--engine")?,
+                        "--audit" => o.audit = true,
                         "--" => {
                             o.guest_args = iter.map(|s| s.clone()).collect();
                             break;
@@ -137,6 +149,23 @@ fn run_cmd(opts: RunOpts) -> ExitCode {
     if let Some(i) = opts.instructions { cfg.limits.instruction_limit = i; }
     if let Some(s) = opts.stack_top { cfg.stack_top = s; }
     if opts.no_stack { cfg.linux_stack = false; }
+    // The CLI runs trusted local binaries — grant permissive caps so the M13
+    // default-deny doesn't block their syscalls / host_alloc.
+    cfg.caps = Caps::permissive_legacy();
+    let audit = opts.audit.then(|| Arc::new(SyscallAudit::new()));
+    if let Some(a) = &audit {
+        cfg.tracer = Some(a.clone());
+    }
+    let eng = if opts.engine.is_empty() { "ref" } else { opts.engine.as_str() };
+    cfg.engine = match eng {
+        "ref" => Engine::Reference,
+        "fast" => Engine::Fast,
+        "jit" => Engine::Jit,
+        other => {
+            eprintln!("risky: unknown --engine {other} (ref|fast|jit)");
+            return ExitCode::from(2);
+        }
+    };
     // argv[0] = program path, plus any -- args after.
     cfg.argv = std::iter::once(opts.elf.as_bytes().to_vec())
         .chain(opts.guest_args.iter().map(|s| s.as_bytes().to_vec()))
@@ -149,7 +178,24 @@ fn run_cmd(opts: RunOpts) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    report(rt.run(), rt.cpu().instret)
+    let t0 = Instant::now();
+    let outcome = rt.run_engine();
+    let secs = t0.elapsed().as_secs_f64();
+    let instret = rt.cpu().instret;
+    let mips = if secs > 0.0 { (instret as f64 / 1e6) / secs } else { 0.0 };
+    eprintln!(
+        "risky: [{eng}] {instret} instr in {:.3} ms ({:.1} MIPS)",
+        secs * 1e3,
+        mips,
+    );
+    if let Some(a) = &audit {
+        eprintln!("risky: syscalls: {:?}", a.distinct_names());
+        let d = a.denials();
+        if !d.is_empty() {
+            eprintln!("risky: cap denials: {d:?}");
+        }
+    }
+    report(outcome, instret)
 }
 
 fn test_cmd(opts: TestOpts) -> ExitCode {
@@ -226,6 +272,10 @@ fn report(outcome: RunOutcome, instret: u64) -> ExitCode {
         RunOutcome::TestSignal { raw } => {
             eprintln!("risky: test signal {raw:#x} ({instret} instr)");
             ExitCode::from(1)
+        }
+        RunOutcome::Halted(reason) => {
+            eprintln!("risky: halted by capability policy: {reason} ({instret} instr)");
+            ExitCode::from(126)
         }
     }
 }

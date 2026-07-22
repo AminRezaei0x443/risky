@@ -49,3 +49,7 @@ strip = "debuginfo"
 
 [profile.dev]
 panic = "abort"
+
+[[bin]]
+name = "tinyeval"
+path = "src/tinyeval.rs"

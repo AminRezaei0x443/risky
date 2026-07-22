@@ -191,11 +191,11 @@ impl JitBlockCache {
             pending: HashMap::new(),
         };
         preload_entries(&mut state, entries);
-        let cache = Self {
+        
+        Self {
             state: RwLock::new(state),
             disk: Some(disk),
-        };
-        cache
+        }
     }
 
     /// Snapshot the cache as a list of [`BlockStat`] rows. Diagnostic
@@ -499,13 +499,23 @@ fn jit_exit_addr() -> u64 {
 }
 
 impl OnDiskCache {
-    /// Create an on-disk cache handle for `module_bytes` under `dir`.
-    pub(crate) fn new(dir: &Path, module_bytes: &Arc<[u8]>) -> Self {
+    /// Create an on-disk cache handle for `module_bytes` under `dir`. The
+    /// `backend` is part of the key: ContigArena and SparsePages emit
+    /// different machine code (inline fast path vs always-helper), so their
+    /// caches must never cross-load. Encoding it in the filename makes a
+    /// cross-backend hit structurally impossible — the lookup for one backend
+    /// never finds the other backend's file.
+    pub(crate) fn new(
+        dir: &Path,
+        module_bytes: &Arc<[u8]>,
+        backend: risky_jit::BackendKind,
+    ) -> Self {
         let module_hash = module_sha256(module_bytes);
         let name = format!(
-            "risky-jit-v{CACHE_FORMAT_VERSION}-{}-{}-abi{JIT_CACHE_ABI_VERSION}-{}.rjc",
+            "risky-jit-v{CACHE_FORMAT_VERSION}-{}-{}-{}-abi{JIT_CACHE_ABI_VERSION}-{}.rjc",
             host_arch(),
             std::env::consts::OS,
+            backend_tag(backend),
             hex32(&module_hash),
         );
         Self {
@@ -546,9 +556,8 @@ impl OnDiskCache {
             file.write_all(&bytes)?;
             file.sync_all()?;
         }
-        fs::rename(&tmp, &self.path).or_else(|err| {
+        fs::rename(&tmp, &self.path).inspect_err(|_| {
             let _ = fs::remove_file(&tmp);
-            Err(err)
         })
     }
 }
@@ -752,5 +761,12 @@ fn host_arch() -> &'static str {
     #[cfg(target_arch = "x86_64")]
     {
         "x86_64"
+    }
+}
+
+fn backend_tag(backend: risky_jit::BackendKind) -> &'static str {
+    match backend {
+        risky_jit::BackendKind::ContigArena => "contig",
+        risky_jit::BackendKind::SparsePages => "sparse",
     }
 }

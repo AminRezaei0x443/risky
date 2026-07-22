@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use risky_runtime::{
-    Module, ModuleConfig, Runtime, RuntimeConfig, TypedCallResult, declare_calls,
+    Caps, Module, ModuleConfig, Runtime, RuntimeConfig, TypedCallResult, declare_calls,
 };
 
 fn load_callable() -> Option<Arc<Module>> {
@@ -23,7 +23,7 @@ fn load_callable() -> Option<Arc<Module>> {
 #[test]
 fn read_write_guest_round_trips() {
     let Some(module) = load_callable() else { return };
-    let mut rt = Runtime::instantiate(&module, RuntimeConfig::default()).unwrap();
+    let mut rt = Runtime::instantiate(&module, RuntimeConfig::default().with_caps(Caps::permissive_legacy())).unwrap();
     let addr = rt.host_alloc(64).expect("host_alloc");
     let payload = b"hello, guest!";
     rt.write_guest(addr, payload).unwrap();
@@ -37,7 +37,7 @@ fn host_alloc_lifo_reclaim_works() {
     // Allocate, free, allocate — second alloc reuses the first's slot
     // because the LIFO reclaim path bumps mmap_top back up.
     let Some(module) = load_callable() else { return };
-    let mut rt = Runtime::instantiate(&module, RuntimeConfig::default()).unwrap();
+    let mut rt = Runtime::instantiate(&module, RuntimeConfig::default().with_caps(Caps::permissive_legacy())).unwrap();
     let a1 = rt.host_alloc(4096).unwrap();
     rt.host_free(a1, 4096);
     let a2 = rt.host_alloc(4096).unwrap();
@@ -52,7 +52,7 @@ fn host_alloc_out_of_order_leaks_but_succeeds() {
     // that IS the top and bumps mmap_top back up. Third alloc reuses
     // a2's slot but not a1's.
     let Some(module) = load_callable() else { return };
-    let mut rt = Runtime::instantiate(&module, RuntimeConfig::default()).unwrap();
+    let mut rt = Runtime::instantiate(&module, RuntimeConfig::default().with_caps(Caps::permissive_legacy())).unwrap();
     let a1 = rt.host_alloc(4096).unwrap();
     let a2 = rt.host_alloc(4096).unwrap();
     assert!(a2 < a1, "mmap bumps down");
@@ -69,7 +69,7 @@ declare_calls! {
 #[test]
 fn declare_calls_with_byte_slice() {
     let Some(module) = load_callable() else { return };
-    let mut rt = Runtime::instantiate(&module, RuntimeConfig::default()).unwrap();
+    let mut rt = Runtime::instantiate(&module, RuntimeConfig::default().with_caps(Caps::permissive_legacy())).unwrap();
     let payload = b"hello, guest!";
     let expected: u64 = payload.iter().map(|&b| u64::from(b)).sum();
     match sum_bytes(&mut rt, &module, payload).unwrap() {
@@ -83,7 +83,7 @@ fn declare_calls_repeated_buffer_calls_reclaim() {
     // Each call allocates+writes payload, then host_free releases it
     // (LIFO). Many sequential calls should NOT exhaust the mmap region.
     let Some(module) = load_callable() else { return };
-    let mut rt = Runtime::instantiate(&module, RuntimeConfig::default()).unwrap();
+    let mut rt = Runtime::instantiate(&module, RuntimeConfig::default().with_caps(Caps::permissive_legacy())).unwrap();
     let payload = vec![1u8; 8192];
     let expected: u64 = payload.iter().map(|&b| u64::from(b)).sum();
     // Without LIFO reclaim, 10_000 × 8 KiB = 80 MiB would overflow the
@@ -107,7 +107,7 @@ fn declare_calls_with_str() {
     // but the declared name has to match the guest symbol. So inline a
     // direct typed_call instead of the macro for this case.
     let Some(module) = load_callable() else { return };
-    let mut rt = Runtime::instantiate(&module, RuntimeConfig::default()).unwrap();
+    let mut rt = Runtime::instantiate(&module, RuntimeConfig::default().with_caps(Caps::permissive_legacy())).unwrap();
     let s = "abc"; // bytes: 97, 98, 99 → sum 294
     let r: TypedCallResult<u64> = rt.typed_call(&module, "sum_bytes", (s,)).unwrap();
     assert!(matches!(r, TypedCallResult::Returned(294)));
