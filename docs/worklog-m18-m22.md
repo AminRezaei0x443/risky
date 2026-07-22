@@ -123,3 +123,47 @@ Staged (needs riscv64 cross-toolchain in CI): threading the
 scheduler/signal/net state-machines into `Runtime`'s run loop and
 validating end-to-end against real pthread/epoll guests. Each report's
 "bottlenecks" section marks the library-vs-guest-integration line.
+
+---
+
+## Deep audit + M23/M24 session — 2026-07-22 (toolchain installed)
+
+Installed: riscv64-linux-gnu gcc + qemu-riscv64 + rustup riscv targets,
+Kani 0.67 (CBMC), TLA+ 1.8 (TLC), cargo-fuzz. Resolved a two-cargo-home
++ root-owned-rustup permission tangle (chown /root/.rustup to paseou;
+symlink rustup into the kani cargo bin).
+
+### M18.3 — real guest end-to-end (closed the documented gap)
+- `elfs/guests/file_io.c` (freestanding RV64) copies a file through
+  HostDirFs and attempts a mount escape. tests/guest_file_io.rs: passes
+  on ref/fast/jit — real cross-compiled guest, escape denied, host file
+  copied.
+
+### M22 — full multi-tool audit
+- **TLA+** (`tools/tla/`): futex-mutex model with the scheduler's exact
+  semantics. SAFETY (mutual-exclusion, deadlock-freedom, lock
+  consistency) proved unconditionally (77 states). LIVENESS (no
+  starvation) violated under arbitrary interleaving (barging) but HOLDS
+  under the round-robin model — pinpoints no-starvation as a *scheduler*
+  guarantee. Genuine formal finding.
+- **Kani** 6 harnesses, 0 of 60 checks failed: FileOps::covers,
+  range_covers (∀ u64), cycles convention, SigSet ops. Proved, not
+  sampled. Registered --cfg kani in workspace lints (build stays clean).
+- **Fuzz** (libFuzzer): elf_parse 38M, decode 44M, module_from_elf 15M
+  = ~97M runs, 0 crashes.
+- **Property tests**: existing ~21k + 200k cap cases.
+- Report docs/bench/m22-assurance-audit.md; assurance.md levels lifted.
+
+### M23 — gas metering
+- `gas.rs`: weighted CostModel + fuel-exact GasMeter (pre-charge →
+  engine-independent abort, proven) + ConsensusConfig (refuses
+  nondeterministic caps). 5 tests. docs/gas.md.
+
+### M24 — Cranelift optimizing tier
+- `risky-jit::cranelift_backend` behind the `cranelift` feature (off by
+  default, 0 deps in default build). Compiles the div/rem/mulh IR shapes
+  stack-slot bails on. 3 differential tests vs the RISC-V oracle + the
+  stack-slot backend. ~4x exec / 8x smaller / 140x compile (tier-2).
+  docs/bench/m24-cranelift-tier.md.
+
+Workspace: 296 tests, 0 failed.
