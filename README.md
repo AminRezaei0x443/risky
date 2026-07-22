@@ -40,6 +40,45 @@ core.
 - **OnDisk code cache** — compiled blocks persist keyed by module hash
   + JIT version + arch/OS/ABI; warm cold-starts skip recompilation.
 
+## Performance
+
+All numbers Linux x86_64, one core, this project's benchmark harnesses
+(`cargo bench -p risky-runtime`, `elfs/runtimes/showdown.sh`).
+
+**Real language runtimes** (upstream MicroPython + QuickJS, cross-compiled
+to static RV64), JIT engine vs the reference interpreter:
+
+| Runtime / workload | retired instr | reference | **JIT** | speedup |
+| --- | ---: | ---: | ---: | ---: |
+| MicroPython `fib(25)` | 226 M | 5277 ms (43 MIPS) | **549 ms (412 MIPS)** | **9.6×** |
+| QuickJS `fib(30)` | 1.86 B | 41 964 ms (44 MIPS) | **2899 ms (641 MIPS)** | **14.5×** |
+
+**Vs other RISC-V emulators** (median wall time, compute fixtures; lower
+is better):
+
+| Fixture | risky/jit | ckb-vm/asm | libriscv (binary-translation) |
+| --- | ---: | ---: | ---: |
+| `fib` | **23.8 ms** | 27.6 ms | 6.4 ms |
+| `sha256_1mib` | **36.0 ms** | 94.1 ms | 14.0 ms |
+| `string_scan` | **24.8 ms** | 75.2 ms | 7.8 ms |
+
+risky/jit beats ckb-vm's hand-written asm engine on all seven compare
+fixtures (1.2–3.0×). libriscv's binary translation is faster where it
+runs, but pays a **7¼-minute** first-run host-GCC compile per new binary
+(measured on QuickJS) and can't run two of the eleven real-runtime
+workloads that risky completes — coverage details in
+`docs/bench/real-runtimes-showdown.md`.
+
+**Cold start & spawn** (musl hello-world; SparsePages CoW):
+
+| Metric | Number |
+| --- | ---: |
+| Warm JIT one-shot (in-process cache reuse) | 552 µs |
+| Warm JIT one-shot (OnDisk cache reload) | 1.29 ms |
+| Runtime instantiate (small fixture) | 13.3 µs |
+| CoW spawn of a 1 MiB image | ~4.9 µs |
+| CoW first-write page fault (4 KiB) | ~1.5 µs |
+
 ## Quick start (library)
 
 ```rust
@@ -121,12 +160,17 @@ RV64 builds.
 
 ## Status
 
-v0.1.0 release candidate. The embedding API surface is documented and
-committed (see the `risky-runtime` crate docs); the `experimental-async`
-feature is explicitly unstable. Verified locally on Linux x86_64
-(242 tests in debug and release, conformance + differential +
-real-runtime suites, clippy-clean); the Linux/macOS AArch64 CI legs run
-in GitHub Actions.
+v0.1.0. The embedding API surface is documented and committed (see the
+`risky-runtime` crate docs); the `experimental-async` feature is
+explicitly unstable. Verified locally on Linux x86_64 (249 tests in
+debug and release, conformance + differential + real-runtime suites,
+clippy-clean, docs build with `-Dwarnings`); the Linux/macOS AArch64 CI
+legs run in GitHub Actions.
+
+Post-0.1 direction: `docs/roadmap-m18-m21.md` (richer syscalls,
+threading, I/O), `docs/roadmap-m22-m24.md` (assurance, gas metering, an
+optimizing Cranelift tier), and `docs/roadmap-m25-moonshot.md` (running
+real CPython and a code-generating JS runtime).
 
 ## License
 
