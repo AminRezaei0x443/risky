@@ -1,9 +1,9 @@
 //! M18 — VFS v2: mount table, confined host-directory backend, and
 //! per-fd rights.
 //!
-//! This layer sits behind the [`VirtualFs`](crate::vfs::VirtualFs)
-//! trait (whose surface M18 widens with default-`Unsupported` methods,
-//! so the M3 `Empty`/`InMemory` backends keep compiling). Three pieces:
+//! This layer sits behind the [`crate::vfs::VirtualFs`] trait (whose
+//! surface M18 widens with default-`Unsupported` methods, so the M3
+//! `Empty`/`InMemory` backends keep compiling). Three pieces:
 //!
 //! - [`MountTable`] routes guest paths to child backends by longest
 //!   matching prefix, owning a single global fd namespace.
@@ -310,10 +310,10 @@ impl VirtualFs for HostDirFs {
 }
 
 fn map_io(e: std::io::Error) -> VfsError {
-    use std::io::ErrorKind::*;
+    use std::io::ErrorKind;
     match e.kind() {
-        NotFound => VfsError::NotFound,
-        PermissionDenied => VfsError::Denied,
+        ErrorKind::NotFound => VfsError::NotFound,
+        ErrorKind::PermissionDenied => VfsError::Denied,
         _ => VfsError::Invalid,
     }
 }
@@ -343,7 +343,7 @@ impl std::fmt::Debug for MountTable {
         f.debug_struct("MountTable")
             .field("mounts", &self.mounts.iter().map(|m| &m.prefix).collect::<Vec<_>>())
             .field("open_fds", &self.open.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -370,7 +370,7 @@ impl MountTable {
             let matches = path == pfx
                 || (path.starts_with(pfx)
                     && (pfx.is_empty() || path.as_bytes().get(pfx.len()) == Some(&b'/')));
-            if matches && best.map_or(true, |(_, l)| pfx.len() >= l) {
+            if matches && best.is_none_or(|(_, l)| pfx.len() >= l) {
                 best = Some((i, pfx.len()));
             }
         }
@@ -455,7 +455,6 @@ impl VirtualFs for MountTable {
 mod tests {
     use super::*;
     use crate::vfs::{O_RDONLY, AT_FDCWD};
-    use std::io::Write as _;
 
     // Build a unique temp dir tree under the system temp dir. No external
     // dep — uses pid + a per-call counter for uniqueness.

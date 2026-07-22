@@ -9,9 +9,9 @@
 //!   [`Slice::IoWait`](crate::netpoll::PollResult::WouldBlock) shape the
 //!   experimental async layer parks on.
 //! - **Mediated networking** ([`Dialer`], [`Resolver`], [`connect`]) —
-//!   every outbound connection is checked against [`Cap::Net`] scope at
-//!   *connect* time (the name, pre-resolution, so a resolver can't
-//!   smuggle a name-scoped grant past), then routed through an
+//!   every outbound connection is checked against [`Cap::Net`](crate::Cap::Net)
+//!   scope at *connect* time (the name, pre-resolution, so a resolver
+//!   can't smuggle a name-scoped grant past), then routed through an
 //!   embedder-supplied `Dialer`. The default `DenyDialer` denies all.
 
 use crate::caps::Caps;

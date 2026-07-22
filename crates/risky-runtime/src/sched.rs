@@ -10,7 +10,7 @@
 //!
 //! This module is the scheduler **protocol**, modeled independently of
 //! CPU execution so it is exhaustively testable (and is the artifact
-//! the M22 TLA+ spec mirrors). A [`Thread`]'s behavior is a script of
+//! the M22 TLA+ spec mirrors). A thread's behavior is a script of
 //! [`Action`]s; [`Scheduler::run`] interprets them against a shared
 //! futex word-map, producing a deterministic trace. In the full runtime
 //! each `Action` corresponds to a slice of real guest execution
@@ -437,7 +437,7 @@ mod tests {
             (out, tids(s.trace()), s.per_thread_retired())
         };
         let (o1, t1, r1) = run();
-        let (o2, t2, r2) = run();
+        let (_o2, t2, r2) = run();
         assert_eq!(o1, Outcome::AllExited(0));
         // Determinism: identical trace + per-thread retirement across runs.
         assert_eq!(t1, t2, "interleaving must be identical across runs");

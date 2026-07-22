@@ -95,3 +95,31 @@ M22 assurance. Each lands sandbox-first with tests + a report doc.
   fuzzed/property-tested/assumed) with the proof target for each. Nothing
   claims "proved" — the table shows exactly where each invariant stands
   and how to lift property tests to Kani.
+
+## Final verification — 2026-07-22
+
+Full workspace sweep on Linux x86_64, stable rustc:
+- **288 tests passed, 0 failed** (debug) — up from 249 at the merge
+  point (+39: 7 VFS + 3 file-syscall e2e + 8 scheduler + 9 signals +
+  8 netpoll + 4 assurance-property).
+- **clippy --workspace --all-targets: 0 warnings**.
+- **RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps --workspace: clean**.
+
+Cleanup pass fixed: doc intra-links (Cap::Net, private Thread, VirtualFs
+redundant target), clippy (wildcard enum import, is_none_or, finish_
+non_exhaustive, unused imports/var).
+
+### Milestone status summary
+
+| Milestone | Core | Tests | Report |
+| --- | --- | --- | --- |
+| M18 files/VFS v2 | done | 10 | docs/bench/m18-files-vfs.md |
+| M19 threading scheduler | done | 8 | docs/bench/m19-threading.md |
+| M20 signals/timers | done | 9 | docs/bench/m20-signals-timers.md |
+| M21 net/poll | done | 8 | docs/bench/m21-netpoll.md |
+| M22 assurance | done | 4 (+ 6 fuzz_lite) | docs/assurance.md |
+
+Staged (needs riscv64 cross-toolchain in CI): threading the
+scheduler/signal/net state-machines into `Runtime`'s run loop and
+validating end-to-end against real pthread/epoll guests. Each report's
+"bottlenecks" section marks the library-vs-guest-integration line.
