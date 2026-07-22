@@ -158,6 +158,7 @@ impl GasMeter {
 
 /// Map an instruction to its cost class.
 #[must_use]
+#[allow(clippy::enum_glob_use)]
 pub fn classify(instr: &Instr) -> OpClass {
     use Instr::*;
     match instr {
@@ -172,7 +173,7 @@ pub fn classify(instr: &Instr) -> OpClass {
         | AmoXorW { .. } | AmoXorD { .. } | AmoAndW { .. } | AmoAndD { .. }
         | AmoOrW { .. } | AmoOrD { .. } | AmoMinW { .. } | AmoMinD { .. }
         | AmoMaxW { .. } | AmoMaxD { .. } => OpClass::Atomic,
-        Ecall | Ebreak | Mret | Sret | Wfi | FenceI { .. }
+        Ecall | Ebreak | Mret | Sret | Wfi | FenceI
         | Csrrw { .. } | Csrrs { .. } | Csrrc { .. }
         | Csrrwi { .. } | Csrrsi { .. } | Csrrci { .. } => OpClass::System,
         // Any FP-prefixed op (arith/convert/compare/move) — matched last
@@ -182,6 +183,7 @@ pub fn classify(instr: &Instr) -> OpClass {
     }
 }
 
+#[allow(clippy::enum_glob_use)]
 fn is_fp(instr: &Instr) -> bool {
     use Instr::*;
     matches!(

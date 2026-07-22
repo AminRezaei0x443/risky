@@ -30,7 +30,7 @@ fn run_clif(block: &Block, xregs: [u64; 32]) -> [u64; 32] {
     let mut cpu = Cpu64::new();
     cpu.xregs = xregs;
     let mut dummy = 0u8;
-    f(&mut cpu as *mut Cpu64, &mut dummy);
+    f(&raw mut cpu, &raw mut dummy);
     cpu.xregs
 }
 
@@ -108,11 +108,11 @@ fn cranelift_agrees_with_stack_slot_on_shared_alu() {
     let mut cpu = Cpu64::new();
     cpu.xregs = xr;
     let mut dummy = 0u8;
-    f(&mut cpu as *mut Cpu64, &mut dummy);
+    f(&raw mut cpu, &raw mut dummy);
 
     let clif_out = run_clif(&block, xr);
     assert_eq!(cpu.xregs[5], clif_out[5], "cranelift vs stack-slot on shared ALU");
     // And the hand-computed oracle.
-    let expect = (((0x1234_5678u64 + 0x9abc) << 3) ^ 0x1234_5678u64) as u64;
+    let expect = ((0x1234_5678u64 + 0x9abc) << 3) ^ 0x1234_5678u64;
     assert_eq!(clif_out[5], expect);
 }

@@ -45,7 +45,7 @@ struct Tr<'a> {
     vals: Vec<Value>,
 }
 
-impl<'a> Tr<'a> {
+impl Tr<'_> {
     fn v(&self, id: ValueId) -> Value {
         self.vals[id.idx()]
     }
@@ -240,7 +240,8 @@ pub fn compile_ir_cranelift(block: &Block) -> Option<CompiledBlock> {
         t.b.finalize();
     }
 
-    let compiled = ctx.compile(&*isa, &mut Default::default()).ok()?;
+    let mut ctrl = cranelift_codegen::control::ControlPlane::default();
+    let compiled = ctx.compile(&*isa, &mut ctrl).ok()?;
     // Only self-contained blocks (no external relocations) can drop into
     // risky's ExecMem as-is; block-linking/helper relocation is future work.
     if !compiled.buffer.relocs().is_empty() {

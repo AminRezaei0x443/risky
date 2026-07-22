@@ -16,3 +16,4 @@ fuzz/coverage/
 # built guest fixtures (M25.1) — large, reproduce with build.sh
 elfs/cpython/python-rv64
 tools/tla2tools.jar
+elfs/cpython/.src/
