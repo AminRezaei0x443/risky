@@ -31,7 +31,7 @@ fn run_python(engine: Engine, code: &str) -> Option<(RunOutcome, String)> {
 
     // Mount a prefix whose lib/python3.12 IS the CPython Lib dir, so the
     // guest finds `encodings` etc. via PYTHONHOME=/py.
-    let mount = tempprefix(&lib);
+    let mount = lib.clone();
 
     let mut cfg = RuntimeConfig::default();
     cfg.mem_size = 2 * 1024 * 1024 * 1024; // CPython path config allocates
@@ -54,11 +54,6 @@ fn run_python(engine: Engine, code: &str) -> Option<(RunOutcome, String)> {
     let outcome = rt.run_engine();
     let out = String::from_utf8_lossy(&rt.syscalls.captured_stdout).into_owned();
     Some((outcome, out))
-}
-
-// Return the Lib dir path directly (the mount root == lib/python3.12).
-fn tempprefix(lib: &PathBuf) -> PathBuf {
-    lib.clone()
 }
 
 #[test]
