@@ -19,12 +19,52 @@ work rather than a separate detour.
 | We run today | The real thing | Gap |
 | --- | --- | --- |
 | MicroPython (unix `minimal`, 138 KiB) | CPython 3.x (~a few MB + stdlib) | No real object model depth, no `import` of on-disk stdlib, no threads, no C-extension ABI |
-| QuickJS-ng `qjs` (1.18 MiB, **bytecode interpreter, no JIT**) | V8 / JSC / SpiderMonkey | No self-generated machine code, far smaller heap/GC, no snapshot blob, no production JIT |
+| QuickJS-ng `qjs` (1.18 MiB, **bytecode interpreter, no JIT**) | a JS runtime *with a JIT* — Ant (or, at the far end, V8/JSC/SpiderMonkey) | No self-generated machine code at runtime |
 
 The crucial technical difference is the last row: **QuickJS and
 MicroPython are pure interpreters — they never generate machine code at
-runtime.** Every production JS engine is itself a JIT. That single fact
-is what splits this moonshot into a tractable part and a research part.
+runtime.** A JS engine that JITs is itself a code generator, and that
+single fact is what splits this moonshot into a tractable part and a
+research part.
+
+### JS-engine choice: Ant, not V8 (decided 2026-07-22)
+
+The original draft named V8/JSC/SpiderMonkey. On review that framing is
+wrong for this project — a full production engine drags in the *worst
+possible* version of the guest-JIT problem (see Blocker B) plus a
+brutal build. **[Ant](https://github.com/theMackabu/ant)
+([antjs.org](https://antjs.org)) is the right vehicle for the JS
+milestone**, for concrete reasons:
+
+- **It has a real JIT, but a tractable one.** Ant compiles JS through a
+  fork of **[MIR](https://github.com/vnmakarov/mir)** (Vladimir
+  Makarov's lightweight compiler backend). MIR **has a riscv64 backend**
+  ([`mir-gen-riscv64.c`](https://github.com/vnmakarov/mir/blob/master/mir-gen-riscv64.c)),
+  so it can emit RISC-V in-guest — this is a genuine guest-codegen
+  workload, not a toy.
+- **MIR is write-once, not continuously self-modifying.** It compiles a
+  function once and caches the code; it does **not** do V8-style
+  tier-up / deopt / code-GC that rewrites already-emitted code. That
+  removes the nastiest half of Blocker B — the *invalidation churn* —
+  and leaves only "guest emitted a page of code, then runs it," which
+  is a one-shot event risky can handle cleanly.
+- **MIR also has a pure interpreter mode**, which opens a clean
+  *no-guest-codegen* path (Blocker B eliminated entirely) as the first
+  rung — the QuickJS category, but a more ambitious runtime.
+- **Buildable.** Ant is C + Zig on a Meson build — plausibly
+  cross-compilable to `riscv64` musl. V8's GN/ninja + snapshot + ICU is
+  a different order of pain, and JSC/SpiderMonkey aren't far behind.
+
+Honest caveats about Ant: it is **young** — ~64% test262 (100% on the
+WinterTC compat-table), less ECMAScript-conformant than QuickJS-ng
+today — and **riscv64 is not a listed target** (MIR's backend exists,
+but Ant's own platform glue would need porting; an interpreter-only
+build mode isn't documented either). So Ant is not chosen for being
+"more complete than QuickJS"; it is chosen for being **the smallest,
+most portable real runtime whose JIT risky could plausibly host** — the
+right laboratory for the guest-codegen question without the V8 research
+tax. Its conformance will keep improving; ours is a validation target,
+not a browser.
 
 ## The three genuine blockers (in order of nastiness)
 
@@ -40,10 +80,10 @@ handlers (**M20**), and touches `epoll`/pipes for `selectors`/`asyncio`
 it is the *acceptance test* that pulls those milestones. That reframing
 is the most useful thing in this doc.
 
-### Blocker B — guest-generated executable code (the research part)
-A production JS engine JITs JavaScript to **RISC-V machine code inside
-the guest**: it `mmap`s a region RW, writes code into it, `mprotect`s
-it to RX, and jumps to it. risky today cannot run this:
+### Blocker B — guest-generated executable code (the interesting part)
+A JITting JS engine emits **RISC-V machine code inside the guest**: it
+`mmap`s a region RW, writes code into it, `mprotect`s it to RX, and
+jumps to it. risky today cannot run this at all:
 - `sys_mmap` **ignores the `prot` argument** (maps everything RW; see
   `risky-syscall/src/lib.rs`), so a guest `PROT_EXEC` page isn't
   actually executable in the guest's permission model.
@@ -51,44 +91,51 @@ it to RX, and jumps to it. risky today cannot run this:
   (the W^X posture, `docs/SECURITY.md`) — correct for untrusted plugins,
   fatal for a guest that legitimately generates code.
 - risky's own JIT caches compiled blocks by guest PC. If the guest
-  **overwrites** code at a PC risky already compiled (which JS engines
-  do — tier-up, deopt, GC of code), risky would run stale native code.
-  This is the classic **self-modifying-code (SMC) invalidation**
-  problem.
+  **rewrites** code at a PC risky already compiled, risky would run
+  stale native code — the classic **self-modifying-code (SMC)
+  invalidation** problem.
 
-Supporting this means teaching risky to treat guest code generation as
-a first-class case:
-1. **Honor `prot` in `mmap`/`mprotect`**, with a new
-   `Cap::CodeGen`-style grant (default-deny — most plugins never need
-   it; a JS-engine host explicitly opts in).
-2. **W^X *for the guest*, enforced by risky**: a guest page may be
-   guest-writable or guest-executable, never both simultaneously; the
-   RW→RX `mprotect` is the signal "this is now code."
-3. **SMC invalidation**: when a guest page transitions RW→RX (or is
-   written while executable, if we ever allow it), **invalidate any JIT
-   blocks whose source bytes lie in that page.** risky already has the
-   pieces — the block cache is keyed by PC and the SparsePages
-   generation counter bumps on perm change (M17). The RW→RX transition
-   becomes a cache-invalidation event: drop affected blocks, let them
-   recompile from the new bytes on next dispatch.
+**How bad this is depends entirely on the guest engine — which is why
+the Ant choice matters.** With **V8/JSC** the SMC problem is at its
+worst: TurboFan tiers up, deopts, and GCs code continuously, rewriting
+executable pages throughout a run, so risky would need constant,
+correct block-cache invalidation — genuinely research-grade. With
+**Ant/MIR** the guest code is effectively **write-once**: MIR compiles
+a function, maps it executable, and leaves it; no tier-up/deopt/code-GC
+churn. So the hard half of Blocker B (continuous invalidation) mostly
+evaporates, and what remains is a one-shot transition risky can handle:
+
+1. **Honor `prot` in `mmap`/`mprotect`**, gated by a new
+   `Cap::CodeGen` grant (default-deny — most plugins never need it; a
+   JS-engine host explicitly opts in).
+2. **W^X *for the guest*, enforced by risky**: a guest page is
+   guest-writable or guest-executable, never both; the RW→RX
+   `mprotect` is the signal "this is now code."
+3. **One-shot invalidation on RW→RX**: when a page transitions to
+   executable, drop any JIT blocks whose source bytes lie in it and let
+   them recompile from the new bytes on next dispatch. risky already has
+   the pieces — the block cache is keyed by PC and the SparsePages
+   generation counter bumps on perm change (M17). With write-once guest
+   code this fires once per generated function, not in a hot loop.
 4. **Interpreter-first for fresh guest code**: newly-written guest code
-   runs under the fast interpreter until it's hot, then risky JITs it —
-   risky JITting the JS-engine's JITted code. A JIT hosting a JIT.
+   runs under the fast interpreter until hot, then risky JITs it. Yes,
+   this is "a JIT hosting a JIT" — but with MIR's write-once model it is
+   *benign* nesting, not the V8 nightmare.
 
 No competitor in our comparison set does this: ckb-vm and QuickJS are
 interpreters; **libriscv's binary translation actively breaks on guest
-SMC** (its `/tmp` shared object is fixed at translate time). Guest-JIT
+SMC** (its `/tmp` shared object is fixed at translate time). Guest-code
 support would be a real differentiator, not a me-too feature.
 
 ### Blocker C — size, memory, and build (logistics)
-V8 is a multi-hundred-MB build needing its own snapshot blob, ICU, and
-a GN/ninja toolchain cross-targeting `riscv64`; it wants hundreds of MB
-of guest RAM (risky handles configurable `mem_size` — we already ran
-qjs at 768 MiB, and SparsePages has no arena ceiling). CPython static
-musl builds exist but the stdlib-on-disk requirement (Blocker A) is the
-real work. JSC's `cloop` (portable C++ interpreter, no JIT) and V8's
-`--jitless`/`--single-threaded` modes are the escape hatches that
-sidestep Blocker B for the first rungs.
+This is where Ant wins hardest. Ant is C + Zig on a Meson build,
+plausibly cross-compilable to `riscv64` musl; V8 is a multi-hundred-MB
+GN/ninja build needing a snapshot blob and ICU. Guest RAM is not the
+constraint (risky ran qjs at 768 MiB; SparsePages has no arena
+ceiling). CPython static-musl builds exist — its real cost is the
+stdlib-on-disk requirement (Blocker A). The escape hatch that skips
+Blocker B for the first JS rung is **Ant on MIR in interpreter mode**
+(if buildable) — no guest codegen at all.
 
 ## Staged plan (each rung independently valuable)
 
@@ -101,36 +148,50 @@ CPython, under the showdown harness, across ref/fast/jit. This is
 "real Python on risky" and needs **zero** guest-JIT work — CPython's
 default is a bytecode interpreter.
 
-### M25.2 — Production JS engine, jitless (depends on M18–M21)
-Run **V8 `--jitless`** or **JSC `cloop`** (interpreter-only builds of a
-production engine). Large, syscall-heavy, snapshot-loading — exercises
-the full M18–M21 surface hard — but still generates **no** runtime
-machine code, so Blocker B doesn't bite. **Success:** a production JS
-engine evaluates a real script (e.g. a JSON transform, a small
-`Array`/`Map`/regex workload) to correct output. This proves risky can
-host the *engine*, deferring the *engine's JIT*.
+### M25.2 — Ant JS runtime, no guest codegen (depends on M18–M21)
+Cross-compile **Ant to static RV64 musl** and run it with MIR in
+**interpreter mode** (or lazy-gen disabled) — real JS runtime, real
+object model / GC / regex, but **zero** guest machine-code generation,
+so Blocker B doesn't bite. This is the rung that honors "no JIT in a
+JIT." **Success:** Ant evaluates a real script (JSON transform,
+`Array`/`Map`/regex, a small compute loop) to correct output under the
+showdown harness across ref/fast/jit. Proves risky hosts the *engine*.
+Prereq work: porting Ant's platform glue to `riscv64` and confirming an
+interpreter-only build mode (undocumented today — first task of the
+milestone is to establish it exists or add it).
 
-### M25.3 — Guest-JIT / SMC support (the true long shot)
-Implement Blocker B: `prot`-honoring mmap/mprotect, guest W^X,
-`Cap::CodeGen`, and SMC block invalidation. Then run **full V8 /
-JSC / SpiderMonkey with their JIT enabled** — the engine emits RISC-V,
-risky JITs that RISC-V. **Success:** a full-JIT production engine runs a
-compute workload *faster than its own jitless mode under risky*
-(proving the guest JIT actually helps through two translation layers),
-with SMC correctness verified (tier-up/deopt/code-GC don't corrupt
-risky's block cache). This rung is where the moonshot earns the name.
+### M25.3 — Ant with the MIR JIT: benign guest codegen (the stretch)
+Turn MIR's riscv64 JIT on and implement Blocker B: `prot`-honoring
+mmap/mprotect, guest W^X, `Cap::CodeGen`, one-shot RW→RX block
+invalidation. Ant/MIR emits RISC-V in-guest; risky JITs that RISC-V —
+a JIT hosting a JIT, but a **write-once** one, so the SMC churn that
+makes V8 research-grade is absent. **Success:** Ant with MIR-JIT runs a
+compute workload *faster than Ant interpreter-mode under risky* (the
+guest JIT earns its keep through two translation layers), with
+correctness verified against interpreter-mode output. This is the
+milestone's real prize — demonstrating risky can host a code-generating
+guest at all, which no competitor can.
+
+### M25.4 — Full production engine (explicit non-goal, noted for scope)
+V8/JSC/SpiderMonkey with TurboFan-class JITs remain **out of scope**:
+their continuous tier-up/deopt/code-GC turns Blocker B from "one-shot
+invalidation" into "constant invalidation in the hot path," a
+research problem an order of magnitude past M25.3, on top of a far
+worse build. Recorded here only so the scope line is explicit — the
+Ant path deliberately stops short of it.
 
 ## What it validates, and what it would prove
 
-- **Forcing function**: M25.1/25.2 are the most demanding possible
-  acceptance tests for M18–M21 — if real CPython and a production JS
-  engine run, the syscall/thread/IO surface is genuinely complete, not
-  just "enough for the toy guests."
+- **Forcing function**: M25.1/25.2 are the most demanding acceptance
+  tests for M18–M21 — if real CPython and a real JS runtime run, the
+  syscall/thread/IO surface is genuinely complete, not just "enough for
+  the toy guests."
 - **Differentiation**: running *real* runtimes (not embedded forks) is
   something none of ckb-vm / libriscv / polkavm demonstrate; M25.3's
-  guest-JIT support is beyond what any of them can do by construction.
-- **Capability model under stress**: CPython opening its stdlib and V8
-  mmapping a snapshot are exactly the cases that prove the M18 VFS
+  guest-codegen support is beyond what any of them can do by
+  construction (libriscv's translation model breaks on it outright).
+- **Capability model under stress**: CPython opening its stdlib and Ant
+  mapping executable code are exactly the cases that prove the M18 VFS
   confinement and the M25.3 `Cap::CodeGen` gate hold under a real,
   adversarially-complex program — not a fixture.
 
@@ -139,18 +200,19 @@ risky's block cache). This rung is where the moonshot earns the name.
 - **M25.1 (CPython interp)**: hard but very likely achievable once
   M18+M19 land. Main risk is stdlib breadth surfacing a long tail of
   syscalls — mitigated by the M16 audit tracer driving the work.
-- **M25.2 (jitless prod JS)**: achievable; main risk is build/size
-  logistics (V8's toolchain is famously heavy) more than runtime
-  semantics. JSC `cloop` may be the pragmatic first target.
-- **M25.3 (guest-JIT)**: genuinely uncertain — this is the moonshot.
-  SMC invalidation interacting with block linking and the OnDisk cache
-  is intricate (the M17 CoW risk notes already flag pointer-stability
-  concerns), and the performance question — whether a JIT-in-a-JIT
-  beats interpreter-in-a-JIT — could go either way. Worth attempting
-  precisely because the answer isn't obvious and the capability is
-  novel.
+- **M25.2 (Ant, no codegen)**: achievable; risks are (a) porting Ant's
+  platform glue to `riscv64` (MIR's backend exists; Ant's own target
+  layer would need it) and (b) confirming/adding an interpreter-only
+  build mode. Both are engineering, not research.
+- **M25.3 (Ant + MIR JIT)**: the real stretch, but **far more tractable
+  than the original V8 framing** — MIR's write-once codegen means no
+  continuous-SMC churn, so the one-shot RW→RX invalidation reuses
+  machinery risky already has (M17 generation counter). The open
+  question is whether the double translation layer nets a win over
+  interpreter mode; that's exactly what the milestone measures.
 
 Explicitly *not* committing to a date. This is the north-star that
-gives the M18–M24 work a concrete, ambitious target to aim at. If only
-M25.1 lands, "real CPython runs sandboxed on risky" is already a strong
-result.
+gives the M18–M24 work a concrete, ambitious target. If only M25.1 +
+M25.2 land — "real CPython and a real JS runtime, sandboxed on risky" —
+that is already a strong result; M25.3 is the differentiator that the
+Ant/MIR choice turns from moonshot into reach.
