@@ -1,7 +1,9 @@
 .local
 target/
+lab/libriscv-cpython/target-*/
 Cargo.lock.bak
 *.swp
+__pycache__/
 .DS_Store
 .zig-cache
 .idea/

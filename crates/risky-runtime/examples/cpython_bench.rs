@@ -11,10 +11,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use risky_runtime::{Caps, Engine, Module, ModuleConfig, RunOutcome, Runtime, RuntimeConfig};
-use risky_syscall::vfs_v2::{HostDirFs, MountTable};
 use risky_syscall::LinuxLike;
+use risky_syscall::vfs_v2::{HostDirFs, MountTable};
 
 fn main() {
+    let started_total = Instant::now();
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!("usage: cpython_bench <ref|fast|jit> <python-code>");
@@ -31,13 +32,42 @@ fn main() {
     };
     let code = &args[2];
 
-    let base = "/root/invariant/risky/elfs/cpython";
-    let bin = format!("{base}/python-rv64");
-    let lib = format!("{base}/.src/Python-3.12.3/Lib");
+    let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../elfs/cpython");
+    let bin = base.join("python-rv64");
+    let lib = base.join(".src/Python-3.12.3/Lib");
+    let started_load = Instant::now();
     let module = Arc::new(
-        Module::from_elf(std::fs::read(&bin).expect("cpython not built"), &ModuleConfig::new())
-            .unwrap(),
+        Module::from_elf(
+            std::fs::read(&bin).expect("cpython not built"),
+            &ModuleConfig::new(),
+        )
+        .unwrap(),
     );
+    let load_ms = started_load.elapsed().as_secs_f64() * 1e3;
+
+    // The competitor matrix uses CPython's compiled-in /usr/local prefix and
+    // an uncompressed python312.zip. That keeps risky and libriscv on the
+    // same guest bootstrap path. The default /py layout remains convenient
+    // for normal local runs and the M25 correctness tests.
+    let system_prefix = std::env::var_os("RISKY_CPYTHON_SYSTEM_PREFIX").is_some();
+    let (argv0, envp, mount_guest, mount_host) = if system_prefix {
+        (
+            "/usr/local/bin/python3.12",
+            vec![b"PYTHONDONTWRITEBYTECODE=1".to_vec()],
+            "/usr/local/lib",
+            std::path::PathBuf::from("/usr/local/lib"),
+        )
+    } else {
+        (
+            "/py/bin/python3",
+            vec![
+                b"PYTHONHOME=/py".to_vec(),
+                b"PYTHONDONTWRITEBYTECODE=1".to_vec(),
+            ],
+            "/py/lib/python3.12",
+            lib,
+        )
+    };
 
     let mut cfg = RuntimeConfig::default();
     cfg.mem_size = 2 * 1024 * 1024 * 1024;
@@ -45,16 +75,18 @@ fn main() {
     cfg.caps = Caps::permissive_legacy();
     cfg.engine = engine;
     cfg.limits.instruction_limit = 0; // unlimited (trusted bench)
-    cfg.argv = ["/py/bin/python3", "-S", "-c", code]
+    cfg.argv = [argv0, "-S", "-c", code]
         .iter()
         .map(|s| s.as_bytes().to_vec())
         .collect();
-    cfg.envp = vec![b"PYTHONHOME=/py".to_vec(), b"PYTHONDONTWRITEBYTECODE=1".to_vec()];
+    cfg.envp = envp;
 
     let handler = LinuxLike::new()
-        .with_vfs(MountTable::new().mount("/py/lib/python3.12", HostDirFs::new(&lib).unwrap()));
+        .with_vfs(MountTable::new().mount(mount_guest, HostDirFs::new(&mount_host).unwrap()));
+    let started_instantiate = Instant::now();
     let mut rt = Runtime::instantiate_with(&module, cfg, handler).unwrap();
     rt.syscalls.passthrough_io = false;
+    let instantiate_ms = started_instantiate.elapsed().as_secs_f64() * 1e3;
 
     let t0 = Instant::now();
     let outcome = rt.run_engine();
@@ -64,19 +96,25 @@ fn main() {
     let out = String::from_utf8_lossy(&rt.syscalls.captured_stdout);
     let out1 = out.lines().next().unwrap_or("");
     let ok = matches!(outcome, RunOutcome::Exited(0));
+    let total_ms = started_total.elapsed().as_secs_f64() * 1e3;
     // With `--features cranelift`, report how many JIT IR blocks the
     // Cranelift tier actually compiled vs total (the rest bail to the
     // stack-slot backend — CPython's hot loop is memory-op-heavy).
     #[cfg(feature = "cranelift")]
     let clif = {
         let (hit, seen) = risky_jit::cranelift_backend::coverage();
-        let pct = if seen > 0 { hit as f64 / seen as f64 * 100.0 } else { 0.0 };
+        let pct = if seen > 0 {
+            hit as f64 / seen as f64 * 100.0
+        } else {
+            0.0
+        };
         format!(" clif_blocks={hit}/{seen} ({pct:.1}%)")
     };
     #[cfg(not(feature = "cranelift"))]
     let clif = String::new();
+    let label = std::env::var("RISKY_BENCH_LABEL").unwrap_or_else(|_| args[1].clone());
     println!(
-        "RESULT engine={} wall_ms={:.1} instr={} mips={:.1} ok={} out={:?}{}",
-        args[1], wall * 1e3, instret, mips, ok, out1, clif
+        "RESULT engine={label} load_ms={load_ms:.1} instantiate_ms={instantiate_ms:.1} wall_ms={:.1} total_ms={total_ms:.1} instr={instret} mips={mips:.1} ok={ok} out={out1:?}{clif}",
+        wall * 1e3
     );
 }
