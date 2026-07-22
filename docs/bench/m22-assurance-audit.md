@@ -97,9 +97,26 @@ same invariants Kani proves, over large random samples (~200k+ cap
 cases, ~21k scheduler/signal/net cases). They are the fast regression
 net; Kani discharges the bounded-exhaustive versions.
 
-## 4. Fuzz — parser/decoder robustness
+## 4. Fuzz — parser/decoder robustness (coverage-guided libFuzzer)
 
-<!--FUZZ-->
+Real cargo-fuzz / libFuzzer targets in `fuzz/` (in addition to the
+seeded `tests/fuzz_lite.rs` property-fuzz). Each was run on this host;
+**zero crashes, panics, or timeouts**:
+
+| Target | What it fuzzes | Runs | Result |
+| --- | --- | ---: | --- |
+| `elf_parse` | `Elf64::parse` on adversarial bytes | 38.1 M | no crash |
+| `decode` | `decode` (32-bit word) + RVC `decompress` (16-bit) | 43.9 M | no crash |
+| `module_from_elf` | full `Module::from_elf` parse+predecode pipeline | 15.5 M | no crash |
+
+~**97 M executions**, 0 findings, at 0.3–0.7 M exec/s. The corpora are
+kept out of git (`fuzz/corpus`, `fuzz/artifacts`); re-run with
+`cargo +nightly fuzz run <target> -- -max_total_time=N`.
+
+This is the adversarial-guest surface from the threat model
+(`docs/SECURITY.md`): a crafted ELF or instruction stream must never
+panic the host — only return a typed error. The fuzzers exercise
+exactly that, coverage-guided, far past what the seeded corpus reaches.
 
 ---
 

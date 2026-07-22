@@ -1,0 +1,38 @@
+[package]
+name = "risky-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+risky-elf = { path = "../crates/risky-elf" }
+risky-core = { path = "../crates/risky-core" }
+risky-runtime = { path = "../crates/risky-runtime" }
+
+[[bin]]
+name = "elf_parse"
+path = "fuzz_targets/elf_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "module_from_elf"
+path = "fuzz_targets/module_from_elf.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
