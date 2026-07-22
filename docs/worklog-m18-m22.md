@@ -67,3 +67,18 @@ M22 assurance. Each lands sandbox-first with tests + a report doc.
 - **Bottleneck**: no guest → drove the state machine directly; frame
   layout + rt_sigreturn wiring stages behind the fixture CI leg.
   Report: docs/bench/m20-signals-timers.md.
+
+## M21 — nonblocking I/O + mediated networking (done)
+
+- `risky-runtime::netpoll`: Dialer/Resolver traits (default DenyDialer),
+  capability-gated connect() checking Caps::allows_dial on the NAME
+  pre-resolution; Pipe/EventFd/Poller readiness primitives; Poller
+  WouldBlock = the Slice::IoWait async-park signal. caps.rs gains
+  allows_dial/allows_listen.
+- **Numbers**: 8 tests green — net default-deny, scope enforce, Any,
+  grant≠traffic (DenyDialer), pipe/eventfd/poller readiness + lifecycle.
+- **Insight**: two-key networking (cap AND dialer); name-pre-resolution
+  check closes the DNS bypass; WouldBlock is the async bridge.
+- **Bottleneck**: no guest → tested policy+readiness directly; socket/
+  epoll syscall wiring stages behind fixture CI leg. CIDR is literal
+  (subnet math is the dialer's job). Report: docs/bench/m21-netpoll.md.

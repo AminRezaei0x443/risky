@@ -307,6 +307,35 @@ impl Caps {
         })
     }
 
+    /// M21: is dialing `host:port` within the scope of some granted
+    /// [`Cap::Net`]? `NetTarget::Any` matches everything; `Host` matches
+    /// by exact name + port; `Cidr` is matched literally by string (no
+    /// CIDR math here — conservative, real subnet checks are the
+    /// embedder's `Dialer`). The check runs on the *name* the guest
+    /// asked for, before any DNS resolution, so name-scoped grants can't
+    /// be bypassed via a resolver.
+    #[must_use]
+    pub fn allows_dial(&self, host: &str, port: u16) -> bool {
+        self.iter().any(|c| match c {
+            Cap::Net { dial, .. } => dial.iter().any(|t| match t {
+                NetTarget::Any => true,
+                NetTarget::Host(h, p) => h == host && *p == port,
+                NetTarget::Cidr(c) => c == host,
+            }),
+            _ => false,
+        })
+    }
+
+    /// M21: is binding/listening on `port` within some granted
+    /// [`Cap::Net`]?
+    #[must_use]
+    pub fn allows_listen(&self, port: u16) -> bool {
+        self.iter().any(|c| match c {
+            Cap::Net { listen, .. } => listen.contains(&port),
+            _ => false,
+        })
+    }
+
     /// Number of grants in the set.
     #[must_use]
     pub fn len(&self) -> usize {

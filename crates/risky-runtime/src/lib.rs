@@ -73,6 +73,7 @@ mod caps;
 mod jit;
 mod limits;
 mod module;
+pub mod netpoll;
 mod runtime;
 pub mod sched;
 pub mod signals;
