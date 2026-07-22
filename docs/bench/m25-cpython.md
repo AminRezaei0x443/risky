@@ -21,6 +21,14 @@ The interpreter, object model, comprehensions, sorting, string ops, and
 frozen `importlib` bootstrap all work — this is the genuine article, not
 an embedded fork.
 
+The five-workload performance matrix is in
+`docs/bench/m25-cpython-bench.md`: risky/jit reaches **325-333 MIPS** on
+compute-heavy Python (7.5-7.8× over reference), while the Cranelift
+experiment covers 44.9% of blocks but is currently 1.4-2.0× slower.
+The report also includes libriscv interpreter/BT results, its required
+`brk`/stdlib workarounds, the measured 653.7s first-translation cost,
+and all 150 raw samples.
+
 ## Build
 
 `elfs/cpython/build.sh` cross-compiles CPython for `riscv64-linux-gnu`,

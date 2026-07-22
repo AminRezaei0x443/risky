@@ -200,3 +200,45 @@ Final state, all on `milestones/m18-m22`:
 Verification: 298 default tests + 205 experimental-async, 0 failed;
 clippy clean (default + cranelift feature); doc -Dwarnings clean.
 Unpushed per the standing CI-later instruction.
+
+## M24.2/M25 performance continuation — 2026-07-22
+
+- Continued in worktree `risky-continue-codex`, branch
+  `milestones/m22-cont`, from `de7d179`.
+- Replaced the one-shot CPython draft with a five-sample, six-mode matrix:
+  ref/fast/jit, JIT+Cranelift, libriscv interpreter, libriscv BT. Fresh
+  process per sample; CPU 2 pinned, governor fixed to performance; 150/150
+  correct exits. Matrix: 11m47s host time, 247 MiB peak RSS.
+- Commonized the guest path across engines: same CPython binary, compiled-in
+  `/usr/local` prefix, uncompressed bootstrap zip, deterministic getrandom.
+  risky ref/fast/jit/clif retire identical instructions; independent
+  libriscv agrees within 0.087% on every workload.
+- risky/jit: 325 MIPS `fib(28)`, 333 MIPS `sum(range(2M))`; 7.5-7.8× over
+  reference and 3.5-3.8× over fast. Full risky/jit startup: 896.9 ms
+  including ~61 ms ELF load/parse + ~7 ms instantiate.
+- Cranelift compiles 44.9% of observed IR blocks but is 1.4-2.0× slower than
+  plain JIT. Root causes confirmed: terminating/unlinked blocks and blanket
+  payment of the ~140× compile cost. Next iteration must be selective,
+  link-preserving hot-block promotion.
+- Stock libriscv cannot run the binary: its brk advances without provisioning
+  pages (fault after 166,280 instructions), then directory getdents returns
+  EBADF. The standalone lab harness documents two narrow adaptations: pin
+  brk so glibc uses mmap, and use an uncompressed stdlib zip. With those,
+  interpreter is 1.18-2.65× and warm BT 3.58-6.20× faster than risky/jit.
+- Recovered clean cold-BT measurement: `Machine::new` blocked for 653.720s
+  (10m54s), producing a 21 MiB cache object; cc1 was observed at ~4.8 GiB
+  RSS. Warm construction is ~32 ms. Break-even is roughly 281-941 runs,
+  workload-dependent.
+- Evidence: `docs/bench/m25-cpython-bench.md`, raw samples under
+  `docs/bench/data/`, and reproducible scripts in `elfs/cpython/` plus
+  `lab/libriscv-cpython/`.
+- Final reproducibility pass removed the CPython-version-specific `brk`
+  constant: both libriscv harnesses now derive the heap base from the
+  page-aligned end of the input ELF's highest `PT_LOAD` segment. Interpreter
+  and warm-BT smoke tests still print `42` after the change.
+- Final verification in the continuation worktree: **298 workspace tests**
+  and **205 risky-runtime all-feature tests** passed; workspace/default and
+  Cranelift clippy are warning-free; all-feature docs build with warnings
+  denied. The M22 baseline was rerun too: Kani verified all 6 harnesses
+  (0/60 checks failed), and TLC rechecked both scheduler models with no
+  errors (77-state safety graph; round-robin temporal property holds).

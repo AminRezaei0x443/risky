@@ -17,6 +17,12 @@ Promotes the standalone `lab/cranelift-draft` into the shipped crate:
 same translator, now producing risky's block bytes and differentially
 tested against risky's own interpreter semantics.
 
+M24.2 wires it into the x86_64 JIT's existing `try_compile_via_ir`
+path when the `cranelift` feature is enabled. Unsupported blocks fall
+back to the stack-slot/direct backend. Atomic coverage counters expose
+how much of a real workload used the tier; the default build remains
+unchanged and has no Cranelift dependencies.
+
 ## The coverage win — demonstrated in-tree
 
 The shipped x86_64 stack-slot `compile_ir` **bails** (`None`) on
@@ -40,15 +46,30 @@ slower compile** than the stack-slot emitter — crossover ≈ 46 block
 executions. That profile is exactly why this is a **tier-2**, not a
 replacement.
 
+The real CPython experiment supplies the end-to-end result. Cranelift
+compiled **44.9%** of observed IR blocks, but blanket routing made the
+guest run slower than plain JIT:
+
+| CPython workload | plain JIT | JIT + Cranelift | slowdown |
+| --- | ---: | ---: | ---: |
+| startup | 828.5 ms | 1682.4 ms | 2.03× |
+| `fib(28)` | 2715.1 | 3806.6 | 1.40× |
+| `sum(range(2M))` | 2266.0 | 3559.4 | 1.57× |
+| `sorted(100k)` | 1739.6 | 2741.1 | 1.58× |
+| string/hash loop | 3031.0 | 4295.9 | 1.42× |
+
+These are medians of five pinned-core runs. Full methodology and raw
+data: `docs/bench/m25-cpython-bench.md`.
+
 ## Design: tier-2, not replacement
 
 - **Default off.** The feature pulls cranelift-codegen (+ regalloc2,
   tens of kLoC) into the trusted base; that cost is opt-in. `cargo tree
   -p risky-jit` shows **zero** cranelift deps by default.
-- **Coverage-first use.** Even without tier-up, the intended wiring is:
-  route the IR shapes stack-slot rejects (div/rem/mulh) through
-  Cranelift when the feature is on, so fewer blocks fall back to the
-  interpreter.
+- **Coverage-first experiment.** The current feature routes every IR
+  shape Cranelift accepts through it, including div/rem/mulh. The
+  CPython result shows that coverage alone is insufficient without
+  preserving links and restricting promotion to hot blocks.
 - **Tier-up (future).** A per-block execution counter (the M12.2 tracer
   already sees compiles/dispatches) crosses a threshold → recompile hot
   blocks with Cranelift, hot-swap via the block-link machinery.

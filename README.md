@@ -8,10 +8,11 @@ sandbox.
 It is built to host plugins: load an ELF once as a `Module`, spawn cheap
 `Runtime` instances (copy-on-write memory, shared JIT cache), call guest
 functions with typed signatures, and audit every capability the guest
-touches. Real language runtimes run on it today: **MicroPython** and
-**QuickJS**, cross-compiled to RV64, execute correctly under all three
-engines — the JIT carries QuickJS at ~640 emulated MIPS on one x86_64
-core.
+touches. Real language runtimes run on it today: **MicroPython**,
+**QuickJS**, and a static **CPython 3.12**, cross-compiled to RV64.
+All execute correctly under ref/fast/jit; on one x86_64 core the JIT
+carries QuickJS at ~640 emulated MIPS and compute-heavy CPython at
+~330 MIPS.
 
 ## Highlights
 
@@ -52,6 +53,13 @@ to static RV64), JIT engine vs the reference interpreter:
 | --- | ---: | ---: | ---: | ---: |
 | MicroPython `fib(25)` | 226 M | 5277 ms (43 MIPS) | **549 ms (412 MIPS)** | **9.6×** |
 | QuickJS `fib(30)` | 1.86 B | 41 964 ms (44 MIPS) | **2899 ms (641 MIPS)** | **14.5×** |
+| CPython 3.12 `fib(28)` | 882 M | 20 431 ms (43 MIPS) | **2715 ms (325 MIPS)** | **7.5×** |
+| CPython 3.12 `sum(range(2M))` | 756 M | 17 600 ms (43 MIPS) | **2266 ms (333 MIPS)** | **7.8×** |
+
+The CPython figures are medians of five pinned-core runs. The full
+six-mode matrix (ref/fast/jit, JIT+Cranelift, libriscv interpreter/BT),
+raw samples, and competitor caveats are in
+`docs/bench/m25-cpython-bench.md`.
 
 **Vs other RISC-V emulators** (median wall time, compute fixtures; lower
 is better):

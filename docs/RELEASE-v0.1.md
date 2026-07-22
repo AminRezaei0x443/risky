@@ -136,6 +136,17 @@ core; instruction counts are exact and identical across engines.
 Consistent with the M15 report's numbers within run-to-run variance on
 this shared host; single-shot wall-clock runs, not criterion medians.)
 
+### Post-v0.1 validation: real CPython 3.12
+
+The M25 follow-through now runs a 24 MiB static RV64GC **CPython
+3.12.3** with its stdlib behind `HostDirFs`. Five pinned-core samples
+per workload show risky/jit at **325 MIPS on `fib(28)`** and **333 MIPS
+on `sum(range(2M))`**, respectively 7.5× and 7.8× faster than the
+reference engine. The same experiment covers ref/fast/jit,
+JIT+Cranelift, and libriscv's interpreter/BT paths; methodology,
+required competitor workarounds, the 653.7s first-translation cost,
+and all 150 raw samples are in `docs/bench/m25-cpython-bench.md`.
+
 ### Real runtimes vs competitor emulators (11-workload suite)
 
 `docs/bench/real-runtimes-showdown.md` runs both runtimes through the
