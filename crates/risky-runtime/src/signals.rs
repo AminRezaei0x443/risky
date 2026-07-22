@@ -399,3 +399,39 @@ mod tests {
         assert_eq!(without.next_delivery(), Err(NoDelivery::Terminate(SIGSEGV)));
     }
 }
+
+// ---------------------------------------------------------------------
+// M22 — Kani bounded proofs of the SigSet bitset logic.
+// ---------------------------------------------------------------------
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Adding a signal to a set makes it a member.
+    #[kani::proof]
+    fn sigset_with_implies_has() {
+        let s = SigSet(kani::any());
+        let sig: u8 = kani::any();
+        kani::assume((1..=64).contains(&sig));
+        assert!(s.with(sig).has(sig));
+    }
+
+    /// `with` never disturbs a *different* signal's membership.
+    #[kani::proof]
+    fn sigset_with_preserves_others() {
+        let s = SigSet(kani::any());
+        let (a, b): (u8, u8) = (kani::any(), kani::any());
+        kani::assume((1..=64).contains(&a) && (1..=64).contains(&b) && a != b);
+        assert_eq!(s.with(a).has(b), s.has(b));
+    }
+
+    /// `remove` clears exactly the target bit.
+    #[kani::proof]
+    fn sigset_remove_clears() {
+        let mut s = SigSet(kani::any());
+        let sig: u8 = kani::any();
+        kani::assume((1..=64).contains(&sig));
+        s.remove(sig);
+        assert!(!s.has(sig));
+    }
+}

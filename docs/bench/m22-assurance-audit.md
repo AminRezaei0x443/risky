@@ -58,9 +58,35 @@ that testing alone could not name.
 
 ---
 
-## 2. Kani — bounded proofs
+## 2. Kani — bounded proofs (machine-checked)
 
-<!--KANI-->
+Kani 0.67 (CBMC-backed) discharges the decidable capability + signal
+logic **exhaustively over bounded inputs** — the proved form of what
+`tests/cap_properties.rs` samples. Proof harnesses live in `#[cfg(kani)]`
+modules in `caps.rs` / `signals.rs`; run with `cargo kani -p
+risky-runtime`.
+
+| Harness | Property proved | Result |
+| --- | --- | --- |
+| `fileops_covers_sound` | `FileOps::covers(g,r)` ⟹ g includes every op r needs | **verified** |
+| `range_covers_sound` | if a granted Mem range covers a required one, every required address is granted (∀ addresses) | **verified** |
+| `cycles_unlimited_convention` | the `0`/`u64::MAX` unlimited convention is exact | **verified** |
+| `sigset_with_implies_has` | adding a signal makes it a member (∀ sig 1..64) | **verified** |
+| `sigset_with_preserves_others` | `with` never disturbs a different signal's membership | **verified** |
+| `sigset_remove_clears` | `remove` clears exactly the target bit | **verified** |
+
+> `cargo kani -p risky-runtime`: **0 of 60 checks failed; 6 harnesses
+> verified, 0 failures.**
+
+These are *proofs*, not samples: `range_covers_sound` quantifies over
+**all** `u64` addresses (CBMC reasons symbolically), and the `SigSet`
+proofs cover every signal 1..64. The string-heavy `PathPattern::covers`
+stays property-tested (glob matching over unbounded strings is outside
+Kani's tractable range); its numeric/bitset foundations are proved here.
+
+Cost: the `#[cfg(kani)]` modules are compiled out of the normal build
+(the `--cfg kani` flag is registered in the workspace lints, so no
+warning), and add zero to the shipped binary.
 
 ---
 

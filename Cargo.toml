@@ -25,6 +25,9 @@ repository = "https://github.com/AminRezaei0x443/risky"
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unreachable_pub = "warn"
+# M22: `cargo kani` builds with `--cfg kani`; register it so the normal
+# build doesn't warn about the `#[cfg(kani)]` proof modules.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
