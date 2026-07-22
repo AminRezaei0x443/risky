@@ -1146,6 +1146,18 @@ fn try_compile_via_ir(
     let mut block = lower::lower_to_ir(start_pc, end_pc, &body, term_spec, instr_count)?;
     crate::cse::run(&mut block);
     crate::dce::run(&mut block);
+    // M24: with the `cranelift` feature, try the optimizing tier first.
+    // It covers ALU/M-ext blocks; memory-op / indirect blocks bail and
+    // fall through to the shipped stack-slot backend. Counters record
+    // coverage so a CPython run can report how often cranelift fires.
+    #[cfg(feature = "cranelift")]
+    {
+        crate::cranelift_backend::note_block();
+        if let Some(cb) = crate::cranelift_backend::compile_ir_cranelift(&block) {
+            crate::cranelift_backend::note_hit();
+            return Some(cb);
+        }
+    }
     compile_ir_for(&block, backend)
 }
 

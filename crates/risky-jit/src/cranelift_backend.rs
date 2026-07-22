@@ -19,6 +19,7 @@
 //! documented follow-up).
 
 use std::mem::offset_of;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use cranelift_codegen::ir::{condcodes::IntCC, types, AbiParam, InstBuilder, MemFlags, Value};
 use cranelift_codegen::settings::{self, Configurable};
@@ -28,6 +29,26 @@ use risky_core::Cpu64;
 
 use crate::ir::{self, Block, IrOp, Terminator, ValueId};
 use crate::x86_64::CompiledBlock;
+
+/// Coverage counters (M24 measurement): how many IR blocks the JIT
+/// lowered, and how many the cranelift tier compiled (the rest bail to
+/// the stack-slot backend — memory-op / indirect / unsupported shapes).
+static BLOCKS_SEEN: AtomicU64 = AtomicU64::new(0);
+static BLOCKS_HIT: AtomicU64 = AtomicU64::new(0);
+
+/// Record that an IR block reached the cranelift tier.
+pub fn note_block() {
+    BLOCKS_SEEN.fetch_add(1, Ordering::Relaxed);
+}
+/// Record that the cranelift tier compiled a block.
+pub fn note_hit() {
+    BLOCKS_HIT.fetch_add(1, Ordering::Relaxed);
+}
+/// `(compiled_by_cranelift, total_seen)` since process start.
+#[must_use]
+pub fn coverage() -> (u64, u64) {
+    (BLOCKS_HIT.load(Ordering::Relaxed), BLOCKS_SEEN.load(Ordering::Relaxed))
+}
 
 fn xreg_off(i: u8) -> i32 {
     (offset_of!(Cpu64, xregs) + (i as usize) * 8) as i32

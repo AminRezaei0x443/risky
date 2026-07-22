@@ -17,6 +17,9 @@ default = []
 # cumulative-correct, and the public surface may change before it
 # stabilizes. See `crates/risky-runtime/src/async_run.rs`.
 experimental-async = []
+# M24: route the JIT's IR blocks through the Cranelift optimizing tier
+# (ALU/M-ext; memory-op blocks fall back to the stack-slot backend).
+cranelift = ["risky-jit/cranelift"]
 
 [dependencies]
 risky-core.workspace = true
