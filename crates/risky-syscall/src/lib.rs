@@ -258,6 +258,8 @@ impl SyscallHandler for LinuxLike {
 
             nr::WRITE => self.sys_write(mem, args[0], args[1], args[2]),
             nr::WRITEV => self.sys_writev(mem, args[0], args[1], args[2]),
+            nr::GETDENTS64 => self.sys_getdents64(mem, args[0] as i32, args[1], args[2]),
+            nr::UNLINKAT => self.sys_unlinkat(mem, args[0] as i32, args[1]),
 
             nr::BRK => self.sys_brk(args[0]),
 
@@ -274,7 +276,7 @@ impl SyscallHandler for LinuxLike {
             nr::UNAME => self.sys_uname(mem, args[0]),
             nr::IOCTL => self.sys_ioctl(args[0], args[1]),
             nr::FSTAT => self.sys_fstat(mem, args[0], args[1]),
-            nr::NEWFSTATAT => -ENOENT, // path-based fstat not yet wired through VFS
+            nr::NEWFSTATAT => self.sys_newfstatat(mem, args[0] as i32, args[1], args[2]),
             nr::READLINKAT => -EINVAL,
             nr::OPENAT => self.sys_openat(mem, args[0] as i32, args[1], args[2] as i32, args[3] as u32),
             nr::CLOSE => self.sys_close(args[0] as i32),
@@ -343,7 +345,89 @@ impl LinuxLike {
                 self.write_to_fd(fd, &bytes);
                 len as i64
             }
-            _ => -EBADF,
+            // M18: route real fds through the VFS (write to a HostDirFs
+            // file, etc). The fd's rights were frozen at open.
+            _ => {
+                let bytes = match read_bytes(mem, buf, len.min(1 << 20) as usize) {
+                    Ok(b) => b,
+                    Err(_) => return -EFAULT,
+                };
+                match self.vfs.write(fd as i32, &bytes) {
+                    Ok(n) => n as i64,
+                    Err(e) => vfs_errno(e),
+                }
+            }
+        }
+    }
+
+    /// M18: path-based stat via the VFS mount (`newfstatat` with a real
+    /// path argument; `AT_EMPTY_PATH` fd-stat falls back to `fstat`).
+    fn sys_newfstatat(&mut self, mem: &mut dyn GuestMemory, dirfd: i32, path_ptr: u64, statbuf: u64) -> i64 {
+        let path = match read_cstr(mem, path_ptr) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        for i in 0..144u64 {
+            if mem.write_u8(statbuf + i, 0).is_err() {
+                return -EFAULT;
+            }
+        }
+        let st = match self.vfs.statat(dirfd, &path) {
+            Ok(s) => s,
+            Err(e) => return vfs_errno(e),
+        };
+        if mem.write_u32(statbuf + 16, st.mode).is_err()
+            || mem.write_u64(statbuf + 48, st.size).is_err()
+            || mem.write_u64(statbuf, st.ino).is_err()
+        {
+            return -EFAULT;
+        }
+        0
+    }
+
+    /// M18: `getdents64` — serialize the VFS directory listing into the
+    /// Linux `struct linux_dirent64` layout the guest expects.
+    fn sys_getdents64(&mut self, mem: &mut dyn GuestMemory, fd: i32, buf_ptr: u64, count: u64) -> i64 {
+        let entries = match self.vfs.readdir(fd) {
+            Ok(e) => e,
+            Err(e) => return vfs_errno(e),
+        };
+        let mut out = Vec::<u8>::new();
+        for e in entries {
+            let name = e.name.as_bytes();
+            // header: d_ino(8) d_off(8) d_reclen(2) d_type(1) + name + NUL,
+            // padded to 8 bytes.
+            let raw = 19 + name.len() + 1;
+            let reclen = (raw + 7) & !7;
+            if out.len() + reclen > count as usize {
+                break; // guest buffer full; it'll call again
+            }
+            let start = out.len();
+            out.extend_from_slice(&1u64.to_le_bytes()); // d_ino
+            out.extend_from_slice(&(out.len() as i64 + reclen as i64).to_le_bytes()); // d_off (approx)
+            out.extend_from_slice(&(reclen as u16).to_le_bytes()); // d_reclen
+            out.push(e.d_type); // d_type
+            out.extend_from_slice(name);
+            out.push(0);
+            out.resize(start + reclen, 0); // pad
+        }
+        for (i, b) in out.iter().enumerate() {
+            if mem.write_u8(buf_ptr + i as u64, *b).is_err() {
+                return -EFAULT;
+            }
+        }
+        out.len() as i64
+    }
+
+    /// M18: `unlinkat` via the VFS mount.
+    fn sys_unlinkat(&mut self, mem: &mut dyn GuestMemory, dirfd: i32, path_ptr: u64) -> i64 {
+        let path = match read_cstr(mem, path_ptr) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        match self.vfs.unlinkat(dirfd, &path) {
+            Ok(()) => 0,
+            Err(e) => vfs_errno(e),
         }
     }
 
@@ -610,4 +694,18 @@ fn read_bytes(mem: &mut dyn GuestMemory, addr: u64, len: usize) -> Result<Vec<u8
         out.push(b);
     }
     Ok(out)
+}
+
+/// Read a NUL-terminated path (cap 4096) from guest memory. Returns a
+/// negative errno on fault / overlong path.
+fn read_cstr(mem: &mut dyn GuestMemory, addr: u64) -> Result<Vec<u8>, i64> {
+    let mut out = Vec::with_capacity(64);
+    for i in 0..4096u64 {
+        let Ok(b) = mem.read_u8(addr + i) else { return Err(-EFAULT) };
+        if b == 0 {
+            return Ok(out);
+        }
+        out.push(b);
+    }
+    Err(-EINVAL)
 }

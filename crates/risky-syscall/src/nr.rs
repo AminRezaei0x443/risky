@@ -3,6 +3,8 @@
 
 pub const IOCTL: u64 = 29;
 pub const MKDIRAT: u64 = 34;
+pub const UNLINKAT: u64 = 35;
+pub const GETDENTS64: u64 = 61;
 pub const READLINKAT: u64 = 78;
 pub const NEWFSTATAT: u64 = 79;
 pub const FSTAT: u64 = 80;

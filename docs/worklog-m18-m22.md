@@ -24,3 +24,17 @@ per `crates/risky-runtime/tests/limits.rs`).
 Milestone plan (from `docs/roadmap-m18-m21.md` + `-m22-m24.md`):
 M18 files/VFS v2 → M19 threading → M20 signals/timers → M21 net/IO →
 M22 assurance. Each lands sandbox-first with tests + a report doc.
+
+## M18 — files & VFS v2 (done)
+
+- `risky-syscall::vfs_v2`: MountTable + confined HostDirFs + FileRights;
+  VirtualFs trait widened (default-Unsupported write/statat/readdir/
+  unlinkat). Syscalls wired: write→VFS for real fds, newfstatat,
+  getdents64, unlinkat.
+- **Numbers**: 10 tests green (7 VFS-layer + 3 handler-end-to-end).
+  Escape suite (dot-dot/targeted/deep/absolute/symlink-out) all denied.
+- **Bottleneck**: openat2(RESOLVE_BENEATH) needs a libc dep risky-syscall
+  doesn't carry → dependency-free lexical+canonicalize confinement
+  instead; TOCTOU limit documented (host dir embedder-controlled).
+- **Bottleneck**: no riscv toolchain → drove dispatch directly against
+  ContigArena to exercise syscall wiring. Report: docs/bench/m18-files-vfs.md.
