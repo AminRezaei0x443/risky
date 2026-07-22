@@ -10,8 +10,20 @@ description = "Baseline single-pass JIT for risky. AArch64 host first."
 [lints]
 workspace = true
 
+[features]
+default = []
+# M24: experimental optimizing tier-2 backend. Compiles risky's IR
+# through Cranelift — covers the div/rem/mulh IR shapes the stack-slot
+# backend bails on, and register-allocates instead of spilling. Off by
+# default (pulls a large codegen dep into the trusted base); enable to
+# route bail-out IR shapes through the optimizing tier.
+cranelift = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:target-lexicon"]
+
 [dependencies]
 risky-core.workspace = true
 risky-memory.workspace = true
 thiserror.workspace = true
 libc = "0.2"
+cranelift-codegen = { version = "0.116", optional = true }
+cranelift-frontend = { version = "0.116", optional = true }
+target-lexicon = { version = "0.13", optional = true }
