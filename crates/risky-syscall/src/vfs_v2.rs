@@ -68,6 +68,11 @@ struct HostOpen {
     is_dir: bool,
     /// Canonical host path (for readdir / fstat without re-resolving).
     real: PathBuf,
+    /// `getdents64` is stateful: once the directory's entries have been
+    /// handed out, subsequent `readdir` calls return empty so the guest
+    /// sees EOF (returning the full list every call is an infinite loop
+    /// for a guest that reads until 0 — e.g. CPython's path scan).
+    dents_done: bool,
 }
 
 /// Read/write access to a host directory, confined to that directory.
@@ -197,7 +202,7 @@ impl VirtualFs for HostDirFs {
             }
             let file = File::open(&real).map_err(map_io)?;
             let fd = self.alloc_fd();
-            self.open.insert(fd, HostOpen { file, rights, is_dir: true, real });
+            self.open.insert(fd, HostOpen { file, rights, is_dir: true, real, dents_done: false });
             return Ok(fd);
         }
         if (flags & O_DIRECTORY) != 0 {
@@ -217,7 +222,7 @@ impl VirtualFs for HostDirFs {
         }
         let file = opts.open(&real).map_err(map_io)?;
         let fd = self.alloc_fd();
-        self.open.insert(fd, HostOpen { file, rights, is_dir: false, real });
+        self.open.insert(fd, HostOpen { file, rights, is_dir: false, real, dents_done: false });
         Ok(fd)
     }
 
@@ -276,10 +281,16 @@ impl VirtualFs for HostDirFs {
     }
 
     fn readdir(&mut self, fd: i32) -> Result<Vec<DirEntry>, VfsError> {
-        let f = self.open.get(&fd).ok_or(VfsError::BadFd)?;
+        let f = self.open.get_mut(&fd).ok_or(VfsError::BadFd)?;
         if !f.is_dir {
             return Err(VfsError::Invalid);
         }
+        // Stateful: hand out the entries once, then EOF (empty).
+        if f.dents_done {
+            return Ok(Vec::new());
+        }
+        f.dents_done = true;
+        let f = self.open.get(&fd).unwrap();
         let mut out = Vec::new();
         for entry in std::fs::read_dir(&f.real).map_err(map_io)? {
             let entry = entry.map_err(map_io)?;

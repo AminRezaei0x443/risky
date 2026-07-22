@@ -1,6 +1,8 @@
 //! Linux RISC-V (generic) syscall numbers we care about in M1.
 //! Values match `arch/riscv/include/uapi/asm/unistd.h` (generic syscalls).
 
+pub const GETCWD: u64 = 17;
+pub const FCNTL: u64 = 25;
 pub const IOCTL: u64 = 29;
 pub const MKDIRAT: u64 = 34;
 pub const UNLINKAT: u64 = 35;

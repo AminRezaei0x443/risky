@@ -79,6 +79,18 @@ pub trait SyscallHandler {
     /// Release an allocation previously returned by
     /// [`host_alloc`](Self::host_alloc). Default is a no-op.
     fn host_free(&mut self, _addr: u64, _len: u64) {}
+
+    /// Configure the guest heap/mmap layout computed by the loader.
+    /// Called once at instantiate so a handler that services `brk`/`mmap`
+    /// (like [`LinuxLike`]) knows the region bounds. Default is a no-op
+    /// for handlers that don't manage guest memory.
+    ///
+    /// **M25.1 fix:** previously only `Runtime::instantiate` (the
+    /// LinuxLike-default path) configured this; `instantiate_with` (a
+    /// custom handler, e.g. `LinuxLike::with_vfs`) left `mmap_top = 0`,
+    /// so guest `mmap` returned `-4096`. Routing through the trait fixes
+    /// every construction path.
+    fn configure_layout(&mut self, _brk_base: u64, _brk_max: u64, _mmap_floor: u64, _mmap_top: u64) {}
 }
 
 /// Linux-like userspace handler. Holds the brk pointer and a small fd table.
@@ -260,6 +272,8 @@ impl SyscallHandler for LinuxLike {
             nr::WRITEV => self.sys_writev(mem, args[0], args[1], args[2]),
             nr::GETDENTS64 => self.sys_getdents64(mem, args[0] as i32, args[1], args[2]),
             nr::UNLINKAT => self.sys_unlinkat(mem, args[0] as i32, args[1]),
+            nr::GETCWD => self.sys_getcwd(mem, args[0], args[1]),
+            nr::FCNTL => self.sys_fcntl(args[0] as i32, args[1], args[2]),
 
             nr::BRK => self.sys_brk(args[0]),
 
@@ -328,6 +342,10 @@ impl SyscallHandler for LinuxLike {
     /// region is reset.
     fn host_free(&mut self, addr: u64, len: u64) {
         self.sys_munmap(addr, len);
+    }
+
+    fn configure_layout(&mut self, brk_base: u64, brk_max: u64, mmap_floor: u64, mmap_top: u64) {
+        self.configure(brk_base, brk_max, mmap_floor, mmap_top);
     }
 }
 
@@ -417,6 +435,37 @@ impl LinuxLike {
             }
         }
         out.len() as i64
+    }
+
+    /// Minimal `fcntl` for the fd-flag commands guests poke at startup
+    /// (close-on-exec, status flags). No file-descriptor duplication or
+    /// locking; unhandled commands accept-and-return 0.
+    fn sys_fcntl(&mut self, _fd: i32, cmd: u64, _arg: u64) -> i64 {
+        const F_GETFD: u64 = 1;
+        const F_SETFD: u64 = 2;
+        const F_GETFL: u64 = 3;
+        const F_SETFL: u64 = 4;
+        match cmd {
+            F_GETFD | F_GETFL => 0, // no flags set
+            F_SETFD | F_SETFL => 0, // accept
+            _ => 0,                 // accept-and-ignore
+        }
+    }
+
+    /// `getcwd(buf, size)` — the guest cwd is always the VFS root `/`
+    /// (there is no host cwd). Writes `"/\0"`, returns the buffer length
+    /// used (Linux returns the length including the NUL).
+    fn sys_getcwd(&mut self, mem: &mut dyn GuestMemory, buf: u64, size: u64) -> i64 {
+        let cwd = b"/\0";
+        if size < cwd.len() as u64 {
+            return -34; // -ERANGE
+        }
+        for (i, b) in cwd.iter().enumerate() {
+            if mem.write_u8(buf + i as u64, *b).is_err() {
+                return -EFAULT;
+            }
+        }
+        cwd.len() as i64
     }
 
     /// M18: `unlinkat` via the VFS mount.

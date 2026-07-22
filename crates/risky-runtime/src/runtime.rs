@@ -627,6 +627,14 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
             RunMode::Userspace => None,
         };
 
+        // M25.1: configure the handler's brk/mmap region for EVERY
+        // construction path (not just the LinuxLike-default `instantiate`).
+        // Without this a custom handler saw `mmap_top = 0` and returned
+        // `-4096` from guest `mmap` — which glibc-static uses as a valid
+        // pointer, faulting early in startup.
+        let mut syscalls = syscalls;
+        syscalls.configure_layout(layout.program_break, layout.brk_max, layout.mmap_floor, layout.mmap_top);
+
         Ok(Self {
             cpu,
             mem,
