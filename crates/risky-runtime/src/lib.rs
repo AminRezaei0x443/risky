@@ -74,6 +74,7 @@ mod jit;
 mod limits;
 mod module;
 mod runtime;
+pub mod sched;
 mod tracer;
 mod typed;
 

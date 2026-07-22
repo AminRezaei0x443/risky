@@ -38,3 +38,19 @@ M22 assurance. Each lands sandbox-first with tests + a report doc.
   instead; TOCTOU limit documented (host dir embedder-controlled).
 - **Bottleneck**: no riscv toolchain → drove dispatch directly against
   ContigArena to exercise syscall wiring. Report: docs/bench/m18-files-vfs.md.
+
+## M19 — deterministic threading scheduler (done)
+
+- `risky-runtime::sched`: green-thread scheduler protocol — round-robin
+  quantum preemption, futex wait/wake word-map, clone/exit +
+  CHILD_CLEARTID join, global budget across threads, deadlock detection,
+  instruction-count clock. Modeled as an Action-interpreter (testable
+  without a guest).
+- **Numbers**: 8 tests green — determinism (identical traces across
+  runs), fairness (30/30/30), futex no-lost-wakeup + guard, deadlock≠hang,
+  global-budget-exact (500 across two 1000-insn threads), join-via-futex.
+- **Bottleneck**: no pthread guest ELF (no toolchain) → faithful
+  action-model instead; runtime integration (Vec<GuestThread> + real
+  clone/futex mapping) staged behind a fixture CI leg. Cap::Threads
+  designed, lands with that integration.
+- This is the M22.3 TLA+ anchor. Report: docs/bench/m19-threading.md.
