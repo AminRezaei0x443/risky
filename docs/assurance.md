@@ -7,10 +7,12 @@ explicit about the gap between "tested" and "proved" so no one
 over-trusts the sandbox.
 
 Levels, strongest first:
-- **Proved** — machine-checked exhaustively (Kani/Creusot). *(planned;
-  none discharged yet — see M22 in `docs/roadmap-m22-m24.md`.)*
-- **Model-checked** — design verified over all interleavings (TLA+/loom).
-  *(planned for the M19 scheduler.)*
+- **Proved** — machine-checked exhaustively (Kani). *(6 harnesses
+  discharged — `FileOps::covers`, `range_covers`, cycles convention,
+  `SigSet` ops; see `docs/bench/m22-assurance-audit.md`.)*
+- **Model-checked** — design verified over all interleavings (TLA+).
+  *(M19 futex/scheduler: safety proved unconditionally, liveness under
+  round-robin — `tools/tla/`, `docs/bench/m22-assurance-audit.md`.)*
 - **Property-tested** — invariant checked over a large random sample
   (the sampled form of a future proof). **In place today.**
 - **Fuzzed** — no panic/UB over random/adversarial inputs.
@@ -22,7 +24,7 @@ Levels, strongest first:
 | Invariant | Level today | Where | Proof target |
 | --- | --- | --- | --- |
 | `PathPattern::covers` is sound (a claimed cover matches every path the requirement matches) | Property-tested (200k samples) | `tests/cap_properties.rs` | Kani (M22.1) |
-| `FileOps::covers` is sound | Property-tested (exhaustive 8×8) | `tests/cap_properties.rs` | Kani |
+| `FileOps::covers` is sound | **Proved (Kani)** + property-tested | `caps.rs` `kani_proofs`, `tests/cap_properties.rs` | ✓ |
 | `Manifest::validate` ⇒ runtime gate allows a witness path | Property-tested (50k) | `tests/cap_properties.rs` | Kani |
 | `Caps::allows_dial` matches iff `Any` or the exact target is granted | Property-tested (4k) | `tests/assurance_properties.rs` | Kani |
 | HostDirFs confinement: no guest path escapes the mount root | Tested (escape-attempt suite) | `vfs_v2` tests | Kani/openat2 hardening (M18 follow-up) |
@@ -32,11 +34,11 @@ Levels, strongest first:
 
 | Invariant | Level today | Where | Proof target |
 | --- | --- | --- | --- |
-| Scheduling is deterministic (same program+quantum+budget ⇒ identical trace) | Property-tested (3k random programs) | `tests/assurance_properties.rs` | TLA+/loom (M22.3/.4) |
+| Scheduling is deterministic; futex mutual-exclusion + deadlock-freedom | **Model-checked (TLA+)** + property-tested | `tools/tla/FutexMutex.tla`, `tests/assurance_properties.rs` | ✓ |
 | Global instruction budget never exceeded; exact at exhaustion; per-thread sum = global | Property-tested (3k) | `tests/assurance_properties.rs` | TLA+ |
-| Futex: no lost wakeup; a blocked waiter wakes only on a wake of its addr | Tested | `sched` tests | TLA+ |
+| Futex: no lost wakeup (atomic check-and-block) | **Model-checked (TLA+)** | `tools/tla/FutexMutex.tla` | ✓ |
 | All-blocked ⇒ `Deadlock`, never a hang | Tested | `sched` tests | TLA+ |
-| Signal delivery never yields a *blocked* signal | Property-tested (5k) | `tests/assurance_properties.rs` | Kani |
+| Signal delivery never yields a *blocked* signal | Property-tested (5k); `SigSet` ops **proved (Kani)** | `tests/assurance_properties.rs`, `signals.rs` `kani_proofs` | ✓ |
 | `sigreturn` restores exactly the pre-delivery mask | Property-tested (2k) | `tests/assurance_properties.rs` | Kani |
 | SIGKILL/SIGSTOP uncatchable/unblockable | Tested | `signals` tests | — |
 
@@ -44,9 +46,9 @@ Levels, strongest first:
 
 | Invariant | Level today | Where | Proof target |
 | --- | --- | --- | --- |
-| Decoder never panics on any 32-bit word | Fuzzed (seeded, O(100k)) | `tests/fuzz_lite.rs` | Kani on the bounded decoder |
+| Decoder never panics on any 32-bit word | **Fuzzed (libFuzzer, 44M runs)** + seeded | `fuzz/decode`, `tests/fuzz_lite.rs` | — |
 | RVC decompressor never panics | Fuzzed | `tests/fuzz_lite.rs` | Kani |
-| ELF parser rejects garbage with a typed error, never panics | Fuzzed | `tests/fuzz_lite.rs` | cargo-fuzz corpus (M22.5) |
+| ELF parser rejects garbage, never panics | **Fuzzed (libFuzzer, 38M runs)** + seeded | `fuzz/elf_parse`, `tests/fuzz_lite.rs` | ✓ |
 | Arena access never panics; bounds/perm enforced | Fuzzed + Tested | `tests/fuzz_lite.rs`, `risky-memory` | Kani on `check_access` |
 | Interpreter never panics on random text | Fuzzed | `tests/fuzz_lite.rs` | — |
 | CoW store path never advertises W for a shared page | Tested | `risky-memory` `sparse` tests | Kani |

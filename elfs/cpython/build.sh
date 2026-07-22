@@ -10,6 +10,7 @@ curl -sL "https://www.python.org/ftp/python/$VER/Python-$VER.tar.xz" -o "$work/p
 tar -C "$work" -xf "$work/py.tar.xz"
 cd "$work/Python-$VER"
 echo "== configure (cross riscv64 static) =="
+py_cv_module__ctypes=disabled py_cv_module__ssl=disabled py_cv_module__hashlib=disabled py_cv_module__sqlite3=disabled py_cv_module__curses=disabled py_cv_module__curses_panel=disabled py_cv_module_readline=disabled py_cv_module__dbm=disabled py_cv_module__gdbm=disabled py_cv_module__lzma=disabled py_cv_module__bz2=disabled py_cv_module_zlib=disabled py_cv_module_nis=disabled py_cv_module__tkinter=disabled py_cv_module_ossaudiodev=disabled py_cv_module__decimal=disabled py_cv_module__uuid=disabled py_cv_module_xxlimited=disabled py_cv_module_xxlimited_35=disabled \
 ./configure \
   --host=riscv64-linux-gnu --build=x86_64-linux-gnu \
   --with-build-python="$(command -v python3.12 || command -v python3)" \
