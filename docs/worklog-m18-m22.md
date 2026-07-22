@@ -167,3 +167,17 @@ symlink rustup into the kani cargo bin).
   docs/bench/m24-cranelift-tier.md.
 
 Workspace: 296 tests, 0 failed.
+
+## M25.1 — real CPython under risky (achieved) — 2026-07-22
+
+- Cross-built static RV64 CPython 3.12 (elfs/cpython/build.sh); runs
+  `print(6*7)`→42 + a real script under risky on ref/fast/jit, matching
+  host CPython. tests/cpython_m25.rs (2 tests).
+- **Fixed 4 real risky bugs** found by driving CPython vs qemu:
+  (1) instantiate_with didn't configure the mmap region → mmap returned
+  -4096 (new SyscallHandler::configure_layout); (2) getcwd missing;
+  (3) getdents64 returned the whole dir every call → infinite loop
+  (stateful readdir); (4) fcntl missing. Progression:
+  1493 → 13.5M → 9.6B → 20.8M → 74.5M instrs to a clean 42.
+- glibc-static bring-up proven (glibc_hello). Report:
+  docs/bench/m25-cpython.md.
