@@ -69,13 +69,13 @@ pub fn min_instrs() -> u32 {
     })
 }
 
-fn xreg_off(i: u8) -> i32 {
+pub(crate) fn xreg_off(i: u8) -> i32 {
     (offset_of!(Cpu64, xregs) + (i as usize) * 8) as i32
 }
-fn pc_off() -> i32 {
+pub(crate) fn pc_off() -> i32 {
     offset_of!(Cpu64, pc) as i32
 }
-fn instret_off() -> i32 {
+pub(crate) fn instret_off() -> i32 {
     offset_of!(Cpu64, instret) as i32
 }
 
@@ -211,22 +211,22 @@ impl Tr<'_> {
 // whole block, so bodies keep values in host registers between memory ops.
 // ---------------------------------------------------------------------------
 
-fn arena_load_base_off() -> i32 {
+pub(crate) fn arena_load_base_off() -> i32 {
     core::mem::offset_of!(risky_memory::ContigArena, jit_load_base) as i32
 }
-fn arena_load_size_off() -> i32 {
+pub(crate) fn arena_load_size_off() -> i32 {
     core::mem::offset_of!(risky_memory::ContigArena, jit_load_size) as i32
 }
-fn arena_load_host_off() -> i32 {
+pub(crate) fn arena_load_host_off() -> i32 {
     core::mem::offset_of!(risky_memory::ContigArena, jit_load_host_ptr) as i32
 }
-fn arena_store_base_off() -> i32 {
+pub(crate) fn arena_store_base_off() -> i32 {
     core::mem::offset_of!(risky_memory::ContigArena, jit_fast_base) as i32
 }
-fn arena_store_size_off() -> i32 {
+pub(crate) fn arena_store_size_off() -> i32 {
     core::mem::offset_of!(risky_memory::ContigArena, jit_fast_size) as i32
 }
-fn arena_store_host_off() -> i32 {
+pub(crate) fn arena_store_host_off() -> i32 {
     core::mem::offset_of!(risky_memory::ContigArena, jit_fast_host_ptr) as i32
 }
 
@@ -325,7 +325,7 @@ impl DTr<'_> {
 }
 
 // Free-fn math helpers shared by the direct path (RISC-V no-trap div/rem).
-fn cl_safe_div(b: &mut FunctionBuilder, a: Value, d: Value, signed: bool) -> Value {
+pub(crate) fn cl_safe_div(b: &mut FunctionBuilder, a: Value, d: Value, signed: bool) -> Value {
     let zero = b.ins().iconst(types::I64, 0);
     let one = b.ins().iconst(types::I64, 1);
     let is_zero = b.ins().icmp(IntCC::Equal, d, zero);
@@ -342,7 +342,7 @@ fn cl_safe_div(b: &mut FunctionBuilder, a: Value, d: Value, signed: bool) -> Val
         b.ins().select(is_zero, allones, raw)
     }
 }
-fn cl_safe_rem(b: &mut FunctionBuilder, a: Value, d: Value, signed: bool) -> Value {
+pub(crate) fn cl_safe_rem(b: &mut FunctionBuilder, a: Value, d: Value, signed: bool) -> Value {
     let zero = b.ins().iconst(types::I64, 0);
     let one = b.ins().iconst(types::I64, 1);
     let is_zero = b.ins().icmp(IntCC::Equal, d, zero);
@@ -357,7 +357,7 @@ fn cl_safe_rem(b: &mut FunctionBuilder, a: Value, d: Value, signed: bool) -> Val
         b.ins().select(is_zero, a, raw)
     }
 }
-fn cl_ov_guard(
+pub(crate) fn cl_ov_guard(
     b: &mut FunctionBuilder,
     a: Value,
     d: Value,
@@ -376,7 +376,7 @@ fn cl_ov_guard(
 
 /// Instructions the direct path can translate (RV64IM + loads/stores +
 /// fences + the straight-line fused forms).
-fn direct_supported(i: &Instr) -> bool {
+pub(crate) fn direct_supported(i: &Instr) -> bool {
     use Instr as I;
     matches!(
         i,
@@ -617,7 +617,7 @@ fn translate_direct(t: &mut DTr, i: Instr, pc: u64, retired_before: u32) {
     }
 }
 
-fn host_isa() -> cranelift_codegen::isa::OwnedTargetIsa {
+pub(crate) fn host_isa() -> cranelift_codegen::isa::OwnedTargetIsa {
     let mut flags = settings::builder();
     flags.set("opt_level", "speed").unwrap();
     cranelift_codegen::isa::lookup(target_lexicon::Triple::host())
@@ -626,7 +626,7 @@ fn host_isa() -> cranelift_codegen::isa::OwnedTargetIsa {
         .unwrap()
 }
 
-fn cond_cc(c: ir::Cond) -> Option<IntCC> {
+pub(crate) fn cond_cc(c: ir::Cond) -> Option<IntCC> {
     use ir::Cond;
     Some(match c {
         Cond::EQ => IntCC::Equal,

@@ -1,0 +1,452 @@
+//! M24.5 — trace JIT (feature `cranelift`).
+//!
+//! The per-block Cranelift tier can't beat risky's stack-slot JIT on
+//! CPython (see `docs/bench/m24-cranelift-pushed.md`): CPython's hot path is
+//! many tiny blocks joined by *indirect dispatch*, so per-block boundary
+//! reload/spill dominates and there's no straight-line region for an
+//! optimiser to work over. The whole-program AOT lab showed the fix — give
+//! Cranelift the whole loop as one function so registers stay in host
+//! registers across iterations (≈4×). This module brings that to a running
+//! guest: a **recorded hot trace** (a linear path through the loop,
+//! *including through the indirect dispatch*, captured by the runtime
+//! recorder) is compiled into ONE Cranelift function with:
+//!
+//! - all 32 xregs as loop-carried SSA `Variable`s (host registers across
+//!   the whole loop; Cranelift inserts the phis),
+//! - every recorded conditional branch / indirect jump lowered to a
+//!   **guard**: if control would leave the recorded path, side-exit
+//!   (flush precise state, set pc, return to the dispatcher),
+//! - inline `ContigArena` fast-window loads/stores (a window miss is a
+//!   precise side-exit, exactly like the per-block memory path),
+//! - a loop back-edge and an iteration budget so limits/tohost stay
+//!   checkable.
+//!
+//! Entered via the block ABI `extern "C" fn(*mut Cpu64, *mut M) -> u64`;
+//! the trace manages `cpu.instret` itself and returns a STOP code with
+//! `cpu.pc` at the resume point.
+
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::{types, AbiParam, Block as ClifBlock, InstBuilder, MemFlags, Value};
+use cranelift_codegen::Context;
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+
+use crate::cranelift_backend as cb;
+use crate::ir::Cond;
+use crate::x86_64::{CompiledBlock, STOP_NEXT_BLOCK, STOP_UNSUPPORTED};
+use risky_core::Instr;
+
+/// Iterations a trace runs before returning to the dispatch loop so it can
+/// re-check the instruction limit / tohost. Bounds limit overshoot the same
+/// way `JIT_LINK_BUDGET` bounds the linked-block chain.
+const TRACE_ITER_BUDGET: i64 = 1 << 16;
+
+/// The resume pc for a side exit: a compile-time constant (guard / budget /
+/// memory fault), or a runtime value (mispredicted indirect target).
+enum ExitPc {
+    Const(u64),
+    Val(Value),
+}
+
+/// How a recorded trace block leaves — carrying the direction the recorder
+/// actually observed, so the compiler can guard the other way.
+#[derive(Clone, Copy, Debug)]
+pub enum TraceTerm {
+    /// Conditional branch. `recorded_taken` = the recorder took the branch.
+    Branch { cond: Cond, rs1: u8, rs2: u8, taken_pc: u64, fall_pc: u64, recorded_taken: bool },
+    /// Direct jump (`jal`); `target_pc` is the next recorded block.
+    Jump { target_pc: u64, link_reg: u8, link_pc: u64 },
+    /// Indirect jump (`jalr`); guard `computed == recorded_target`.
+    Indirect { rs1: u8, imm: i64, link_reg: u8, link_pc: u64, recorded_target: u64 },
+}
+
+impl TraceTerm {
+    /// The successor the recorder actually observed (the on-trace edge).
+    #[must_use]
+    pub fn recorded_succ(&self) -> u64 {
+        match *self {
+            TraceTerm::Branch { taken_pc, fall_pc, recorded_taken, .. } => {
+                if recorded_taken { taken_pc } else { fall_pc }
+            }
+            TraceTerm::Jump { target_pc, .. } => target_pc,
+            TraceTerm::Indirect { recorded_target, .. } => recorded_target,
+        }
+    }
+}
+
+/// One block on the recorded trace: its straight-line body and how it left.
+#[derive(Clone)]
+pub struct TraceBlock {
+    pub start_pc: u64,
+    pub body: Vec<(u64, Instr, u64)>, // (pc, instr, byte len) — non-terminator
+    pub instr_count: u32,             // total incl. terminator
+    pub term: TraceTerm,
+}
+
+/// A recorded cyclic hot trace: `blocks` in execution order, the last
+/// block's recorded successor being `head_pc` (the loop back-edge).
+#[derive(Clone)]
+pub struct RecordedTrace {
+    pub head_pc: u64,
+    pub blocks: Vec<TraceBlock>,
+}
+
+/// Only these instructions can appear in a trace body (RV64IM + mem + the
+/// straight-line fused forms). Anything else aborts recording.
+#[must_use]
+pub fn body_supported(i: &Instr) -> bool {
+    cb::direct_supported(i)
+}
+
+struct T<'a> {
+    b: FunctionBuilder<'a>,
+    cpu: Value,
+    xr: [Variable; 32],
+    retired: Variable,
+    iters: Variable,
+    load_win: Option<(Value, Value, Value)>,
+    store_win: Option<(Value, Value, Value)>,
+}
+
+impl T<'_> {
+    fn rd(&mut self, r: u8) -> Value {
+        if r == 0 {
+            self.b.ins().iconst(types::I64, 0)
+        } else {
+            self.b.use_var(self.xr[r as usize])
+        }
+    }
+    fn wr(&mut self, r: u8, v: Value) {
+        if r != 0 {
+            self.b.def_var(self.xr[r as usize], v);
+        }
+    }
+    fn sext_w(&mut self, v: Value) -> Value {
+        let lo = self.b.ins().ireduce(types::I32, v);
+        self.b.ins().sextend(types::I64, lo)
+    }
+
+    /// Flush all guest registers to `Cpu64`, add `retired (+extra)` to
+    /// `cpu.instret`, set `cpu.pc`, and return `code`. Filled in its OWN
+    /// block so guest-visible state is exact at every side exit, and so the
+    /// `exit_pc` const is materialised here (never appended to the
+    /// predecessor block after its terminating `brif`). For an indirect
+    /// mispredict the pc is a value computed in the (dominating) predecessor.
+    fn side_exit(&mut self, blk: ClifBlock, exit_pc: ExitPc, extra: u32, code: u64) {
+        self.b.switch_to_block(blk);
+        self.b.seal_block(blk);
+        for r in 1..32u8 {
+            let v = self.b.use_var(self.xr[r as usize]);
+            self.b.ins().store(MemFlags::trusted(), v, self.cpu, cb::xreg_off(r));
+        }
+        let cur = self.b.ins().load(types::I64, MemFlags::trusted(), self.cpu, cb::instret_off());
+        let ret = self.b.use_var(self.retired);
+        let mut add = self.b.ins().iadd(cur, ret);
+        if extra > 0 {
+            add = self.b.ins().iadd_imm(add, i64::from(extra));
+        }
+        self.b.ins().store(MemFlags::trusted(), add, self.cpu, cb::instret_off());
+        let pcv = match exit_pc {
+            ExitPc::Const(c) => self.b.ins().iconst(types::I64, c as i64),
+            ExitPc::Val(v) => v,
+        };
+        self.b.ins().store(MemFlags::trusted(), pcv, self.cpu, cb::pc_off());
+        let c = self.b.ins().iconst(types::I64, code as i64);
+        self.b.ins().return_(&[c]);
+    }
+
+    /// Checked host address for a load/store: on a fast-window miss, branch
+    /// to a fresh side-exit that resumes the faulting instruction in the
+    /// interpreter (`STOP_UNSUPPORTED`) with `retired + partial` accounted.
+    #[allow(clippy::too_many_arguments)]
+    fn checked_addr(
+        &mut self,
+        rs1: u8,
+        imm: i64,
+        width: u8,
+        win: (Value, Value, Value),
+        pc: u64,
+        partial: u32,
+    ) -> Value {
+        let (wbase, wsize, whost) = win;
+        let base = self.rd(rs1);
+        let addr = self.b.ins().iadd_imm(base, imm);
+        let off = self.b.ins().isub(addr, wbase);
+        let mut ok = self.b.ins().icmp(IntCC::UnsignedLessThan, off, wsize);
+        if width > 1 {
+            let end = self.b.ins().iadd_imm(off, i64::from(width - 1));
+            let ok2 = self.b.ins().icmp(IntCC::UnsignedLessThan, end, wsize);
+            ok = self.b.ins().band(ok, ok2);
+        }
+        let cont = self.b.create_block();
+        let miss = self.b.create_block();
+        self.b.ins().brif(ok, cont, &[], miss, &[]);
+        self.b.seal_block(cont);
+        // Fill the miss side-exit (resumes the faulting instr in interp),
+        // then continue in `cont`.
+        self.side_exit(miss, ExitPc::Const(pc), partial, STOP_UNSUPPORTED);
+        self.b.switch_to_block(cont);
+        self.b.ins().iadd(whost, off)
+    }
+}
+
+/// Compile a recorded trace into a single Cranelift function. Returns
+/// `None` if any body instruction is unsupported (the recorder should have
+/// screened these, but we re-check so we never emit a half-built func).
+#[must_use]
+pub fn compile_trace(tr: &RecordedTrace) -> Option<CompiledBlock> {
+    if tr.blocks.is_empty() {
+        return None;
+    }
+    for blk in &tr.blocks {
+        if blk.body.iter().any(|(_, i, _)| !cb::direct_supported(i)) {
+            return None;
+        }
+        if let TraceTerm::Branch { cond, .. } = blk.term {
+            cb::cond_cc(cond)?;
+        }
+    }
+    let needs_load = tr.blocks.iter().any(|b| b.body.iter().any(|(_, i, _)| is_load(i)));
+    let needs_store = tr.blocks.iter().any(|b| b.body.iter().any(|(_, i, _)| is_store(i)));
+
+    let isa = cb::host_isa();
+    let ptr = isa.pointer_type();
+    let mut ctx = Context::new();
+    ctx.func.signature.params.push(AbiParam::new(ptr));
+    ctx.func.signature.params.push(AbiParam::new(ptr));
+    ctx.func.signature.returns.push(AbiParam::new(types::I64));
+
+    let mut fbctx = FunctionBuilderContext::new();
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        let header = b.create_block();
+        // One CLIF block per trace block (its straight-line body entry).
+        let bodyblk: Vec<ClifBlock> = tr.blocks.iter().map(|_| b.create_block()).collect();
+        let pc_to_blk = |pc: u64| -> Option<ClifBlock> {
+            if pc == tr.head_pc {
+                return Some(header);
+            }
+            tr.blocks.iter().position(|x| x.start_pc == pc).map(|i| bodyblk[i])
+        };
+
+        let xr: [Variable; 32] = std::array::from_fn(|i| Variable::from_u32(i as u32));
+        let retired = Variable::from_u32(32);
+        let iters = Variable::from_u32(33);
+        for &v in &xr {
+            b.declare_var(v, types::I64);
+        }
+        b.declare_var(retired, types::I64);
+        b.declare_var(iters, types::I64);
+
+        // Entry: load regs + windows once, seed retired/iters, enter loop.
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let cpu = b.block_params(entry)[0];
+        let mem = b.block_params(entry)[1];
+        for r in 1..32u8 {
+            let v = b.ins().load(types::I64, MemFlags::trusted(), cpu, cb::xreg_off(r));
+            b.def_var(xr[r as usize], v);
+        }
+        let z = b.ins().iconst(types::I64, 0);
+        b.def_var(retired, z);
+        let budget = b.ins().iconst(types::I64, TRACE_ITER_BUDGET);
+        b.def_var(iters, budget);
+        let load_win = needs_load.then(|| {
+            (
+                b.ins().load(types::I64, MemFlags::trusted(), mem, cb::arena_load_base_off()),
+                b.ins().load(types::I64, MemFlags::trusted(), mem, cb::arena_load_size_off()),
+                b.ins().load(types::I64, MemFlags::trusted(), mem, cb::arena_load_host_off()),
+            )
+        });
+        let store_win = needs_store.then(|| {
+            (
+                b.ins().load(types::I64, MemFlags::trusted(), mem, cb::arena_store_base_off()),
+                b.ins().load(types::I64, MemFlags::trusted(), mem, cb::arena_store_size_off()),
+                b.ins().load(types::I64, MemFlags::trusted(), mem, cb::arena_store_host_off()),
+            )
+        });
+        b.ins().jump(header, &[]);
+
+        let mut t = T { b, cpu, xr, retired, iters, load_win, store_win };
+
+        // Loop header: budget check, then fall into the first trace block.
+        t.b.switch_to_block(header);
+        let it = t.b.use_var(t.iters);
+        let spent = t.b.ins().icmp_imm(IntCC::Equal, it, 0);
+        let budget_exit = t.b.create_block();
+        let run = t.b.create_block();
+        t.b.ins().brif(spent, budget_exit, &[], run, &[]);
+        t.b.seal_block(run);
+        // budget_exit: clean return at head so the run loop re-checks limits.
+        t.side_exit(budget_exit, ExitPc::Const(tr.head_pc), 0, STOP_NEXT_BLOCK);
+        t.b.switch_to_block(run);
+        let dec = t.b.ins().iadd_imm(it, -1);
+        t.b.def_var(t.iters, dec);
+        t.b.ins().jump(bodyblk[0], &[]);
+
+        // Each trace block: straight-line body (mem checked) → bump retired
+        // → guarded terminator.
+        for (i, blk) in tr.blocks.iter().enumerate() {
+            t.b.switch_to_block(bodyblk[i]);
+            let mut partial: u32 = 0;
+            for &(pc, instr, len) in &blk.body {
+                emit_body_instr(&mut t, instr, pc, partial);
+                partial += if len == 8 { 2 } else { 1 };
+            }
+            let cur = t.b.use_var(t.retired);
+            let bumped = t.b.ins().iadd_imm(cur, i64::from(blk.instr_count));
+            t.b.def_var(t.retired, bumped);
+
+            let succ = blk.term.recorded_succ();
+            let cont = pc_to_blk(succ)?;
+            match blk.term {
+                TraceTerm::Jump { link_reg, link_pc, .. } => {
+                    if link_reg != 0 {
+                        let v = t.b.ins().iconst(types::I64, link_pc as i64);
+                        t.wr(link_reg, v);
+                    }
+                    t.b.ins().jump(cont, &[]);
+                }
+                TraceTerm::Branch { cond, rs1, rs2, taken_pc, fall_pc, recorded_taken } => {
+                    let cc = cb::cond_cc(cond).expect("checked");
+                    let l = t.rd(rs1);
+                    let r = t.rd(rs2);
+                    let c = t.b.ins().icmp(cc, l, r);
+                    let other_pc = if recorded_taken { fall_pc } else { taken_pc };
+                    let exit = t.b.create_block();
+                    if recorded_taken {
+                        t.b.ins().brif(c, cont, &[], exit, &[]);
+                    } else {
+                        t.b.ins().brif(c, exit, &[], cont, &[]);
+                    }
+                    t.side_exit(exit, ExitPc::Const(other_pc), 0, STOP_NEXT_BLOCK);
+                }
+                TraceTerm::Indirect { rs1, imm, link_reg, link_pc, recorded_target } => {
+                    let base = t.rd(rs1);
+                    let raw = t.b.ins().iadd_imm(base, imm);
+                    let tgt = t.b.ins().band_imm(raw, -2);
+                    if link_reg != 0 {
+                        let v = t.b.ins().iconst(types::I64, link_pc as i64);
+                        t.wr(link_reg, v);
+                    }
+                    let hit = t.b.ins().icmp_imm(IntCC::Equal, tgt, recorded_target as i64);
+                    let exit = t.b.create_block();
+                    t.b.ins().brif(hit, cont, &[], exit, &[]);
+                    // Mispredicted indirect: resume at the computed target.
+                    t.side_exit(exit, ExitPc::Val(tgt), 0, STOP_NEXT_BLOCK);
+                }
+            }
+        }
+
+        // All predecessors of `header` (entry + the loop back-edges) now
+        // exist; seal it so the register phis resolve.
+        t.b.seal_block(header);
+        for &blk in &bodyblk {
+            t.b.seal_block(blk);
+        }
+        t.b.finalize();
+    }
+
+    let mut ctrl = cranelift_codegen::control::ControlPlane::default();
+    let compiled = match ctx.compile(&*isa, &mut ctrl) {
+        Ok(c) => c,
+        Err(e) => {
+            if std::env::var_os("RISKY_TRACE_DEBUG").is_some() {
+                eprintln!("trace compile error: {e:?}");
+            }
+            return None;
+        }
+    };
+    if !compiled.buffer.relocs().is_empty() {
+        if std::env::var_os("RISKY_TRACE_DEBUG").is_some() {
+            eprintln!("trace has {} relocs, bailing", compiled.buffer.relocs().len());
+        }
+        return None;
+    }
+    Some(CompiledBlock {
+        start_pc: tr.head_pc,
+        end_pc: tr.head_pc,
+        bytes: compiled.code_buffer().to_vec(),
+        instr_count: 0, // the trace maintains cpu.instret itself
+        link_sites: Vec::new(),
+    })
+}
+
+fn is_load(i: &Instr) -> bool {
+    matches!(
+        i,
+        Instr::Lb { .. } | Instr::Lbu { .. } | Instr::Lh { .. } | Instr::Lhu { .. }
+            | Instr::Lw { .. } | Instr::Lwu { .. } | Instr::Ld { .. }
+    )
+}
+fn is_store(i: &Instr) -> bool {
+    matches!(i, Instr::Sb { .. } | Instr::Sh { .. } | Instr::Sw { .. } | Instr::Sd { .. })
+}
+
+/// Translate one straight-line body instruction into the trace function.
+/// `partial` is the retired count within this block *before* this instr —
+/// used to make a memory fault's instret exact.
+fn emit_body_instr(t: &mut T, i: Instr, pc: u64, partial: u32) {
+    use Instr as I;
+    match i {
+        I::Lui { rd, imm } | I::FusedLuiAddi { rd, imm } => { let v = t.b.ins().iconst(types::I64, imm); t.wr(rd, v); }
+        I::Auipc { rd, imm } | I::FusedAuipcAddi { rd, imm } => { let v = t.b.ins().iconst(types::I64, pc.wrapping_add(imm as u64) as i64); t.wr(rd, v); }
+        I::FusedZext32 { rd, rs1 } => { let a = t.rd(rs1); let lo = t.b.ins().ireduce(types::I32, a); let v = t.b.ins().uextend(types::I64, lo); t.wr(rd, v); }
+        I::FusedSext32 { rd, rs1 } => { let a = t.rd(rs1); let v = t.sext_w(a); t.wr(rd, v); }
+        I::Addi { rd, rs1, imm } => { let a = t.rd(rs1); let v = t.b.ins().iadd_imm(a, imm); t.wr(rd, v); }
+        I::Addiw { rd, rs1, imm } => { let a = t.rd(rs1); let s = t.b.ins().iadd_imm(a, imm); let v = t.sext_w(s); t.wr(rd, v); }
+        I::Andi { rd, rs1, imm } => { let a = t.rd(rs1); let v = t.b.ins().band_imm(a, imm); t.wr(rd, v); }
+        I::Ori { rd, rs1, imm } => { let a = t.rd(rs1); let v = t.b.ins().bor_imm(a, imm); t.wr(rd, v); }
+        I::Xori { rd, rs1, imm } => { let a = t.rd(rs1); let v = t.b.ins().bxor_imm(a, imm); t.wr(rd, v); }
+        I::Slti { rd, rs1, imm } => { let a = t.rd(rs1); let c = t.b.ins().icmp_imm(IntCC::SignedLessThan, a, imm); let v = t.b.ins().uextend(types::I64, c); t.wr(rd, v); }
+        I::Sltiu { rd, rs1, imm } => { let a = t.rd(rs1); let c = t.b.ins().icmp_imm(IntCC::UnsignedLessThan, a, imm); let v = t.b.ins().uextend(types::I64, c); t.wr(rd, v); }
+        I::Slli { rd, rs1, shamt } => { let a = t.rd(rs1); let v = t.b.ins().ishl_imm(a, i64::from(shamt)); t.wr(rd, v); }
+        I::Srli { rd, rs1, shamt } => { let a = t.rd(rs1); let v = t.b.ins().ushr_imm(a, i64::from(shamt)); t.wr(rd, v); }
+        I::Srai { rd, rs1, shamt } => { let a = t.rd(rs1); let v = t.b.ins().sshr_imm(a, i64::from(shamt)); t.wr(rd, v); }
+        I::Slliw { rd, rs1, shamt } => { let a = t.rd(rs1); let s = t.b.ins().ishl_imm(a, i64::from(shamt & 31)); let v = t.sext_w(s); t.wr(rd, v); }
+        I::Srliw { rd, rs1, shamt } => { let a = t.rd(rs1); let a32 = t.b.ins().ireduce(types::I32, a); let lo = t.b.ins().uextend(types::I64, a32); let s = t.b.ins().ushr_imm(lo, i64::from(shamt & 31)); let v = t.sext_w(s); t.wr(rd, v); }
+        I::Sraiw { rd, rs1, shamt } => { let a = t.rd(rs1); let lo32 = t.b.ins().ireduce(types::I32, a); let r = t.b.ins().sshr_imm(lo32, i64::from(shamt & 31)); let v = t.b.ins().sextend(types::I64, r); t.wr(rd, v); }
+        I::Add { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let v = t.b.ins().iadd(a, c); t.wr(rd, v); }
+        I::Sub { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let v = t.b.ins().isub(a, c); t.wr(rd, v); }
+        I::And { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let v = t.b.ins().band(a, c); t.wr(rd, v); }
+        I::Or { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let v = t.b.ins().bor(a, c); t.wr(rd, v); }
+        I::Xor { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let v = t.b.ins().bxor(a, c); t.wr(rd, v); }
+        I::Sll { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let m = t.b.ins().band_imm(c, 63); let v = t.b.ins().ishl(a, m); t.wr(rd, v); }
+        I::Srl { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let m = t.b.ins().band_imm(c, 63); let v = t.b.ins().ushr(a, m); t.wr(rd, v); }
+        I::Sra { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let m = t.b.ins().band_imm(c, 63); let v = t.b.ins().sshr(a, m); t.wr(rd, v); }
+        I::Slt { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let cmp = t.b.ins().icmp(IntCC::SignedLessThan, a, c); let v = t.b.ins().uextend(types::I64, cmp); t.wr(rd, v); }
+        I::Sltu { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let cmp = t.b.ins().icmp(IntCC::UnsignedLessThan, a, c); let v = t.b.ins().uextend(types::I64, cmp); t.wr(rd, v); }
+        I::Addw { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let s = t.b.ins().iadd(a, c); let v = t.sext_w(s); t.wr(rd, v); }
+        I::Subw { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let s = t.b.ins().isub(a, c); let v = t.sext_w(s); t.wr(rd, v); }
+        I::Sllw { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let m = t.b.ins().band_imm(c, 31); let s = t.b.ins().ishl(a, m); let v = t.sext_w(s); t.wr(rd, v); }
+        I::Srlw { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let a32 = t.b.ins().ireduce(types::I32, a); let lo = t.b.ins().uextend(types::I64, a32); let m = t.b.ins().band_imm(c, 31); let s = t.b.ins().ushr(lo, m); let v = t.sext_w(s); t.wr(rd, v); }
+        I::Sraw { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let lo32 = t.b.ins().ireduce(types::I32, a); let bm = t.b.ins().band_imm(c, 31); let m32 = t.b.ins().ireduce(types::I32, bm); let r = t.b.ins().sshr(lo32, m32); let v = t.b.ins().sextend(types::I64, r); t.wr(rd, v); }
+        I::Mul { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let v = t.b.ins().imul(a, c); t.wr(rd, v); }
+        I::Mulw { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let s = t.b.ins().imul(a, c); let v = t.sext_w(s); t.wr(rd, v); }
+        I::Mulh { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let a = t.b.ins().sextend(types::I128, a); let c = t.b.ins().sextend(types::I128, c); let p = t.b.ins().imul(a, c); let hi = t.b.ins().sshr_imm(p, 64); let v = t.b.ins().ireduce(types::I64, hi); t.wr(rd, v); }
+        I::Mulhu { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let a = t.b.ins().uextend(types::I128, a); let c = t.b.ins().uextend(types::I128, c); let p = t.b.ins().imul(a, c); let hi = t.b.ins().ushr_imm(p, 64); let v = t.b.ins().ireduce(types::I64, hi); t.wr(rd, v); }
+        I::Mulhsu { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let a = t.b.ins().sextend(types::I128, a); let c = t.b.ins().uextend(types::I128, c); let p = t.b.ins().imul(a, c); let hi = t.b.ins().sshr_imm(p, 64); let v = t.b.ins().ireduce(types::I64, hi); t.wr(rd, v); }
+        I::Div { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let v = cb::cl_safe_div(&mut t.b, a, c, true); t.wr(rd, v); }
+        I::Divu { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let v = cb::cl_safe_div(&mut t.b, a, c, false); t.wr(rd, v); }
+        I::Rem { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let v = cb::cl_safe_rem(&mut t.b, a, c, true); t.wr(rd, v); }
+        I::Remu { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let v = cb::cl_safe_rem(&mut t.b, a, c, false); t.wr(rd, v); }
+        I::Divw { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let a32 = t.b.ins().ireduce(types::I32, a); let a = t.b.ins().sextend(types::I64, a32); let c32 = t.b.ins().ireduce(types::I32, c); let c = t.b.ins().sextend(types::I64, c32); let r = cb::cl_safe_div(&mut t.b, a, c, true); let v = t.sext_w(r); t.wr(rd, v); }
+        I::Divuw { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let a32 = t.b.ins().ireduce(types::I32, a); let a = t.b.ins().uextend(types::I64, a32); let c32 = t.b.ins().ireduce(types::I32, c); let c = t.b.ins().uextend(types::I64, c32); let r = cb::cl_safe_div(&mut t.b, a, c, false); let v = t.sext_w(r); t.wr(rd, v); }
+        I::Remw { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let a32 = t.b.ins().ireduce(types::I32, a); let a = t.b.ins().sextend(types::I64, a32); let c32 = t.b.ins().ireduce(types::I32, c); let c = t.b.ins().sextend(types::I64, c32); let r = cb::cl_safe_rem(&mut t.b, a, c, true); let v = t.sext_w(r); t.wr(rd, v); }
+        I::Remuw { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let a32 = t.b.ins().ireduce(types::I32, a); let a = t.b.ins().uextend(types::I64, a32); let c32 = t.b.ins().ireduce(types::I32, c); let c = t.b.ins().uextend(types::I64, c32); let r = cb::cl_safe_rem(&mut t.b, a, c, false); let v = t.sext_w(r); t.wr(rd, v); }
+        I::Lb { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_addr(rs1, imm, 1, w, pc, partial); let x = t.b.ins().load(types::I8, MemFlags::trusted(), p, 0); let v = t.b.ins().sextend(types::I64, x); t.wr(rd, v); }
+        I::Lbu { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_addr(rs1, imm, 1, w, pc, partial); let x = t.b.ins().load(types::I8, MemFlags::trusted(), p, 0); let v = t.b.ins().uextend(types::I64, x); t.wr(rd, v); }
+        I::Lh { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_addr(rs1, imm, 2, w, pc, partial); let x = t.b.ins().load(types::I16, MemFlags::trusted(), p, 0); let v = t.b.ins().sextend(types::I64, x); t.wr(rd, v); }
+        I::Lhu { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_addr(rs1, imm, 2, w, pc, partial); let x = t.b.ins().load(types::I16, MemFlags::trusted(), p, 0); let v = t.b.ins().uextend(types::I64, x); t.wr(rd, v); }
+        I::Lw { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_addr(rs1, imm, 4, w, pc, partial); let x = t.b.ins().load(types::I32, MemFlags::trusted(), p, 0); let v = t.b.ins().sextend(types::I64, x); t.wr(rd, v); }
+        I::Lwu { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_addr(rs1, imm, 4, w, pc, partial); let x = t.b.ins().load(types::I32, MemFlags::trusted(), p, 0); let v = t.b.ins().uextend(types::I64, x); t.wr(rd, v); }
+        I::Ld { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_addr(rs1, imm, 8, w, pc, partial); let v = t.b.ins().load(types::I64, MemFlags::trusted(), p, 0); t.wr(rd, v); }
+        I::Sb { rs1, rs2, imm } => { let w = t.store_win.expect("scanned"); let p = t.checked_addr(rs1, imm, 1, w, pc, partial); let x = t.rd(rs2); let x8 = t.b.ins().ireduce(types::I8, x); t.b.ins().store(MemFlags::trusted(), x8, p, 0); }
+        I::Sh { rs1, rs2, imm } => { let w = t.store_win.expect("scanned"); let p = t.checked_addr(rs1, imm, 2, w, pc, partial); let x = t.rd(rs2); let x16 = t.b.ins().ireduce(types::I16, x); t.b.ins().store(MemFlags::trusted(), x16, p, 0); }
+        I::Sw { rs1, rs2, imm } => { let w = t.store_win.expect("scanned"); let p = t.checked_addr(rs1, imm, 4, w, pc, partial); let x = t.rd(rs2); let x32 = t.b.ins().ireduce(types::I32, x); t.b.ins().store(MemFlags::trusted(), x32, p, 0); }
+        I::Sd { rs1, rs2, imm } => { let w = t.store_win.expect("scanned"); let p = t.checked_addr(rs1, imm, 8, w, pc, partial); let x = t.rd(rs2); t.b.ins().store(MemFlags::trusted(), x, p, 0); }
+        I::Fence | I::FenceI => {}
+        other => unreachable!("body_supported pre-validated: {other:?}"),
+    }
+}

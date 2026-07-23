@@ -24,6 +24,8 @@ pub mod lower;
 pub mod x86_64;
 #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
 pub mod cranelift_backend;
+#[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+pub mod trace;
 
 pub use execmem::{ExecError, ExecMem};
 

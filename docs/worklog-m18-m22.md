@@ -307,3 +307,39 @@ Measured verdict (real workloads):
   path forward is a whole-function/trace tier (tracing JIT), for which the
   machinery (link-capable blocks, guest memory, whole-program translator) now
   exists. Report `docs/bench/m24-cranelift-pushed.md`.
+
+## M24.5 — trace JIT: the AOT win, live — 2026-07-23
+
+Built the whole-function/trace tier the M24.4 synthesis pointed to, and
+measured it on real workloads.
+
+- **Record** (`runtime::tracejit`, run-local — no struct changes): at a hot
+  pc, interpret one iteration block-by-block, capturing each block + its
+  recorded branch direction / indirect target, until it loops back (compile)
+  or aborts (unsupported/syscall/too-long/not-a-loop). Records **through**
+  `jalr`, so it traces across function returns the per-block linker can't.
+- **Compile** (`risky_jit::trace::compile_trace`): the linear trace becomes
+  ONE Cranelift function — 32 xregs as loop-carried SSA `Variable`s, each
+  branch/indirect a **guard** that side-exits with exact state on
+  misprediction, inline ContigArena fast-window loads/stores with precise
+  fault side-exit, a real loop back-edge, an iteration budget.
+- **Dispatch** (`run_jit`): opt-in via `RISKY_TRACE`; run the trace when its
+  head is hit, else count hotness and form at the threshold.
+- **Correctness:** full suite with tracing forced (threshold 2) — differential
+  ref=fast=jit + upstream conformance ×3 (29 integration tests) 0 failures;
+  plus 2 trace unit tests (memory-sum + fast-window-miss bail) vs a Rust
+  oracle (accumulator, exact instret, resume pc).
+- **Results (median MIPS, outputs verified equal):**
+  - `callloop` (hot loop with a call → indirect `ret`): 557 → **5708 = 10.24×**.
+  - `mix` (register recurrence): 1033 → **4391 = 4.25×** — the *same* factor as
+    the offline AOT lab (4.3×), now achieved **at runtime**.
+  - `matmul` 1.39×, `hash` 1.17×, `memsum` 1.03× (per-block already good).
+  - **CPython** `sum(2M)` 341 → **130 = 0.38×**, `fib(28)` 341 → **133 = 0.39×**
+    — *slower*. A single linear trace is the wrong shape: CPython's adaptive,
+    data-dependent bytecode loop has no stable straight-line hot path, so
+    guards thrash and recording cost dominates.
+- **Decisive synthesis:** Cranelift's benefit = how much stable straight-line
+  hot code fits one unit. Trace JIT delivers up to **10×** live on stable
+  loops (and hits the AOT ceiling), but CPython escapes both per-block and
+  single-trace tiers; only a trace-tree / meta-tracing design (PyPy-scale)
+  could win there. Report `docs/bench/m24-cranelift-trace.md`.

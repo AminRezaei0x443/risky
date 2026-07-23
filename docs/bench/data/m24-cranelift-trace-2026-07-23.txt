@@ -1,0 +1,42 @@
+workload=callloop sample=1 mode=plain RESULT backend=jit run_ms=1292.2 retired=720000009 mips=557.2 a0=8485954161234803099 ok=true
+workload=callloop sample=1 mode=trace RESULT backend=jit run_ms=121.6 retired=720000009 mips=5921.7 a0=8485954161234803099 ok=true
+workload=callloop sample=2 mode=plain RESULT backend=jit run_ms=1260.3 retired=720000009 mips=571.3 a0=8485954161234803099 ok=true
+workload=callloop sample=2 mode=trace RESULT backend=jit run_ms=126.9 retired=720000009 mips=5674.8 a0=8485954161234803099 ok=true
+workload=callloop sample=3 mode=plain RESULT backend=jit run_ms=1310.6 retired=720000009 mips=549.4 a0=8485954161234803099 ok=true
+workload=callloop sample=3 mode=trace RESULT backend=jit run_ms=126.1 retired=720000009 mips=5708.4 a0=8485954161234803099 ok=true
+workload=mix sample=1 mode=plain RESULT backend=jit run_ms=1161.5 retired=1200000007 mips=1033.2 a0=6767751614183343108 ok=true
+workload=mix sample=1 mode=trace RESULT backend=jit run_ms=280.8 retired=1200000007 mips=4272.8 a0=6767751614183343108 ok=true
+workload=mix sample=2 mode=plain RESULT backend=jit run_ms=1145.6 retired=1200000007 mips=1047.5 a0=6767751614183343108 ok=true
+workload=mix sample=2 mode=trace RESULT backend=jit run_ms=266.8 retired=1200000007 mips=4498.5 a0=6767751614183343108 ok=true
+workload=mix sample=3 mode=plain RESULT backend=jit run_ms=1166.1 retired=1200000007 mips=1029.1 a0=6767751614183343108 ok=true
+workload=mix sample=3 mode=trace RESULT backend=jit run_ms=273.3 retired=1200000007 mips=4391.2 a0=6767751614183343108 ok=true
+workload=memsum sample=1 mode=plain RESULT backend=jit run_ms=609.5 retired=1024216394 mips=1680.4 a0=419328000000 ok=true
+workload=memsum sample=1 mode=trace RESULT backend=jit run_ms=580.0 retired=1024216394 mips=1765.8 a0=419328000000 ok=true
+workload=memsum sample=2 mode=plain RESULT backend=jit run_ms=597.6 retired=1024216394 mips=1714.0 a0=419328000000 ok=true
+workload=memsum sample=2 mode=trace RESULT backend=jit run_ms=580.6 retired=1024216394 mips=1764.0 a0=419328000000 ok=true
+workload=memsum sample=3 mode=plain RESULT backend=jit run_ms=566.4 retired=1024216394 mips=1808.4 a0=419328000000 ok=true
+workload=memsum sample=3 mode=trace RESULT backend=jit run_ms=569.7 retired=1024216394 mips=1797.9 a0=419328000000 ok=true
+workload=matmul sample=1 mode=plain RESULT backend=jit run_ms=764.1 retired=592913095 mips=776.0 a0=1515602448173481897 ok=true
+workload=matmul sample=1 mode=trace RESULT backend=jit run_ms=281.8 retired=592913095 mips=2104.1 a0=1515602448173481897 ok=true
+workload=matmul sample=2 mode=plain RESULT backend=jit run_ms=371.4 retired=592913095 mips=1596.4 a0=1515602448173481897 ok=true
+workload=matmul sample=2 mode=trace RESULT backend=jit run_ms=272.2 retired=592913095 mips=2178.4 a0=1515602448173481897 ok=true
+workload=matmul sample=3 mode=plain RESULT backend=jit run_ms=379.5 retired=592913095 mips=1562.6 a0=1515602448173481897 ok=true
+workload=matmul sample=3 mode=trace RESULT backend=jit run_ms=268.1 retired=592913095 mips=2211.8 a0=1515602448173481897 ok=true
+workload=hash sample=1 mode=plain RESULT backend=jit run_ms=478.8 retired=819905387 mips=1712.3 a0=-6030389248236347272 ok=true
+workload=hash sample=1 mode=trace RESULT backend=jit run_ms=418.7 retired=819905387 mips=1958.2 a0=-6030389248236347272 ok=true
+workload=hash sample=2 mode=plain RESULT backend=jit run_ms=478.1 retired=819905387 mips=1714.8 a0=-6030389248236347272 ok=true
+workload=hash sample=2 mode=trace RESULT backend=jit run_ms=409.7 retired=819905387 mips=2001.1 a0=-6030389248236347272 ok=true
+workload=hash sample=3 mode=plain RESULT backend=jit run_ms=476.5 retired=819905387 mips=1720.7 a0=-6030389248236347272 ok=true
+workload=hash sample=3 mode=trace RESULT backend=jit run_ms=409.8 retired=819905387 mips=2000.5 a0=-6030389248236347272 ok=true
+workload=cpy_sum2M sample=1 mode=plain RESULT engine=jit load_ms=64.2 instantiate_ms=7.6 wall_ms=2053.4 total_ms=2125.2 instr=725735078 mips=353.4 ok=true out="1999999000000"
+workload=cpy_sum2M sample=1 mode=trace RESULT engine=jit load_ms=64.3 instantiate_ms=7.6 wall_ms=5601.5 total_ms=5673.4 instr=725735078 mips=129.6 ok=true out="1999999000000" clif_blocks=2793/3726 (75.0%)
+workload=cpy_fib28 sample=1 mode=plain RESULT engine=jit load_ms=63.8 instantiate_ms=7.5 wall_ms=2497.5 total_ms=2568.9 instr=851943283 mips=341.1 ok=true out="317811"
+workload=cpy_fib28 sample=1 mode=trace RESULT engine=jit load_ms=65.0 instantiate_ms=7.6 wall_ms=6398.4 total_ms=6471.1 instr=851943283 mips=133.1 ok=true out="317811" clif_blocks=2794/3724 (75.0%)
+workload=cpy_sum2M sample=2 mode=plain RESULT engine=jit load_ms=63.4 instantiate_ms=8.2 wall_ms=2491.9 total_ms=2563.5 instr=725735078 mips=291.2 ok=true out="1999999000000"
+workload=cpy_sum2M sample=2 mode=trace RESULT engine=jit load_ms=65.5 instantiate_ms=7.4 wall_ms=5580.6 total_ms=5653.6 instr=725735078 mips=130.0 ok=true out="1999999000000" clif_blocks=2793/3726 (75.0%)
+workload=cpy_fib28 sample=2 mode=plain RESULT engine=jit load_ms=67.8 instantiate_ms=8.0 wall_ms=2532.4 total_ms=2608.2 instr=851943283 mips=336.4 ok=true out="317811"
+workload=cpy_fib28 sample=2 mode=trace RESULT engine=jit load_ms=64.0 instantiate_ms=7.7 wall_ms=6352.5 total_ms=6424.3 instr=851943283 mips=134.1 ok=true out="317811" clif_blocks=2794/3724 (75.0%)
+workload=cpy_sum2M sample=3 mode=plain RESULT engine=jit load_ms=64.8 instantiate_ms=7.7 wall_ms=2130.8 total_ms=2203.3 instr=725735078 mips=340.6 ok=true out="1999999000000"
+workload=cpy_sum2M sample=3 mode=trace RESULT engine=jit load_ms=63.7 instantiate_ms=7.4 wall_ms=5932.9 total_ms=6004.2 instr=725735078 mips=122.3 ok=true out="1999999000000" clif_blocks=2793/3726 (75.0%)
+workload=cpy_fib28 sample=3 mode=plain RESULT engine=jit load_ms=64.7 instantiate_ms=7.8 wall_ms=2498.8 total_ms=2571.4 instr=851943283 mips=340.9 ok=true out="317811"
+workload=cpy_fib28 sample=3 mode=trace RESULT engine=jit load_ms=65.7 instantiate_ms=7.7 wall_ms=6433.4 total_ms=6506.8 instr=851943283 mips=132.4 ok=true out="317811" clif_blocks=2794/3724 (75.0%)

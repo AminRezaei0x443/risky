@@ -1231,6 +1231,11 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
     pub fn run_jit(&mut self) -> RunOutcome {
         let mut state = self.limit_state.clone();
         let pre = self.predecoded.clone();
+        // M24.5: the trace JIT (opt-in via RISKY_TRACE) records hot loops and
+        // runs them as one Cranelift function. Engine state is a run-local so
+        // this needs no struct/constructor changes.
+        #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+        let mut tracejit = tracejit::TraceEngine::new();
         loop {
             if let Some(name) = state.check(&self.cfg.limits) {
                 self.finalize_run_state(&state);
@@ -1247,6 +1252,11 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
 
             let pc = self.cpu.pc;
             let pre_instret = self.cpu.instret;
+            #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+            let stop_code = tracejit
+                .run_or_form(&mut self.cpu, &mut self.mem, &pre, pc)
+                .or_else(|| self.dispatch_jit(&pre, pc));
+            #[cfg(not(all(feature = "cranelift", target_arch = "x86_64")))]
             let stop_code = self.dispatch_jit(&pre, pc);
             let retired_now = self.cpu.instret.wrapping_sub(pre_instret);
             state.retired = state.retired.wrapping_add(retired_now);
@@ -1699,6 +1709,189 @@ impl From<ExitReason> for RunOutcome {
             ExitReason::LimitReached(s) => RunOutcome::LimitReached(s),
             ExitReason::Ebreak => RunOutcome::Trapped(Trap::Breakpoint { pc: 0 }),
             ExitReason::TestSignal { code } => RunOutcome::TestSignal { raw: code as u64 },
+        }
+    }
+}
+
+/// M24.5 — trace JIT: record a hot loop by interpreting one iteration, then
+/// compile the whole loop (including through indirect dispatch) as one
+/// Cranelift function so guest registers stay in host registers across it.
+/// Opt-in via `RISKY_TRACE`; `RISKY_TRACE_THRESHOLD` sets the hotness bar.
+#[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+mod tracejit {
+    use risky_core::{step, Cpu64, Instr, Predecoded, StepOutcome};
+    use risky_jit::ir::Cond;
+    use risky_jit::trace::{body_supported, compile_trace, RecordedTrace, TraceBlock, TraceTerm};
+    use risky_jit::ExecMem;
+    use risky_memory::ContigArena;
+    use std::collections::HashMap;
+
+    struct Installed {
+        fnptr: usize,
+        _mem: ExecMem,
+    }
+
+    pub(super) struct TraceEngine {
+        enabled: bool,
+        threshold: u32,
+        max_blocks: usize,
+        hits: HashMap<u64, u32>,
+        cache: HashMap<u64, Option<Installed>>,
+    }
+
+    impl TraceEngine {
+        pub(super) fn new() -> Self {
+            let enabled = std::env::var_os("RISKY_TRACE").is_some();
+            let threshold = std::env::var("RISKY_TRACE_THRESHOLD")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(50);
+            TraceEngine { enabled, threshold, max_blocks: 512, hits: HashMap::new(), cache: HashMap::new() }
+        }
+
+        /// If a trace covers `pc`, run it and return its stop code. Otherwise
+        /// bump hotness and, at the threshold, record + compile a trace (which
+        /// interprets one loop iteration — real guest work). Returns
+        /// `Some(code)` whenever it advanced guest state (ran a trace, or
+        /// executed recording steps), `None` to defer to per-block dispatch.
+        pub(super) fn run_or_form(
+            &mut self,
+            cpu: &mut Cpu64,
+            mem: &mut ContigArena,
+            pre: &Predecoded,
+            pc: u64,
+        ) -> Option<u64> {
+            if !self.enabled {
+                return None;
+            }
+            if let Some(entry) = self.cache.get(&pc) {
+                return match entry {
+                    Some(t) => {
+                        let f: extern "C" fn(*mut Cpu64, *mut ContigArena) -> u64 =
+                            unsafe { std::mem::transmute::<usize, _>(t.fnptr) };
+                        Some(f(&raw mut *cpu, &raw mut *mem))
+                    }
+                    None => None, // blacklisted: not a compilable loop
+                };
+            }
+            let c = self.hits.entry(pc).or_insert(0);
+            *c += 1;
+            if *c < self.threshold {
+                return None;
+            }
+            let installed = record_and_compile(cpu, mem, pre, pc, self.max_blocks);
+            self.cache.insert(pc, installed);
+            // Recording executed guest work (advanced cpu.pc/instret), so the
+            // run loop must NOT re-dispatch the (now stale) `pc`.
+            Some(risky_jit::STOP_NEXT_BLOCK)
+        }
+    }
+
+    fn is_terminator(i: &Instr) -> bool {
+        matches!(
+            i,
+            Instr::Beq { .. } | Instr::Bne { .. } | Instr::Blt { .. } | Instr::Bge { .. }
+                | Instr::Bltu { .. } | Instr::Bgeu { .. }
+                | Instr::Jal { .. } | Instr::Jalr { .. } | Instr::FusedAuipcJalr { .. }
+                | Instr::Ecall | Instr::Ebreak | Instr::Mret | Instr::Sret | Instr::Wfi
+        )
+    }
+
+    fn build_term(i: Instr, pc: u64, len: u64, succ: u64) -> Option<TraceTerm> {
+        let br = |cond: Cond, rs1: u8, rs2: u8, imm: i64| {
+            let taken_pc = pc.wrapping_add(imm as u64);
+            let fall_pc = pc + len;
+            TraceTerm::Branch { cond, rs1, rs2, taken_pc, fall_pc, recorded_taken: succ == taken_pc }
+        };
+        Some(match i {
+            Instr::Beq { rs1, rs2, imm } => br(Cond::EQ, rs1, rs2, imm),
+            Instr::Bne { rs1, rs2, imm } => br(Cond::NE, rs1, rs2, imm),
+            Instr::Blt { rs1, rs2, imm } => br(Cond::LT, rs1, rs2, imm),
+            Instr::Bge { rs1, rs2, imm } => br(Cond::GE, rs1, rs2, imm),
+            Instr::Bltu { rs1, rs2, imm } => br(Cond::LO, rs1, rs2, imm),
+            Instr::Bgeu { rs1, rs2, imm } => br(Cond::HS, rs1, rs2, imm),
+            Instr::Jal { rd, imm } => TraceTerm::Jump {
+                target_pc: pc.wrapping_add(imm as u64),
+                link_reg: rd,
+                link_pc: pc + len,
+            },
+            Instr::Jalr { rd, rs1, imm } => TraceTerm::Indirect {
+                rs1,
+                imm,
+                link_reg: rd,
+                link_pc: pc + len,
+                recorded_target: succ,
+            },
+            // Ecall/Ebreak/system/fused-jalr: not traceable.
+            _ => return None,
+        })
+    }
+
+    fn step_n(cpu: &mut Cpu64, mem: &mut ContigArena, n: u32) -> bool {
+        for _ in 0..n {
+            if !matches!(step(cpu, mem), StepOutcome::Ok) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Interpret from `head` block-by-block, capturing the linear trace until
+    /// it loops back to `head` (compile it) or aborts (unmapped/unsupported/
+    /// too long/not a simple loop). Executing here is real guest progress.
+    fn record_and_compile(
+        cpu: &mut Cpu64,
+        mem: &mut ContigArena,
+        pre: &Predecoded,
+        head: u64,
+        max_blocks: usize,
+    ) -> Option<Installed> {
+        let mut blocks: Vec<TraceBlock> = Vec::new();
+        loop {
+            let start = cpu.pc;
+            let mut body: Vec<(u64, Instr, u64)> = Vec::new();
+            let mut count: u32 = 0;
+            let term = loop {
+                let pc = cpu.pc;
+                let slot = *pre.slot(pc)?;
+                let len = u64::from(slot.length);
+                if len == 0 {
+                    return None; // mid-instruction sentinel
+                }
+                let delta = if slot.length == 8 { 2 } else { 1 };
+                if is_terminator(&slot.instr) {
+                    if !step_n(cpu, mem, delta) {
+                        return None; // trapped stepping the terminator
+                    }
+                    count += delta;
+                    break build_term(slot.instr, pc, len, cpu.pc)?;
+                }
+                if !body_supported(&slot.instr) {
+                    return None;
+                }
+                body.push((pc, slot.instr, len));
+                count += delta;
+                if !step_n(cpu, mem, delta) {
+                    return None; // trapped in body (e.g. real fault)
+                }
+                if body.len() > 8192 {
+                    return None;
+                }
+            };
+            let succ = term.recorded_succ();
+            blocks.push(TraceBlock { start_pc: start, body, instr_count: count, term });
+            if succ == head {
+                let tr = RecordedTrace { head_pc: head, blocks };
+                let cb = compile_trace(&tr)?;
+                let mut exec = ExecMem::alloc(cb.bytes.len()).ok()?;
+                exec.write(&cb.bytes);
+                exec.finalize();
+                let fnptr = exec.as_ptr() as usize;
+                return Some(Installed { fnptr, _mem: exec });
+            }
+            if blocks.len() >= max_blocks {
+                return None;
+            }
         }
     }
 }
