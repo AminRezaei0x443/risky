@@ -85,7 +85,33 @@ bails on the load/store blocks that dominate there).
 
 ## libriscv
 
-<!--LIBRISCV-->
+Attempted, and it is the honest negative of this benchmark. libriscv's
+binary-translation mode **did** translate the 24 MB static CPython binary
+— but the AOT cost is brutal and the result doesn't run:
+
+| Phase | Result |
+| --- | ---: |
+| Binary translation (emit C → host GCC → `dlopen`) | **654 s** (~10.9 min), GCC peaking ~4.8 GB RSS |
+| Run | **faulted** after 166 k instructions — `Machine exception` |
+
+So the translated CPython faults almost immediately: 166 k retired
+instructions is *before* the interpreter even finishes early startup
+(risky reaches a clean exit at ~74 M — ~450× further in). The
+translation itself is the wall: ~11 minutes and ~5 GB of host RAM to
+compile one program, versus risky's JIT which compiles hot blocks
+lazily in-process and runs the whole thing start-to-finish. This
+matches the `real-runtimes-showdown.md` finding that libriscv's AOT cost
+explodes with binary size — at 24 MB it is simply impractical, and here
+it doesn't even reach a working interpreter. We did not chase the
+machine-exception root cause (missing syscall / layout assumption in the
+libriscv C wrapper): the translation cost alone rules it out for this
+workload, and risky runs the same binary to completion on all three
+engines.
+
+Interp-only libriscv (no `binary-translation`) would avoid the compile
+wall but run far slower per instruction; on the smaller MicroPython/
+QuickJS binaries it trailed risky's JIT (see the showdown), and it is not
+a meaningful CPython data point given the fault above.
 
 ## Reproduce
 
