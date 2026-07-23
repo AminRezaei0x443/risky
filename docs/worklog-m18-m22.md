@@ -271,3 +271,39 @@ Tests the M24 diagnosis that the per-block Cranelift tier's loss was
   the next rung: a whole-function / hot-trace Cranelift tier, not the
   per-block blanket.
 - Report `docs/bench/m24-cranelift-aot.md`; raw data under `docs/bench/data/`.
+
+## M24.4 — Cranelift pushed: linked exits + guest memory + AOT on real work — 2026-07-23
+
+Goal: push the Cranelift tier with every technique that could help, measured
+on real workloads (real CPython + real computations, no toys). Built and
+validated three things:
+- **Linked exits** (`x86_64::wrap_linked_body`): Cranelift blocks return an
+  exit index and route through risky's budget-checked linked-exit shell, so
+  hot blocks tail-chain instead of round-tripping the dispatch loop.
+- **Guest memory** (`cranelift_backend::compile_direct_cranelift`): a direct
+  Instr→CLIF path with inline ContigArena fast-window load/store checks; a
+  miss flushes *precise* mid-block state (dirty regs, pc, partial instret) and
+  bails to the interpreter (exit 2 → STOP_UNSUPPORTED). Lifts CPython clif
+  coverage 45%→92%.
+- **Size gate** `RISKY_CLIF_MIN_INSTRS` (default 8).
+- **Correctness:** full workspace suite incl. differential + upstream RISC-V
+  conformance ×3 engines passes with clif forced on **every** block
+  (`=1`): **151 tests, 0 failures**.
+- **AOT lab extended** to real multi-function C binaries: segment loading +
+  `jal`/`jalr` PC-dispatch (`br_table` over leaders). Workloads `hash` (FNV-1a
+  over 256 KiB, `noinline` call) and `matmul` (128³ integer).
+
+Measured verdict (real workloads):
+- **CPython: per-block Cranelift does NOT beat the stack-slot JIT** — best
+  0.96× (min=32), worse below; coverage↑ ⇒ throughput↓. CPython is tiny-block
+  + indirect-dispatch, so per-block boundary reload/spill dominates. Honest,
+  decisive.
+- **Linked exits DO win where structurally possible:** self-looping chunky
+  block `mix` → **1.80×** (1899 vs 1058 MIPS) under the runtime JIT.
+- **Whole-program AOT wins on real compute: 1.6–4.4×** (hash 3.2×, matmul
+  1.6×, mix 4.3×, memsum 4.4×) — all verified vs risky's engines (identical a0).
+- Synthesis: Cranelift's benefit scales with compilation-unit width. Per
+  block → parity/loss on CPython. Whole program → up to 4.4×. The CPython
+  path forward is a whole-function/trace tier (tracing JIT), for which the
+  machinery (link-capable blocks, guest memory, whole-program translator) now
+  exists. Report `docs/bench/m24-cranelift-pushed.md`.

@@ -1062,6 +1062,66 @@ fn finish_link_sites(e: &mut Emit, pending: Vec<PendingLinkSite>) -> Vec<LinkSit
         .collect()
 }
 
+/// M24.3: wrap a self-contained Cranelift-compiled block body in the
+/// standard linked-exit shell, so Cranelift blocks participate in
+/// block-linking exactly like native ones.
+///
+/// The body is `extern "C" fn(*mut Cpu64, *mut M) -> u64` returning the
+/// exit index (0 = jump target / branch fall-through, 1 = branch taken).
+/// It has already flushed live-out registers, bumped `instret`, and
+/// stored the next pc — the wrapper only routes the exit through the
+/// budget-checked, pool-patched linked jump. Layout: [wrapper + pool]
+/// [aligned body], with a position-independent `call rel32` between them,
+/// so the whole block installs into ExecMem like any other.
+#[cfg(feature = "cranelift")]
+pub(crate) fn wrap_linked_body(
+    start_pc: u64,
+    end_pc: u64,
+    instr_count: u32,
+    body: &[u8],
+    exits: &[u64],
+    bail: bool,
+) -> CompiledBlock {
+    let mut e = Emit::new();
+    let mut pending = Vec::new();
+    emit_prologue(&mut e);
+    let call_imm = e.call_rel32();
+    // The body clobbers caller-saved rdi/rsi; the linked exits need them.
+    restore_args(&mut e);
+    // Body returned 2 → a memory fast-window miss. The body already flushed
+    // precise state (dirty regs, pc, partial instret), so hand control back
+    // to the interpreter for one step (STOP_UNSUPPORTED) — no linked exit.
+    if bail {
+        e.cmp_ri32(Reg64::Rax, 2);
+        let not_bail = e.jcc_rel32(XCond::Ne);
+        emit_return(&mut e, STOP_UNSUPPORTED);
+        let after = e.len();
+        e.patch_rel32(not_bail, after);
+    }
+    if exits.len() == 2 {
+        e.test_rr64(Reg64::Rax, Reg64::Rax);
+        let to_taken = e.jcc_rel32(XCond::Ne);
+        emit_linked_exit(&mut e, &mut pending, exits[0]);
+        let taken_label = e.len();
+        e.patch_rel32(to_taken, taken_label);
+        emit_linked_exit(&mut e, &mut pending, exits[1]);
+    } else {
+        emit_linked_exit(&mut e, &mut pending, exits[0]);
+    }
+    let link_sites = finish_link_sites(&mut e, pending);
+    e.align_to(16);
+    let body_off = e.len();
+    e.raw_bytes(body);
+    e.patch_rel32(call_imm, body_off);
+    CompiledBlock {
+        start_pc,
+        end_pc,
+        bytes: e.into_bytes(),
+        instr_count,
+        link_sites,
+    }
+}
+
 // ---- M11.4 IR backend
 //
 // The AArch64 backend uses a real host-register allocator for IR. x86_64
@@ -1143,21 +1203,28 @@ fn try_compile_via_ir(
         .iter()
         .map(|(instr, pc, length)| (*pc, *instr, *length))
         .collect();
-    let mut block = lower::lower_to_ir(start_pc, end_pc, &body, term_spec, instr_count)?;
-    crate::cse::run(&mut block);
-    crate::dce::run(&mut block);
-    // M24: with the `cranelift` feature, try the optimizing tier first.
-    // It covers ALU/M-ext blocks; memory-op / indirect blocks bail and
-    // fall through to the shipped stack-slot backend. Counters record
-    // coverage so a CPython run can report how often cranelift fires.
+
+    // M24.3: route big-enough blocks through the direct Cranelift path,
+    // which — unlike `lower_to_ir` below — handles guest loads/stores (via
+    // ContigArena fast-window checks) as well as the full RV64IM ALU set.
+    // This is tried BEFORE lowering, since `lower_to_ir` bails outright on
+    // memory / M-ext blocks (so the IR path never sees CPython's hot core).
+    // Only blocks big enough to amortize the wrapper call + boundary
+    // reload/spill route through (see `cranelift_backend::min_instrs`).
     #[cfg(feature = "cranelift")]
-    {
+    if instr_count >= crate::cranelift_backend::min_instrs() {
         crate::cranelift_backend::note_block();
-        if let Some(cb) = crate::cranelift_backend::compile_ir_cranelift(&block) {
+        if let Some(cb) = crate::cranelift_backend::compile_direct_cranelift(
+            start_pc, end_pc, &body, &term_spec, instr_count,
+        ) {
             crate::cranelift_backend::note_hit();
             return Some(cb);
         }
     }
+
+    let mut block = lower::lower_to_ir(start_pc, end_pc, &body, term_spec, instr_count)?;
+    crate::cse::run(&mut block);
+    crate::dce::run(&mut block);
     compile_ir_for(&block, backend)
 }
 
@@ -1613,6 +1680,28 @@ impl Emit {
     /// Emit `ret`.
     pub fn ret(&mut self) {
         self.bytes.push(0xc3);
+    }
+
+    /// Emit `call rel32` with a placeholder displacement; returns the
+    /// offset of the imm32 for later `patch_rel32`.
+    #[cfg(feature = "cranelift")]
+    pub fn call_rel32(&mut self) -> usize {
+        self.bytes.push(0xe8);
+        let off = self.bytes.len();
+        self.bytes.extend_from_slice(&[0; 4]);
+        off
+    }
+
+    /// Append raw pre-encoded machine code (a Cranelift-compiled body).
+    #[cfg(feature = "cranelift")]
+    pub fn raw_bytes(&mut self, b: &[u8]) {
+        self.bytes.extend_from_slice(b);
+    }
+
+    /// `cmp dst, imm32` (64-bit).
+    #[cfg(feature = "cranelift")]
+    fn cmp_ri32(&mut self, dst: Reg64, imm: i32) {
+        self.binop_ri32(7, true, dst, imm);
     }
 
     /// Emit `mov dst, imm64`.

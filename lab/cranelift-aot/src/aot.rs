@@ -23,7 +23,9 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{types, AbiParam, Block as ClifBlock, InstBuilder, MemFlags, Value};
+use cranelift_codegen::ir::{
+    types, AbiParam, Block as ClifBlock, BlockCall, InstBuilder, JumpTableData, MemFlags, Value,
+};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{isa, Context};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -104,6 +106,7 @@ enum Term {
     Fallthrough { next: u64 },
     Branch { cc: IntCC, rs1: u8, rs2: u8, taken: u64, fall: u64 },
     Jump { target: u64, link_reg: u8, link_pc: u64 },
+    Indirect { rs1: u8, imm: i64, link_reg: u8, link_pc: u64 },
     Ecall,
 }
 
@@ -126,7 +129,9 @@ fn branch_cc(i: &Instr) -> Option<IntCC> {
 }
 
 /// Successors of a terminator instruction at `pc` (len = its byte length),
-/// or `None` if `i` is not a terminator.
+/// or `None` if `i` is not a terminator. A call (`jal`/`jalr` with a link
+/// register) also makes its return site — the fall-through — a leader,
+/// since control returns there via the callee's `ret`.
 fn term_successors(i: &Instr, pc: u64, len: u64) -> Option<Vec<u64>> {
     let next = pc + len;
     Some(match i {
@@ -136,7 +141,22 @@ fn term_successors(i: &Instr, pc: u64, len: u64) -> Option<Vec<u64>> {
         | Instr::Bge { imm, .. }
         | Instr::Bltu { imm, .. }
         | Instr::Bgeu { imm, .. } => vec![pc.wrapping_add(*imm as u64), next],
-        Instr::Jal { imm, .. } => vec![pc.wrapping_add(*imm as u64)],
+        Instr::Jal { rd, imm } => {
+            if *rd != 0 {
+                vec![pc.wrapping_add(*imm as u64), next] // call: target + return site
+            } else {
+                vec![pc.wrapping_add(*imm as u64)] // plain jump
+            }
+        }
+        // Indirect: target is dynamic (resolved at runtime via the dispatch
+        // table). A linked jalr (indirect call) still returns to `next`.
+        Instr::Jalr { rd, .. } => {
+            if *rd != 0 {
+                vec![next]
+            } else {
+                vec![]
+            }
+        }
         Instr::Ecall | Instr::Ebreak => vec![],
         _ => return None,
     })
@@ -195,6 +215,10 @@ fn discover(img: &Image) -> BTreeMap<u64, GBlock> {
                         link_reg: rd,
                         link_pc: pc + len,
                     };
+                }
+                Instr::Jalr { rd, rs1, imm } => {
+                    count += 1;
+                    break Term::Indirect { rs1, imm, link_reg: rd, link_pc: pc + len };
                 }
                 Instr::Ecall | Instr::Ebreak => {
                     count += 1;
@@ -349,6 +373,10 @@ impl Tr<'_> {
             Instr::Divu { rd, rs1, rs2 } => { let (a, c) = (self.rd(rs1), self.rd(rs2)); let v = self.safe_div(a, c, false); self.wr(rd, v); }
             Instr::Rem { rd, rs1, rs2 } => { let (a, c) = (self.rd(rs1), self.rd(rs2)); let v = self.safe_rem(a, c, true); self.wr(rd, v); }
             Instr::Remu { rd, rs1, rs2 } => { let (a, c) = (self.rd(rs1), self.rd(rs2)); let v = self.safe_rem(a, c, false); self.wr(rd, v); }
+            Instr::Divw { rd, rs1, rs2 } => { let (a, c) = (self.rd(rs1), self.rd(rs2)); let a32 = self.b.ins().ireduce(types::I32, a); let a = self.b.ins().sextend(types::I64, a32); let c32 = self.b.ins().ireduce(types::I32, c); let c = self.b.ins().sextend(types::I64, c32); let r = self.safe_div(a, c, true); let v = self.sext_w(r); self.wr(rd, v); }
+            Instr::Divuw { rd, rs1, rs2 } => { let (a, c) = (self.rd(rs1), self.rd(rs2)); let a32 = self.b.ins().ireduce(types::I32, a); let a = self.b.ins().uextend(types::I64, a32); let c32 = self.b.ins().ireduce(types::I32, c); let c = self.b.ins().uextend(types::I64, c32); let r = self.safe_div(a, c, false); let v = self.sext_w(r); self.wr(rd, v); }
+            Instr::Remw { rd, rs1, rs2 } => { let (a, c) = (self.rd(rs1), self.rd(rs2)); let a32 = self.b.ins().ireduce(types::I32, a); let a = self.b.ins().sextend(types::I64, a32); let c32 = self.b.ins().ireduce(types::I32, c); let c = self.b.ins().sextend(types::I64, c32); let r = self.safe_rem(a, c, true); let v = self.sext_w(r); self.wr(rd, v); }
+            Instr::Remuw { rd, rs1, rs2 } => { let (a, c) = (self.rd(rs1), self.rd(rs2)); let a32 = self.b.ins().ireduce(types::I32, a); let a = self.b.ins().uextend(types::I64, a32); let c32 = self.b.ins().ireduce(types::I32, c); let c = self.b.ins().uextend(types::I64, c32); let r = self.safe_rem(a, c, false); let v = self.sext_w(r); self.wr(rd, v); }
             Instr::Lb { rd, rs1, imm } => { let p = self.addr(rs1, imm); let x = self.b.ins().load(types::I8, MemFlags::trusted(), p, 0); let v = self.b.ins().sextend(types::I64, x); self.wr(rd, v); }
             Instr::Lbu { rd, rs1, imm } => { let p = self.addr(rs1, imm); let x = self.b.ins().load(types::I8, MemFlags::trusted(), p, 0); let v = self.b.ins().uextend(types::I64, x); self.wr(rd, v); }
             Instr::Lh { rd, rs1, imm } => { let p = self.addr(rs1, imm); let x = self.b.ins().load(types::I16, MemFlags::trusted(), p, 0); let v = self.b.ins().sextend(types::I64, x); self.wr(rd, v); }
@@ -383,17 +411,47 @@ fn build(ctx: &mut Context, fbctx: &mut FunctionBuilderContext, img: &Image, blo
         cb.insert(pc, b.create_block());
     }
 
-    // Declare variables: 32 xregs + instret + ram + regs pointers.
+    // Indirect-jump support (jalr/ret): a dispatch block resolves a runtime
+    // target PC through a jump table over every discovered block leader.
+    // Non-leader slots and out-of-range PCs fall to a trap block that
+    // flushes state and returns -1 (honest "untranslated target" failure).
+    let has_indirect = blocks.values().any(|k| matches!(k.term, Term::Indirect { .. }));
+    let min_pc = *blocks.keys().next().unwrap();
+    let max_pc = *blocks.keys().next_back().unwrap();
+    let nslots = ((max_pc - min_pc) >> 1) as usize + 1;
+    let (dispatch_blk, disp2_blk, trap_blk, jt) = if has_indirect {
+        let d = b.create_block();
+        let d2 = b.create_block();
+        let tr = b.create_block();
+        let trap_call = BlockCall::new(tr, &[], &mut b.func.dfg.value_lists);
+        let mut calls = Vec::with_capacity(nslots);
+        for i in 0..nslots {
+            let pc = min_pc + (i as u64) * 2;
+            calls.push(match cb.get(&pc) {
+                Some(&blk) => BlockCall::new(blk, &[], &mut b.func.dfg.value_lists),
+                None => trap_call,
+            });
+        }
+        let jt = b.func.create_jump_table(JumpTableData::new(trap_call, &calls));
+        (Some(d), Some(d2), Some(tr), Some(jt))
+    } else {
+        (None, None, None, None)
+    };
+
+    // Declare variables: 32 xregs + instret + ram + regs pointers + the
+    // indirect-dispatch target pc.
     let xr: [Variable; 32] = std::array::from_fn(|i| Variable::from_u32(i as u32));
     let instret = Variable::from_u32(32);
     let ram = Variable::from_u32(33);
     let regs = Variable::from_u32(34);
+    let disp_pc = Variable::from_u32(35);
     for v in xr.iter() {
         b.declare_var(*v, types::I64);
     }
     b.declare_var(instret, types::I64);
     b.declare_var(ram, ptr);
     b.declare_var(regs, ptr);
+    b.declare_var(disp_pc, types::I64);
 
     // Preamble: load initial registers from `regs`, zero instret, jump in.
     b.switch_to_block(entry);
@@ -438,6 +496,20 @@ fn build(ctx: &mut Context, fbctx: &mut FunctionBuilderContext, img: &Image, blo
                 }
                 t.b.ins().jump(cb[&target], &[]);
             }
+            Term::Indirect { rs1, imm, link_reg, link_pc } => {
+                // jalr: compute the target BEFORE writing the link register
+                // (rs1 may equal link_reg), clear bit 0 per the spec, then
+                // resolve through the dispatch table.
+                let base = t.rd(rs1);
+                let tgt = t.b.ins().iadd_imm(base, imm);
+                let tgt = t.b.ins().band_imm(tgt, -2);
+                if link_reg != 0 {
+                    let v = t.b.ins().iconst(types::I64, link_pc as i64);
+                    t.wr(link_reg, v);
+                }
+                t.b.def_var(disp_pc, tgt);
+                t.b.ins().jump(dispatch_blk.expect("indirect implies dispatch"), &[]);
+            }
             Term::Ecall => {
                 // Flush registers back to the `regs` array and return the
                 // retired count.
@@ -450,6 +522,38 @@ fn build(ctx: &mut Context, fbctx: &mut FunctionBuilderContext, img: &Image, blo
                 t.b.ins().return_(&[ret]);
             }
         }
+    }
+
+    // Emit the dispatch machinery: bounds-check the target in 64-bit space
+    // (so the 32-bit table index can't alias after truncation), then
+    // br_table into the leader's block; unknown targets flush and return -1.
+    if let (Some(d), Some(d2), Some(tr), Some(jt)) = (dispatch_blk, disp2_blk, trap_blk, jt) {
+        t.b.switch_to_block(d);
+        let pcv = t.b.use_var(disp_pc);
+        let off = t.b.ins().iadd_imm(pcv, -(min_pc as i64));
+        let idx = t.b.ins().ushr_imm(off, 1);
+        let inb = t.b.ins().icmp_imm(IntCC::UnsignedLessThan, idx, nslots as i64);
+        t.b.ins().brif(inb, d2, &[], tr, &[]);
+
+        t.b.switch_to_block(d2);
+        let idx32 = t.b.ins().ireduce(types::I32, idx);
+        t.b.ins().br_table(idx32, jt);
+
+        t.b.switch_to_block(tr);
+        let regs_ptr = t.b.use_var(t.regs);
+        for r in 1..32u8 {
+            let v = t.b.use_var(t.xr[r as usize]);
+            t.b.ins().store(MemFlags::trusted(), v, regs_ptr, i32::from(r) * 8);
+        }
+        // Faulting pc goes in the x0 slot for diagnostics.
+        let pv = t.b.use_var(disp_pc);
+        t.b.ins().store(MemFlags::trusted(), pv, regs_ptr, 0);
+        let m1 = t.b.ins().iconst(types::I64, -1);
+        t.b.ins().return_(&[m1]);
+
+        t.b.seal_block(d);
+        t.b.seal_block(d2);
+        t.b.seal_block(tr);
     }
 
     t.b.seal_block(entry);
@@ -469,9 +573,15 @@ fn host_isa() -> isa::OwnedTargetIsa {
     isa::lookup(Triple::host()).unwrap().finish(settings::Flags::new(flags)).unwrap()
 }
 
-/// Run the compiled function; returns (retired, final a0, wall_ms).
-fn run(f: extern "C" fn(*mut i64, *mut u8) -> i64) -> (i64, i64, f64) {
+/// Run the compiled function; returns (retired, final a0, wall_ms). Guest
+/// memory is a flat buffer with loadable segments copied in at their vaddrs
+/// (so .rodata/.data/.bss work), and the stack pointer near the top.
+fn run(f: extern "C" fn(*mut i64, *mut u8) -> i64, img: &Image) -> (i64, i64, f64) {
     let mut ram = vec![0u8; RAM_SIZE];
+    for (base, data) in &img.segs {
+        let b = *base as usize;
+        ram[b..b + data.len()].copy_from_slice(data);
+    }
     let mut regs = [0i64; 32];
     regs[2] = (RAM_SIZE as i64) - 64; // sp near top of RAM, 16-aligned-ish
     let t0 = Instant::now();
@@ -501,7 +611,7 @@ fn run_jit(img: &Image, blocks: &BTreeMap<u64, GBlock>) {
     let code_len = ctx_code_len(&module, id); // best-effort; see note
 
     let f: extern "C" fn(*mut i64, *mut u8) -> i64 = unsafe { std::mem::transmute(code) };
-    let (retired, a0, wall) = run(f);
+    let (retired, a0, wall) = run(f, img);
     let mips = (retired as f64 / (wall / 1e3)) / 1e6;
     println!(
         "RESULT backend=jit blocks={} compile_ms={:.2} code_bytes={} run_ms={:.1} retired={} mips={:.1} a0={}",
@@ -555,7 +665,7 @@ fn run_object(img: &Image, blocks: &BTreeMap<u64, GBlock>) {
         let f: libloading::Symbol<extern "C" fn(*mut i64, *mut u8) -> i64> =
             lib.get(b"guest_main").unwrap();
         let raw: extern "C" fn(*mut i64, *mut u8) -> i64 = *f;
-        run(raw)
+        run(raw, img)
     };
     let mips = (retired as f64 / (wall / 1e3)) / 1e6;
     println!(

@@ -23,3 +23,8 @@ lab/cranelift-aot/target/
 lab/cranelift-aot/kernels/*.elf
 lab/cranelift-aot/docs-data.txt
 lab/cranelift-aot/bench.err
+target-clif/
+target-plain/
+lab/cranelift-aot/workloads/*.elf
+lab/cranelift-aot/workloads-data.txt
+lab/cranelift-aot/target-runtime-clif/
