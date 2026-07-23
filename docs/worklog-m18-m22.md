@@ -242,3 +242,32 @@ Unpushed per the standing CI-later instruction.
   denied. The M22 baseline was rerun too: Kani verified all 6 harnesses
   (0/60 checks failed), and TLC rechecked both scheduler models with no
   errors (77-state safety graph; round-robin temporal property holds).
+
+## M24.3 — Cranelift AOT (whole-program) experiment — 2026-07-23
+
+Tests the M24 diagnosis that the per-block Cranelift tier's loss was
+*integration*, not codegen, by going to the opposite extreme.
+
+- `lab/cranelift-aot/` (excluded from workspace): a whole-program static
+  translator that reuses risky's own RVC-aware decoder, recovers the CFG,
+  and emits the ENTIRE guest as ONE Cranelift function with all 32 xregs as
+  SSA `Variable`s — so the register allocator keeps guest regs in host regs
+  across the whole loop. Two backends: `cranelift-jit` (in-process) and
+  `cranelift-object` (emit `.o` → `cc -shared` → `dlopen`).
+- Two freestanding RV64 kernels: `mix` (register-only multiply/xorshift
+  recurrence, 1.2 B instrs) and `memsum` (load-bound, 1.02 B instrs). Both
+  fully translatable. Correctness: risky ref/fast/jit and both AOT backends
+  produce the identical final `a0` on each.
+- **Result: whole-program Cranelift AOT is ~4.3–4.4× faster than risky's
+  per-block JIT** (mix 4531 vs 1045 MIPS; memsum 7574 vs 1730) — and that's
+  against risky's JIT at its best (tiny fully-linked hot loops, far above its
+  ~324 MIPS on CPython). Compile cost is negligible at this scale (<1 ms
+  codegen, ~1.3 KB object, 9 ms link). **The earlier per-block loss was
+  integration, not codegen — confirmed.**
+- Honest scope: static control flow only, trusted flat memory, no FP/atomics/
+  syscalls beyond exit, tiny binaries. This is a codegen *ceiling* on
+  translatable compute, NOT a deployable CPython AOT (that needs the full
+  sandboxed binary-translator libriscv already is). The empirical case for
+  the next rung: a whole-function / hot-trace Cranelift tier, not the
+  per-block blanket.
+- Report `docs/bench/m24-cranelift-aot.md`; raw data under `docs/bench/data/`.

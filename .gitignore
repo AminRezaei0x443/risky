@@ -19,3 +19,7 @@ fuzz/coverage/
 elfs/cpython/python-rv64
 tools/tla2tools.jar
 elfs/cpython/.src/
+lab/cranelift-aot/target/
+lab/cranelift-aot/kernels/*.elf
+lab/cranelift-aot/docs-data.txt
+lab/cranelift-aot/bench.err
