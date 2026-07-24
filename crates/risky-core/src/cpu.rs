@@ -48,6 +48,11 @@ pub struct Cpu64 {
     /// PC and updates the bucket. Each entry is 16 bytes; the table
     /// is small enough (1 KiB) to fit in L1 alongside the xreg file.
     pub ibc: [crate::cpu::IbcEntry; crate::cpu::IBC_SIZE],
+    /// Register-resident JIT indirect-branch cache. This mirrors [`Self::ibc`]
+    /// but stores the target block's linked-entry ABI rather than its
+    /// canonical SysV entry. Keeping the tables separate lets canonical and
+    /// resident callers cache the same guest PC without ABI aliasing.
+    pub resident_ibc: [crate::cpu::IbcEntry; crate::cpu::IBC_SIZE],
     /// Opt-in diagnostic counter: inline JALR-cache hits. Generated code
     /// updates this only when `RISKY_JIT_IBC_STATS` was set at compile time,
     /// so production blocks pay no instrumentation cost.
@@ -126,6 +131,7 @@ impl Cpu64 {
             pending_trap: None,
             jit_link_budget: 0,
             ibc: [IbcEntry::default(); IBC_SIZE],
+            resident_ibc: [IbcEntry::default(); IBC_SIZE],
             jit_ibc_hits: 0,
             jit_ibc_misses: 0,
             jit_ibc_budget_exits: 0,

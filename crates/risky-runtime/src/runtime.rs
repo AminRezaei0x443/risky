@@ -502,6 +502,11 @@ struct JitLocalEntry {
     /// "C" fn(*mut Cpu64, *mut M) -> u64` at dispatch time — the
     /// calling convention is identical across backends.
     fn_ptr: usize,
+    /// Native linked entry. On x86_64 this may skip the resident-register
+    /// prologue; on AArch64 it equals `fn_ptr`.
+    linked_fn_ptr: usize,
+    /// Whether `linked_fn_ptr` requires an active resident-register frame.
+    resident_abi: bool,
     /// Holds the shared JitEntry alive so `fn_ptr` stays valid.
     #[allow(dead_code)]
     keepalive: Arc<crate::jit::JitEntry>,
@@ -1311,8 +1316,16 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
     /// the per-Runtime mirror (one HashMap lookup, no Arc deref).
     /// Cold path: shared `jit_cache` (RwLock + compile + Arc insert).
     fn dispatch_jit(&mut self, pre: &Predecoded, pc: u64) -> Option<u64> {
-        let (fn_ptr, hit) = match self.jit_local.entry(pc) {
-            std::collections::hash_map::Entry::Occupied(e) => (e.into_mut().as_ref()?.fn_ptr, true),
+        let (fn_ptr, linked_fn_ptr, resident_abi, hit) = match self.jit_local.entry(pc) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                let local = e.into_mut().as_ref()?;
+                (
+                    local.fn_ptr,
+                    local.linked_fn_ptr,
+                    local.resident_abi,
+                    true,
+                )
+            }
             std::collections::hash_map::Entry::Vacant(slot) => {
                 let local = self
                     .jit_cache
@@ -1324,9 +1337,17 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
                     )
                     .map(|arc| JitLocalEntry {
                         fn_ptr: arc.entry,
+                        linked_fn_ptr: arc.linked_entry,
+                        resident_abi: arc.resident_abi,
                         keepalive: arc,
                     });
-                (slot.insert(local).as_ref()?.fn_ptr, false)
+                let local = slot.insert(local).as_ref()?;
+                (
+                    local.fn_ptr,
+                    local.linked_fn_ptr,
+                    local.resident_abi,
+                    false,
+                )
             }
         };
         if let Some(t) = &self.cfg.tracer {
@@ -1340,6 +1361,14 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
         self.cpu.ibc[bucket] = risky_core::cpu::IbcEntry {
             target_pc: pc,
             entry: fn_ptr as u64,
+        };
+        self.cpu.resident_ibc[bucket] = if resident_abi {
+            risky_core::cpu::IbcEntry {
+                target_pc: pc,
+                entry: linked_fn_ptr as u64,
+            }
+        } else {
+            risky_core::cpu::IbcEntry::default()
         };
         // Reset the block-linking budget so the linked-block chain
         // can run up to JIT_LINK_BUDGET tail-calls before falling
@@ -1422,8 +1451,16 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
     }
 
     fn dispatch_jit_sparse(&mut self, pre: &Predecoded, pc: u64) -> Option<u64> {
-        let (fn_ptr, hit) = match self.jit_local.entry(pc) {
-            std::collections::hash_map::Entry::Occupied(e) => (e.into_mut().as_ref()?.fn_ptr, true),
+        let (fn_ptr, linked_fn_ptr, resident_abi, hit) = match self.jit_local.entry(pc) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                let local = e.into_mut().as_ref()?;
+                (
+                    local.fn_ptr,
+                    local.linked_fn_ptr,
+                    local.resident_abi,
+                    true,
+                )
+            }
             std::collections::hash_map::Entry::Vacant(slot) => {
                 let local = self
                     .jit_cache
@@ -1435,9 +1472,17 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
                     )
                     .map(|arc| JitLocalEntry {
                         fn_ptr: arc.entry,
+                        linked_fn_ptr: arc.linked_entry,
+                        resident_abi: arc.resident_abi,
                         keepalive: arc,
                     });
-                (slot.insert(local).as_ref()?.fn_ptr, false)
+                let local = slot.insert(local).as_ref()?;
+                (
+                    local.fn_ptr,
+                    local.linked_fn_ptr,
+                    local.resident_abi,
+                    false,
+                )
             }
         };
         if let Some(t) = &self.cfg.tracer {
@@ -1447,6 +1492,14 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
         self.cpu.ibc[bucket] = risky_core::cpu::IbcEntry {
             target_pc: pc,
             entry: fn_ptr as u64,
+        };
+        self.cpu.resident_ibc[bucket] = if resident_abi {
+            risky_core::cpu::IbcEntry {
+                target_pc: pc,
+                entry: linked_fn_ptr as u64,
+            }
+        } else {
+            risky_core::cpu::IbcEntry::default()
         };
         self.cpu.jit_link_budget = risky_core::JIT_LINK_BUDGET;
         // SAFETY: `fn_ptr` was emitted by compile_block_for(.., SparsePages);

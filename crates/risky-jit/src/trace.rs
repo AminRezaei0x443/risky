@@ -529,6 +529,7 @@ pub fn compile_trace(tr: &RecordedTrace) -> Option<CompiledBlock> {
         bytes: compiled.code_buffer().to_vec(),
         instr_count: 0, // the trace maintains cpu.instret itself
         link_sites: Vec::new(),
+        linked_entry_offset: None,
     })
 }
 

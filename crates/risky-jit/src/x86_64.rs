@@ -59,12 +59,27 @@ pub struct CompiledBlock {
     pub instr_count: u32,
     /// Patchable direct-link exits.
     pub link_sites: Vec<LinkSite>,
+    /// Byte offset of the register-resident linked-entry ABI. `None` means
+    /// linked callers must use the canonical SysV entry at offset zero.
+    pub linked_entry_offset: Option<usize>,
 }
 
 const MAX_BLOCK_INSTS: u32 = 256;
+// Canonical per-block frame used by the stack-slot IR / Cranelift wrappers.
 const FRAME_SIZE: i32 = 24;
 const FRAME_CPU: i32 = 0;
 const FRAME_MEM: i32 = 8;
+// Direct-emitter blocks share this frame across native linked edges. Six
+// callee-saved host registers hold the hottest statically-observed CPython
+// guest registers; the original SysV values live in the frame until the
+// chain returns to Rust.
+const RESIDENT_FRAME_SIZE: i32 = 72;
+const SAVED_RBX: i32 = 16;
+const SAVED_RBP: i32 = 24;
+const SAVED_R12: i32 = 32;
+const SAVED_R13: i32 = 40;
+const SAVED_R14: i32 = 48;
+const SAVED_R15: i32 = 56;
 
 #[inline]
 fn xreg_off(i: u8) -> i32 {
@@ -92,6 +107,11 @@ fn ibc_base_off() -> i32 {
 }
 
 #[inline]
+fn resident_ibc_base_off() -> i32 {
+    core::mem::offset_of!(Cpu64, resident_ibc) as i32
+}
+
+#[inline]
 fn jit_ibc_hits_off() -> i32 {
     core::mem::offset_of!(Cpu64, jit_ibc_hits) as i32
 }
@@ -110,6 +130,21 @@ fn jit_ibc_budget_exits_off() -> i32 {
 fn ibc_stats_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("RISKY_JIT_IBC_STATS").is_some())
+}
+
+fn resident_min_instrs() -> u32 {
+    static MIN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("RISKY_RESIDENT_MIN_INSTRS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            // Unit tests exercise the alternate ABI directly. Production
+            // keeps it off until a workload benefits from mixed-boundary
+            // residency; M26.2 found regressions on CPython, MicroPython,
+            // and QuickJS at every practical threshold.
+            .unwrap_or(if cfg!(test) { 8 } else { u32::MAX })
+            .max(1)
+    })
 }
 
 #[inline]
@@ -196,8 +231,14 @@ pub fn compile_block_for(
         }
     }
 
-    let mut e = Emit::new();
-    emit_prologue(&mut e);
+    let resident = retired >= resident_min_instrs();
+    let mut e = Emit::with_resident(resident);
+    if resident {
+        emit_prologue(&mut e);
+    } else {
+        emit_canonical_prologue(&mut e);
+    }
+    let linked_entry_offset = resident.then(|| e.len());
     let mut link_sites = Vec::new();
     let mut cur_retired = 0u32;
     for (instr, op_pc, length) in &ops {
@@ -228,13 +269,14 @@ pub fn compile_block_for(
         }
     }
 
-    let final_link_sites = finish_link_sites(&mut e, link_sites);
+    let final_link_sites = finish_link_sites(&mut e, link_sites, resident);
     Some(CompiledBlock {
         start_pc,
         end_pc: pc,
         bytes: e.into_bytes(),
         instr_count: retired,
         link_sites: final_link_sites,
+        linked_entry_offset,
     })
 }
 
@@ -999,12 +1041,36 @@ fn emit_set_pc_imm(e: &mut Emit, pc: u64) {
 }
 
 fn emit_prologue(e: &mut Emit) {
+    e.sub_rsp_imm8(RESIDENT_FRAME_SIZE as u8);
+    e.mov_mr64(Reg64::Rsp, FRAME_CPU, Reg64::Rdi);
+    e.mov_mr64(Reg64::Rsp, FRAME_MEM, Reg64::Rsi);
+    e.mov_mr64(Reg64::Rsp, SAVED_RBX, Reg64::Rbx);
+    e.mov_mr64(Reg64::Rsp, SAVED_RBP, Reg64::Rbp);
+    e.mov_mr64(Reg64::Rsp, SAVED_R12, Reg64::R12);
+    e.mov_mr64(Reg64::Rsp, SAVED_R13, Reg64::R13);
+    e.mov_mr64(Reg64::Rsp, SAVED_R14, Reg64::R14);
+    e.mov_mr64(Reg64::Rsp, SAVED_R15, Reg64::R15);
+    reload_resident(e);
+}
+
+fn emit_epilogue(e: &mut Emit) {
+    spill_resident(e);
+    e.mov_rm64(Reg64::Rbx, Reg64::Rsp, SAVED_RBX);
+    e.mov_rm64(Reg64::Rbp, Reg64::Rsp, SAVED_RBP);
+    e.mov_rm64(Reg64::R12, Reg64::Rsp, SAVED_R12);
+    e.mov_rm64(Reg64::R13, Reg64::Rsp, SAVED_R13);
+    e.mov_rm64(Reg64::R14, Reg64::Rsp, SAVED_R14);
+    e.mov_rm64(Reg64::R15, Reg64::Rsp, SAVED_R15);
+    e.add_rsp_imm8(RESIDENT_FRAME_SIZE as u8);
+}
+
+fn emit_canonical_prologue(e: &mut Emit) {
     e.sub_rsp_imm8(FRAME_SIZE as u8);
     e.mov_mr64(Reg64::Rsp, FRAME_CPU, Reg64::Rdi);
     e.mov_mr64(Reg64::Rsp, FRAME_MEM, Reg64::Rsi);
 }
 
-fn emit_epilogue(e: &mut Emit) {
+fn emit_canonical_epilogue(e: &mut Emit) {
     e.add_rsp_imm8(FRAME_SIZE as u8);
 }
 
@@ -1018,8 +1084,18 @@ fn restore_args(e: &mut Emit) {
 }
 
 fn emit_call_abs(e: &mut Emit, target: usize) {
+    // Helpers observe and may update canonical Cpu64 state. Resident guest
+    // registers therefore cross helper calls through Cpu64, while the host's
+    // callee-saved convention protects the physical registers themselves.
+    if e.resident {
+        spill_resident(e);
+    }
     e.mov_ri64(Reg64::Rax, target as u64);
     e.call_rax();
+    if e.resident {
+        restore_args(e);
+        reload_resident(e);
+    }
 }
 
 fn emit_fault_check(e: &mut Emit, pc: u64, retired_before: u32) {
@@ -1041,11 +1117,49 @@ fn emit_bump_instret(e: &mut Emit, amount: u32) {
 
 fn emit_return(e: &mut Emit, code: u64) {
     e.mov_ri64(Reg64::Rax, code);
-    emit_epilogue(e);
+    if e.resident {
+        emit_epilogue(e);
+    } else {
+        emit_canonical_epilogue(e);
+    }
+    e.ret();
+}
+
+fn emit_canonical_return(e: &mut Emit, code: u64) {
+    e.mov_ri64(Reg64::Rax, code);
+    emit_canonical_epilogue(e);
     e.ret();
 }
 
 fn emit_linked_exit(e: &mut Emit, link_sites: &mut Vec<PendingLinkSite>, target_pc: u64) {
+    if !e.resident {
+        emit_canonical_linked_exit(e, link_sites, target_pc);
+        return;
+    }
+    e.mov_rm64(Reg64::Rax, Reg64::Rdi, jit_link_budget_off());
+    e.test_rr64(Reg64::Rax, Reg64::Rax);
+    let zero_before = e.jcc_rel32(XCond::E);
+    e.sub_ri32(Reg64::Rax, 1);
+    e.mov_mr64(Reg64::Rdi, jit_link_budget_off(), Reg64::Rax);
+    e.test_rr64(Reg64::Rax, Reg64::Rax);
+    let zero_after = e.jcc_rel32(XCond::E);
+    let disp_off = e.mov_rax_rip_disp32(0);
+    e.test_rr64(Reg64::Rax, Reg64::Rax);
+    let unresolved = e.jcc_rel32(XCond::E);
+    e.jmp_rax();
+    let runtime_exit = e.len();
+    e.patch_rel32(zero_before, runtime_exit);
+    e.patch_rel32(zero_after, runtime_exit);
+    e.patch_rel32(unresolved, runtime_exit);
+    emit_return(e, STOP_NEXT_BLOCK);
+    link_sites.push(PendingLinkSite { disp_off, target_pc });
+}
+
+fn emit_canonical_linked_exit(
+    e: &mut Emit,
+    link_sites: &mut Vec<PendingLinkSite>,
+    target_pc: u64,
+) {
     e.mov_rm64(Reg64::Rax, Reg64::Rdi, jit_link_budget_off());
     e.test_rr64(Reg64::Rax, Reg64::Rax);
     let zero_before = e.jcc_rel32(XCond::E);
@@ -1055,12 +1169,12 @@ fn emit_linked_exit(e: &mut Emit, link_sites: &mut Vec<PendingLinkSite>, target_
     let zero_after = e.jcc_rel32(XCond::E);
     let disp_off = e.mov_rax_rip_disp32(0);
     restore_args(e);
-    emit_epilogue(e);
+    emit_canonical_epilogue(e);
     e.jmp_rax();
     let runtime_exit = e.len();
     e.patch_rel32(zero_before, runtime_exit);
     e.patch_rel32(zero_after, runtime_exit);
-    emit_return(e, STOP_NEXT_BLOCK);
+    emit_canonical_return(e, STOP_NEXT_BLOCK);
     link_sites.push(PendingLinkSite { disp_off, target_pc });
 }
 
@@ -1089,7 +1203,6 @@ fn emit_jalr_ic(
     write_xreg_imm(e, rd, pc.wrapping_add(length));
     e.mov_mr64(Reg64::Rdi, pc_off(), Reg64::Rdx);
     emit_bump_instret(e, retired);
-
     // Preserve the existing x86 linking-budget semantics: no tail-call when
     // entering with zero, and the decrement that reaches zero is a safepoint.
     e.mov_rm64(Reg64::Rax, Reg64::Rdi, jit_link_budget_off());
@@ -1108,16 +1221,26 @@ fn emit_jalr_ic(
     e.shift_ri64(Reg64::Rcx, Shift::Shl, 4); // sizeof(IbcEntry) = 16
     e.add_rr64(Reg64::Rcx, Reg64::Rdi);
 
-    e.mov_rm64(Reg64::Rax, Reg64::Rcx, ibc_base_off());
+    let ibc_off = if e.resident {
+        resident_ibc_base_off()
+    } else {
+        ibc_base_off()
+    };
+    e.mov_rm64(Reg64::Rax, Reg64::Rcx, ibc_off);
     e.cmp_rr64(Reg64::Rax, Reg64::Rdx);
     let miss = e.jcc_rel32(XCond::Ne);
 
     if stats {
         e.add_m64_imm32(Reg64::Rdi, jit_ibc_hits_off(), 1);
     }
-    e.mov_rm64(Reg64::Rax, Reg64::Rcx, ibc_base_off() + 8);
-    restore_args(e);
-    emit_epilogue(e);
+    e.mov_rm64(Reg64::Rax, Reg64::Rcx, ibc_off + 8);
+    if !e.resident {
+        // Canonical cache entries use normal SysV block entries. Tear down
+        // this source block's canonical frame before the tail-call.
+        restore_args(e);
+        emit_canonical_epilogue(e);
+    }
+    // Resident entries keep the shared frame and host-register file alive.
     e.jmp_rax();
 
     let miss_label = e.len();
@@ -1136,13 +1259,21 @@ fn emit_jalr_ic(
     emit_return(e, STOP_NEXT_BLOCK);
 }
 
-fn finish_link_sites(e: &mut Emit, pending: Vec<PendingLinkSite>) -> Vec<LinkSite> {
+fn finish_link_sites(
+    e: &mut Emit,
+    pending: Vec<PendingLinkSite>,
+    resident_source: bool,
+) -> Vec<LinkSite> {
     e.align_to(8);
     pending
         .into_iter()
         .map(|site| {
             let pool_offset = e.len();
-            e.raw_u64(jit_exit_to_runtime as *const () as usize as u64);
+            e.raw_u64(if resident_source {
+                0
+            } else {
+                jit_exit_to_runtime as *const () as usize as u64
+            });
             let next_rip = site.disp_off + 4;
             let disp = pool_offset as i64 - next_rip as i64;
             e.patch_i32(site.disp_off, disp as i32);
@@ -1176,7 +1307,7 @@ pub(crate) fn wrap_linked_body(
 ) -> CompiledBlock {
     let mut e = Emit::new();
     let mut pending = Vec::new();
-    emit_prologue(&mut e);
+    emit_canonical_prologue(&mut e);
     let call_imm = e.call_rel32();
     // The body clobbers caller-saved rdi/rsi; the linked exits need them.
     restore_args(&mut e);
@@ -1186,21 +1317,21 @@ pub(crate) fn wrap_linked_body(
     if bail {
         e.cmp_ri32(Reg64::Rax, 2);
         let not_bail = e.jcc_rel32(XCond::Ne);
-        emit_return(&mut e, STOP_UNSUPPORTED);
+        emit_canonical_return(&mut e, STOP_UNSUPPORTED);
         let after = e.len();
         e.patch_rel32(not_bail, after);
     }
     if exits.len() == 2 {
         e.test_rr64(Reg64::Rax, Reg64::Rax);
         let to_taken = e.jcc_rel32(XCond::Ne);
-        emit_linked_exit(&mut e, &mut pending, exits[0]);
+        emit_canonical_linked_exit(&mut e, &mut pending, exits[0]);
         let taken_label = e.len();
         e.patch_rel32(to_taken, taken_label);
-        emit_linked_exit(&mut e, &mut pending, exits[1]);
+        emit_canonical_linked_exit(&mut e, &mut pending, exits[1]);
     } else {
-        emit_linked_exit(&mut e, &mut pending, exits[0]);
+        emit_canonical_linked_exit(&mut e, &mut pending, exits[0]);
     }
-    let link_sites = finish_link_sites(&mut e, pending);
+    let link_sites = finish_link_sites(&mut e, pending, false);
     e.align_to(16);
     let body_off = e.len();
     e.raw_bytes(body);
@@ -1211,6 +1342,7 @@ pub(crate) fn wrap_linked_body(
         bytes: e.into_bytes(),
         instr_count,
         link_sites,
+        linked_entry_offset: None,
     }
 }
 
@@ -1345,7 +1477,7 @@ pub fn compile_ir_for(block: &ir::Block, _backend: BackendKind) -> Option<Compil
 
     for &(xreg, value) in &block.live_out {
         load_ir_value(&mut e, value, Reg64::Rax);
-        store_xreg(&mut e, xreg, Reg64::Rax);
+        store_xreg_canonical(&mut e, xreg, Reg64::Rax);
     }
     emit_bump_instret(&mut e, block.instr_count);
 
@@ -1370,13 +1502,14 @@ pub fn compile_ir_for(block: &ir::Block, _backend: BackendKind) -> Option<Compil
         ir::Terminator::Indirect { .. } => return None,
     }
 
-    let final_link_sites = finish_link_sites(&mut e, link_sites);
+    let final_link_sites = finish_link_sites(&mut e, link_sites, false);
     Some(CompiledBlock {
         start_pc: block.start_pc,
         end_pc: block.end_pc,
         bytes: e.into_bytes(),
         instr_count: block.instr_count,
         link_sites: final_link_sites,
+        linked_entry_offset: None,
     })
 }
 
@@ -1457,7 +1590,7 @@ fn load_first(e: &mut Emit, a: ir::ValueId, prev: Option<ir::ValueId>) {
 fn emit_ir_op(e: &mut Emit, idx: usize, op: ir::IrOp, prev: Option<ir::ValueId>) -> Option<()> {
     use ir::IrOp;
     match op {
-        IrOp::ReadXreg(r) => load_xreg(e, Reg64::Rax, r),
+        IrOp::ReadXreg(r) => load_xreg_canonical(e, Reg64::Rax, r),
         IrOp::ConstI64(c) => e.mov_ri64(Reg64::Rax, c as u64),
 
         IrOp::Add(a, b) => emit_ir_bin(e, a, b, Alu::Add, false, prev),
@@ -1629,7 +1762,85 @@ struct PendingLinkSite {
     target_pc: u64,
 }
 
+/// Fixed register-resident ABI for direct-emitter chains. The chosen guest
+/// registers are the six most common non-zero operands in a static CPython
+/// 3.12 RV64 text scan that also fit x86_64's callee-saved register set.
+fn resident_host_reg(idx: u8) -> Option<Reg64> {
+    match idx {
+        2 => Some(Reg64::Rbx),  // sp
+        8 => Some(Reg64::Rbp),  // s0 / fp
+        10 => Some(Reg64::R12), // a0
+        11 => Some(Reg64::R13), // a1
+        14 => Some(Reg64::R14), // a4
+        15 => Some(Reg64::R15), // a5
+        _ => None,
+    }
+}
+
+fn spill_resident(e: &mut Emit) {
+    for (guest, host) in [
+        (2, Reg64::Rbx),
+        (8, Reg64::Rbp),
+        (10, Reg64::R12),
+        (11, Reg64::R13),
+        (14, Reg64::R14),
+        (15, Reg64::R15),
+    ] {
+        e.mov_mr64(Reg64::Rdi, xreg_off(guest), host);
+    }
+}
+
+fn reload_resident(e: &mut Emit) {
+    for (guest, host) in [
+        (2, Reg64::Rbx),
+        (8, Reg64::Rbp),
+        (10, Reg64::R12),
+        (11, Reg64::R13),
+        (14, Reg64::R14),
+        (15, Reg64::R15),
+    ] {
+        e.mov_rm64(host, Reg64::Rdi, xreg_off(guest));
+    }
+}
+
 fn load_xreg(e: &mut Emit, dst: Reg64, idx: u8) {
+    if idx == 0 {
+        e.xor_rr64(dst, dst);
+    } else if e.resident
+        && let Some(host) = resident_host_reg(idx)
+    {
+        if dst != host {
+            e.mov_rr64(dst, host);
+        }
+    } else {
+        e.mov_rm64(dst, Reg64::Rdi, xreg_off(idx));
+    }
+}
+
+fn store_xreg(e: &mut Emit, idx: u8, src: Reg64) {
+    if e.resident
+        && let Some(host) = resident_host_reg(idx)
+    {
+        if src != host {
+            e.mov_rr64(host, src);
+        }
+    } else if idx != 0 {
+        e.mov_mr64(Reg64::Rdi, xreg_off(idx), src);
+    }
+}
+
+fn write_xreg_imm(e: &mut Emit, idx: u8, value: u64) {
+    if e.resident
+        && let Some(host) = resident_host_reg(idx)
+    {
+        e.mov_ri64(host, value);
+    } else if idx != 0 {
+        e.mov_ri64(Reg64::Rax, value);
+        store_xreg(e, idx, Reg64::Rax);
+    }
+}
+
+fn load_xreg_canonical(e: &mut Emit, dst: Reg64, idx: u8) {
     if idx == 0 {
         e.xor_rr64(dst, dst);
     } else {
@@ -1637,16 +1848,9 @@ fn load_xreg(e: &mut Emit, dst: Reg64, idx: u8) {
     }
 }
 
-fn store_xreg(e: &mut Emit, idx: u8, src: Reg64) {
+fn store_xreg_canonical(e: &mut Emit, idx: u8, src: Reg64) {
     if idx != 0 {
         e.mov_mr64(Reg64::Rdi, xreg_off(idx), src);
-    }
-}
-
-fn write_xreg_imm(e: &mut Emit, idx: u8, value: u64) {
-    if idx != 0 {
-        e.mov_ri64(Reg64::Rax, value);
-        store_xreg(e, idx, Reg64::Rax);
     }
 }
 
@@ -1738,6 +1942,7 @@ impl XCond {
 #[derive(Clone, Debug, Default)]
 pub struct Emit {
     bytes: Vec<u8>,
+    resident: bool,
 }
 
 impl Emit {
@@ -1745,6 +1950,13 @@ impl Emit {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn with_resident(resident: bool) -> Self {
+        Self {
+            bytes: Vec::new(),
+            resident,
+        }
     }
 
     /// Borrow emitted bytes.
@@ -2223,13 +2435,37 @@ mod tests {
         const COLLIDING_PC: u64 = TARGET_PC + 128;
 
         let mut pre = Predecoded::new();
-        // jalr ra, 0(t0)
+        // Seven nops + jalr ra, 0(t0): long enough to select the resident ABI.
+        let source_words = [
+            0x0000_0013u32,
+            0x0000_0013,
+            0x0000_0013,
+            0x0000_0013,
+            0x0000_0013,
+            0x0000_0013,
+            0x0000_0013,
+            0x0002_80e7,
+        ];
+        let source_bytes: Vec<u8> = source_words
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
         pre.push_region(PredecodedRegion::from_bytes(
             SOURCE_PC,
-            &0x0002_80e7u32.to_le_bytes(),
+            &source_bytes,
         ));
-        // addi a0, x0, 42; ebreak
-        let target_words = [0x02a0_0513u32, 0x0010_0073u32];
+        // Seven nops + addi a0, x0, 42; ebreak.
+        let target_words = [
+            0x0000_0013u32,
+            0x0000_0013,
+            0x0000_0013,
+            0x0000_0013,
+            0x0000_0013,
+            0x0000_0013,
+            0x0000_0013,
+            0x02a0_0513,
+            0x0010_0073,
+        ];
         let target_bytes: Vec<u8> = target_words
             .iter()
             .flat_map(|word| word.to_le_bytes())
@@ -2238,6 +2474,9 @@ mod tests {
 
         let source = compile_block(&pre, SOURCE_PC).expect("compile JALR source");
         let target = compile_block(&pre, TARGET_PC).expect("compile target");
+        let target_linked_offset = target
+            .linked_entry_offset
+            .expect("direct target has resident entry");
         let mut source_mem = ExecMem::alloc(source.bytes.len()).unwrap();
         source_mem.write(&source.bytes);
         source_mem.finalize();
@@ -2252,15 +2491,16 @@ mod tests {
             *mut Cpu64,
             *mut risky_memory::ContigArena,
         ) -> u64 = unsafe { target_mem.as_fn() };
+        let target_linked_fn = target_fn as usize + target_linked_offset;
 
         let mut arena = risky_memory::ContigArena::new(0, 4096);
         let mut cpu = Cpu64::new();
         cpu.pc = SOURCE_PC;
         cpu.xregs[5] = TARGET_PC;
         cpu.jit_link_budget = 2;
-        cpu.ibc[ibc_bucket(TARGET_PC)] = IbcEntry {
+        cpu.resident_ibc[ibc_bucket(TARGET_PC)] = IbcEntry {
             target_pc: TARGET_PC,
-            entry: target_fn as usize as u64,
+            entry: target_linked_fn as u64,
         };
 
         // One native call executes both blocks: the JALR probe tail-calls
@@ -2269,10 +2509,10 @@ mod tests {
             source_fn(&raw mut cpu, &raw mut arena),
             STOP_UNSUPPORTED
         );
-        assert_eq!(cpu.xregs[1], SOURCE_PC + 4);
+        assert_eq!(cpu.xregs[1], SOURCE_PC + 32);
         assert_eq!(cpu.xregs[10], 42);
-        assert_eq!(cpu.pc, TARGET_PC + 4);
-        assert_eq!(cpu.instret, 2);
+        assert_eq!(cpu.pc, TARGET_PC + 32);
+        assert_eq!(cpu.instret, 16);
 
         // A tag collision must not jump to the wrong native block.
         assert_eq!(ibc_bucket(TARGET_PC), ibc_bucket(COLLIDING_PC));
@@ -2280,9 +2520,9 @@ mod tests {
         cpu.pc = SOURCE_PC;
         cpu.xregs[5] = TARGET_PC;
         cpu.jit_link_budget = 2;
-        cpu.ibc[ibc_bucket(TARGET_PC)] = IbcEntry {
+        cpu.resident_ibc[ibc_bucket(TARGET_PC)] = IbcEntry {
             target_pc: COLLIDING_PC,
-            entry: target_fn as usize as u64,
+            entry: target_linked_fn as u64,
         };
         assert_eq!(
             source_fn(&raw mut cpu, &raw mut arena),
@@ -2290,15 +2530,29 @@ mod tests {
         );
         assert_eq!(cpu.xregs[10], 0);
         assert_eq!(cpu.pc, TARGET_PC);
-        assert_eq!(cpu.instret, 1);
+        assert_eq!(cpu.instret, 8);
     }
 
     #[test]
     fn jalr_target_zero_is_not_a_false_hit_in_an_empty_cache() {
         let mut pre = Predecoded::new();
+        let source_words = [
+            0x0000_0013u32,
+            0x0000_0013,
+            0x0000_0013,
+            0x0000_0013,
+            0x0000_0013,
+            0x0000_0013,
+            0x0000_0013,
+            0x0002_80e7,
+        ];
+        let source_bytes: Vec<u8> = source_words
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
         pre.push_region(PredecodedRegion::from_bytes(
             0x1000,
-            &0x0002_80e7u32.to_le_bytes(), // jalr ra, 0(t0)
+            &source_bytes,
         ));
         let source = compile_block(&pre, 0x1000).expect("compile JALR source");
         let mut source_mem = ExecMem::alloc(source.bytes.len()).unwrap();
@@ -2319,7 +2573,7 @@ mod tests {
             STOP_NEXT_BLOCK
         );
         assert_eq!(cpu.pc, 0);
-        assert_eq!(cpu.instret, 1);
+        assert_eq!(cpu.instret, 8);
     }
 
     #[test]

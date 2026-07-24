@@ -562,6 +562,9 @@ pub struct CompiledBlock {
     /// (e.g. self-loop blocks, or normal blocks that ended via
     /// Unsupported/Stop rather than a direct branch).
     pub link_sites: Vec<LinkSite>,
+    /// AArch64 currently has one canonical entry; x86_64 uses this field for
+    /// its optional register-resident linked-entry ABI.
+    pub linked_entry_offset: Option<usize>,
 }
 
 /// Max RISC-V instructions per JIT block.
@@ -1078,6 +1081,7 @@ fn compile_normal(
         bytes: e.buf,
         instr_count: retired,
         link_sites: final_link_sites,
+        linked_entry_offset: None,
     })
 }
 
@@ -1501,6 +1505,7 @@ fn compile_self_loop(
         // recycles internally, and the bail/exit paths return to the
         // runtime via `ret` (not via a patchable br).
         link_sites: Vec::new(),
+        linked_entry_offset: None,
     }
 }
 
@@ -3901,6 +3906,7 @@ pub fn compile_ir_for(block: &ir::Block, backend: BackendKind) -> Option<Compile
         bytes: e.buf,
         instr_count: block.instr_count,
         link_sites: final_link_sites,
+        linked_entry_offset: None,
     })
 }
 

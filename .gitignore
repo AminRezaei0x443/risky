@@ -27,6 +27,7 @@ target-clif/
 target-plain/
 target-verify-plain/
 target-verify-clif/
+target-m26bench/
 lab/cranelift-aot/workloads/*.elf
 lab/cranelift-aot/workloads-data.txt
 lab/cranelift-aot/target-runtime-clif/

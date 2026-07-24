@@ -44,3 +44,24 @@ Base: verified Cranelift results at `c03ab3b`
   thousands of unrelated style changes into M26.1 would destroy reviewability.
   `git diff --check`, clippy `-D warnings`, rustdoc `-D warnings`, the full
   release suite, and the AArch64 cross-check are clean.
+
+## M26.2 — cross-block register-resident ABI (complete, experimental)
+
+- Added a dual-entry x86 ABI for direct-emitter blocks: canonical SysV entry
+  plus a linked entry that keeps six hot guest registers in callee-saved host
+  registers across compatible native edges.
+- Added helper-boundary spill/reload, exact runtime-exit restoration, mixed-ABI
+  direct-link validation, and OnDisk persistence of the linked-entry offset.
+- Found and fixed an ABI aliasing bug in the first design: one inline JALR
+  table cannot contain both canonical and resident entry pointers. `Cpu64`
+  now has independent canonical/resident tables.
+- Passed JALR unit tests, differential execution, JIT e2e, OnDisk reload,
+  real-runtime, and upstream ISA tests.
+- Ran a five-sample CPython threshold sweep plus five-sample MicroPython and
+  QuickJS matrices. No active threshold won: best CPython was -0.9%,
+  MicroPython -8.0%, QuickJS -1.9%.
+- Kept the implementation behind `RISKY_RESIDENT_MIN_INSTRS`; production
+  default is disabled. The honest result is that per-block residency chooses
+  the wrong boundary—helper and mixed-edge costs exceed saved register loads.
+  A future region compiler can reuse the ABI without those transitions.
+- Full report: `docs/bench/m26-register-resident-abi.md`.
