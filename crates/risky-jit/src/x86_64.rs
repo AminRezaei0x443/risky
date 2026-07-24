@@ -1212,7 +1212,9 @@ fn try_compile_via_ir(
     // Only blocks big enough to amortize the wrapper call + boundary
     // reload/spill route through (see `cranelift_backend::min_instrs`).
     #[cfg(feature = "cranelift")]
-    if instr_count >= crate::cranelift_backend::min_instrs() {
+    if backend == BackendKind::ContigArena
+        && instr_count >= crate::cranelift_backend::min_instrs()
+    {
         crate::cranelift_backend::note_block();
         if let Some(cb) = crate::cranelift_backend::compile_direct_cranelift(
             start_pc, end_pc, &body, &term_spec, instr_count,

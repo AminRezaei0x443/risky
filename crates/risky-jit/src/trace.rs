@@ -21,7 +21,8 @@
 //! - a loop back-edge and an iteration budget so limits/tohost stay
 //!   checkable.
 //!
-//! Entered via the block ABI `extern "C" fn(*mut Cpu64, *mut M) -> u64`;
+//! Entered via the trace ABI
+//! `extern "C" fn(*mut Cpu64, *mut M, iteration_budget: u64) -> u64`;
 //! the trace manages `cpu.instret` itself and returns a STOP code with
 //! `cpu.pc` at the resume point.
 
@@ -29,16 +30,173 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{types, AbiParam, Block as ClifBlock, InstBuilder, MemFlags, Value};
 use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cranelift_backend as cb;
 use crate::ir::Cond;
 use crate::x86_64::{CompiledBlock, STOP_NEXT_BLOCK, STOP_UNSUPPORTED};
 use risky_core::Instr;
 
-/// Iterations a trace runs before returning to the dispatch loop so it can
-/// re-check the instruction limit / tohost. Bounds limit overshoot the same
-/// way `JIT_LINK_BUDGET` bounds the linked-block chain.
-const TRACE_ITER_BUDGET: i64 = 1 << 16;
+/// Trace returned because a recorded conditional branch changed direction.
+pub const TRACE_EXIT_BRANCH: u64 = 3;
+/// Trace returned because a recorded indirect jump changed target.
+pub const TRACE_EXIT_INDIRECT: u64 = 4;
+
+static RECORD_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+static RECORD_FAILURES: AtomicU64 = AtomicU64::new(0);
+static INSTALLED: AtomicU64 = AtomicU64::new(0);
+static ENTRIES: AtomicU64 = AtomicU64::new(0);
+static BUDGET_EXITS: AtomicU64 = AtomicU64::new(0);
+static BRANCH_EXITS: AtomicU64 = AtomicU64::new(0);
+static INDIRECT_EXITS: AtomicU64 = AtomicU64::new(0);
+static MEMORY_EXITS: AtomicU64 = AtomicU64::new(0);
+static LOW_VALUE_EXITS: AtomicU64 = AtomicU64::new(0);
+static DEOPTIMIZED: AtomicU64 = AtomicU64::new(0);
+static RETIRED_IN_TRACES: AtomicU64 = AtomicU64::new(0);
+static RECORD_AND_COMPILE_NS: AtomicU64 = AtomicU64::new(0);
+static COMPILE_NS: AtomicU64 = AtomicU64::new(0);
+static COMPILED_BLOCKS: AtomicU64 = AtomicU64::new(0);
+static COMPILED_INSTRS: AtomicU64 = AtomicU64::new(0);
+static COMPILED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide counters for the experimental trace tier.
+///
+/// They are diagnostic rather than part of the runtime ABI. A benchmark
+/// process normally owns one runtime; multi-runtime embedders should treat
+/// these as aggregate counters.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TraceStats {
+    /// Candidate recordings attempted.
+    pub record_attempts: u64,
+    /// Candidate recordings that did not produce a cyclic trace.
+    pub record_failures: u64,
+    /// Traces compiled and installed.
+    pub installed: u64,
+    /// Calls into installed traces.
+    pub entries: u64,
+    /// Returns caused by the per-call iteration budget.
+    pub budget_exits: u64,
+    /// Conditional-branch guard exits.
+    pub branch_exits: u64,
+    /// Indirect-target guard exits.
+    pub indirect_exits: u64,
+    /// Guest-memory fast-window exits.
+    pub memory_exits: u64,
+    /// Guard exits before the trace completed eight useful iterations.
+    pub low_value_exits: u64,
+    /// Traces disabled after repeated low-value exits.
+    pub deoptimized: u64,
+    /// Guest instructions retired inside installed traces.
+    pub retired_in_traces: u64,
+    /// Wall time spent recording candidates plus compiling successes.
+    pub record_and_compile_ns: u64,
+    /// Wall time spent in Cranelift compilation for successful candidates.
+    pub compile_ns: u64,
+    /// Sum of recorded basic blocks across installed traces.
+    pub compiled_blocks: u64,
+    /// Sum of guest instructions per iteration across installed traces.
+    pub compiled_instrs: u64,
+    /// Sum of native bytes emitted across installed traces.
+    pub compiled_bytes: u64,
+}
+
+/// Reset the process-wide experimental trace counters.
+pub fn reset_stats() {
+    for counter in [
+        &RECORD_ATTEMPTS,
+        &RECORD_FAILURES,
+        &INSTALLED,
+        &ENTRIES,
+        &BUDGET_EXITS,
+        &BRANCH_EXITS,
+        &INDIRECT_EXITS,
+        &MEMORY_EXITS,
+        &LOW_VALUE_EXITS,
+        &DEOPTIMIZED,
+        &RETIRED_IN_TRACES,
+        &RECORD_AND_COMPILE_NS,
+        &COMPILE_NS,
+        &COMPILED_BLOCKS,
+        &COMPILED_INSTRS,
+        &COMPILED_BYTES,
+    ] {
+        counter.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Read the process-wide experimental trace counters.
+#[must_use]
+pub fn stats() -> TraceStats {
+    TraceStats {
+        record_attempts: RECORD_ATTEMPTS.load(Ordering::Relaxed),
+        record_failures: RECORD_FAILURES.load(Ordering::Relaxed),
+        installed: INSTALLED.load(Ordering::Relaxed),
+        entries: ENTRIES.load(Ordering::Relaxed),
+        budget_exits: BUDGET_EXITS.load(Ordering::Relaxed),
+        branch_exits: BRANCH_EXITS.load(Ordering::Relaxed),
+        indirect_exits: INDIRECT_EXITS.load(Ordering::Relaxed),
+        memory_exits: MEMORY_EXITS.load(Ordering::Relaxed),
+        low_value_exits: LOW_VALUE_EXITS.load(Ordering::Relaxed),
+        deoptimized: DEOPTIMIZED.load(Ordering::Relaxed),
+        retired_in_traces: RETIRED_IN_TRACES.load(Ordering::Relaxed),
+        record_and_compile_ns: RECORD_AND_COMPILE_NS.load(Ordering::Relaxed),
+        compile_ns: COMPILE_NS.load(Ordering::Relaxed),
+        compiled_blocks: COMPILED_BLOCKS.load(Ordering::Relaxed),
+        compiled_instrs: COMPILED_INSTRS.load(Ordering::Relaxed),
+        compiled_bytes: COMPILED_BYTES.load(Ordering::Relaxed),
+    }
+}
+
+#[doc(hidden)]
+pub fn note_record_attempt() {
+    RECORD_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+}
+#[doc(hidden)]
+pub fn note_record_failure() {
+    RECORD_FAILURES.fetch_add(1, Ordering::Relaxed);
+}
+#[doc(hidden)]
+pub fn note_installed() {
+    INSTALLED.fetch_add(1, Ordering::Relaxed);
+}
+#[doc(hidden)]
+pub fn note_entry(retired: u64, code: u64, low_value: bool) {
+    ENTRIES.fetch_add(1, Ordering::Relaxed);
+    RETIRED_IN_TRACES.fetch_add(retired, Ordering::Relaxed);
+    match code {
+        STOP_NEXT_BLOCK => {
+            BUDGET_EXITS.fetch_add(1, Ordering::Relaxed);
+        }
+        TRACE_EXIT_BRANCH => {
+            BRANCH_EXITS.fetch_add(1, Ordering::Relaxed);
+        }
+        TRACE_EXIT_INDIRECT => {
+            INDIRECT_EXITS.fetch_add(1, Ordering::Relaxed);
+        }
+        STOP_UNSUPPORTED => {
+            MEMORY_EXITS.fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {}
+    }
+    if low_value {
+        LOW_VALUE_EXITS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+#[doc(hidden)]
+pub fn note_deoptimized() {
+    DEOPTIMIZED.fetch_add(1, Ordering::Relaxed);
+}
+#[doc(hidden)]
+pub fn note_record_and_compile_ns(ns: u64) {
+    RECORD_AND_COMPILE_NS.fetch_add(ns, Ordering::Relaxed);
+}
+#[doc(hidden)]
+pub fn note_compiled(ns: u64, blocks: u64, instrs: u64, bytes: u64) {
+    COMPILE_NS.fetch_add(ns, Ordering::Relaxed);
+    COMPILED_BLOCKS.fetch_add(blocks, Ordering::Relaxed);
+    COMPILED_INSTRS.fetch_add(instrs, Ordering::Relaxed);
+    COMPILED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+}
 
 /// The resume pc for a side exit: a compile-time constant (guard / budget /
 /// memory fault), or a runtime value (mispredicted indirect target).
@@ -213,6 +371,7 @@ pub fn compile_trace(tr: &RecordedTrace) -> Option<CompiledBlock> {
     let mut ctx = Context::new();
     ctx.func.signature.params.push(AbiParam::new(ptr));
     ctx.func.signature.params.push(AbiParam::new(ptr));
+    ctx.func.signature.params.push(AbiParam::new(types::I64));
     ctx.func.signature.returns.push(AbiParam::new(types::I64));
 
     let mut fbctx = FunctionBuilderContext::new();
@@ -244,14 +403,14 @@ pub fn compile_trace(tr: &RecordedTrace) -> Option<CompiledBlock> {
         b.seal_block(entry);
         let cpu = b.block_params(entry)[0];
         let mem = b.block_params(entry)[1];
+        let iteration_budget = b.block_params(entry)[2];
         for r in 1..32u8 {
             let v = b.ins().load(types::I64, MemFlags::trusted(), cpu, cb::xreg_off(r));
             b.def_var(xr[r as usize], v);
         }
         let z = b.ins().iconst(types::I64, 0);
         b.def_var(retired, z);
-        let budget = b.ins().iconst(types::I64, TRACE_ITER_BUDGET);
-        b.def_var(iters, budget);
+        b.def_var(iters, iteration_budget);
         let load_win = needs_load.then(|| {
             (
                 b.ins().load(types::I64, MemFlags::trusted(), mem, cb::arena_load_base_off()),
@@ -320,7 +479,7 @@ pub fn compile_trace(tr: &RecordedTrace) -> Option<CompiledBlock> {
                     } else {
                         t.b.ins().brif(c, exit, &[], cont, &[]);
                     }
-                    t.side_exit(exit, ExitPc::Const(other_pc), 0, STOP_NEXT_BLOCK);
+                    t.side_exit(exit, ExitPc::Const(other_pc), 0, TRACE_EXIT_BRANCH);
                 }
                 TraceTerm::Indirect { rs1, imm, link_reg, link_pc, recorded_target } => {
                     let base = t.rd(rs1);
@@ -334,7 +493,7 @@ pub fn compile_trace(tr: &RecordedTrace) -> Option<CompiledBlock> {
                     let exit = t.b.create_block();
                     t.b.ins().brif(hit, cont, &[], exit, &[]);
                     // Mispredicted indirect: resume at the computed target.
-                    t.side_exit(exit, ExitPc::Val(tgt), 0, STOP_NEXT_BLOCK);
+                    t.side_exit(exit, ExitPc::Val(tgt), 0, TRACE_EXIT_INDIRECT);
                 }
             }
         }

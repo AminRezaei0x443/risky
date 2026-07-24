@@ -1253,8 +1253,17 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
             let pc = self.cpu.pc;
             let pre_instret = self.cpu.instret;
             #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+            let trace_fuel = if self.cfg.limits.instruction_limit == 0 {
+                u64::MAX
+            } else {
+                self.cfg
+                    .limits
+                    .instruction_limit
+                    .saturating_sub(state.retired)
+            };
+            #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
             let stop_code = tracejit
-                .run_or_form(&mut self.cpu, &mut self.mem, &pre, pc)
+                .run_or_form(&mut self.cpu, &mut self.mem, &pre, pc, trace_fuel)
                 .or_else(|| self.dispatch_jit(&pre, pc));
             #[cfg(not(all(feature = "cranelift", target_arch = "x86_64")))]
             let stop_code = self.dispatch_jit(&pre, pc);
@@ -1721,13 +1730,20 @@ impl From<ExitReason> for RunOutcome {
 mod tracejit {
     use risky_core::{step, Cpu64, Instr, Predecoded, StepOutcome};
     use risky_jit::ir::Cond;
-    use risky_jit::trace::{body_supported, compile_trace, RecordedTrace, TraceBlock, TraceTerm};
+    use risky_jit::trace::{
+        body_supported, compile_trace, note_compiled, note_deoptimized, note_entry, note_installed,
+        note_record_and_compile_ns, note_record_attempt, note_record_failure, RecordedTrace,
+        TraceBlock, TraceTerm, TRACE_EXIT_BRANCH, TRACE_EXIT_INDIRECT,
+    };
     use risky_jit::ExecMem;
     use risky_memory::ContigArena;
     use std::collections::HashMap;
+    use std::time::Instant;
 
     struct Installed {
         fnptr: usize,
+        instrs_per_iteration: u64,
+        low_value_streak: u32,
         _mem: ExecMem,
     }
 
@@ -1735,6 +1751,10 @@ mod tracejit {
         enabled: bool,
         threshold: u32,
         max_blocks: usize,
+        max_record_instrs: u64,
+        max_trace_iters: u64,
+        deopt_after: u32,
+        exact_fuel_tail: bool,
         hits: HashMap<u64, u32>,
         cache: HashMap<u64, Option<Installed>>,
     }
@@ -1746,7 +1766,34 @@ mod tracejit {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(50);
-            TraceEngine { enabled, threshold, max_blocks: 512, hits: HashMap::new(), cache: HashMap::new() }
+            let max_record_instrs = std::env::var("RISKY_TRACE_RECORD_BUDGET")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(65_536);
+            let max_blocks = std::env::var("RISKY_TRACE_MAX_BLOCKS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(512);
+            let max_trace_iters = std::env::var("RISKY_TRACE_ITER_BUDGET")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(65_536);
+            // 0 recreates M24.5's permanent-install behavior for comparison.
+            let deopt_after = std::env::var("RISKY_TRACE_DEOPT_AFTER")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(16);
+            TraceEngine {
+                enabled,
+                threshold,
+                max_blocks,
+                max_record_instrs,
+                max_trace_iters,
+                deopt_after,
+                exact_fuel_tail: false,
+                hits: HashMap::new(),
+                cache: HashMap::new(),
+            }
         }
 
         /// If a trace covers `pc`, run it and return its stop code. Otherwise
@@ -1760,26 +1807,69 @@ mod tracejit {
             mem: &mut ContigArena,
             pre: &Predecoded,
             pc: u64,
+            remaining_fuel: u64,
         ) -> Option<u64> {
             if !self.enabled {
                 return None;
             }
-            if let Some(entry) = self.cache.get(&pc) {
-                return match entry {
-                    Some(t) => {
-                        let f: extern "C" fn(*mut Cpu64, *mut ContigArena) -> u64 =
-                            unsafe { std::mem::transmute::<usize, _>(t.fnptr) };
-                        Some(f(&raw mut *cpu, &raw mut *mem))
-                    }
-                    None => None, // blacklisted: not a compilable loop
+            if self.exact_fuel_tail {
+                return Some(risky_jit::STOP_UNSUPPORTED);
+            }
+            if let Some(entry) = self.cache.get_mut(&pc) {
+                let Some(t) = entry else {
+                    return None; // blacklisted: not a compilable loop
                 };
+                let fuel_iters = remaining_fuel / t.instrs_per_iteration.max(1);
+                let allowed_iters = self.max_trace_iters.min(fuel_iters);
+                if allowed_iters == 0 {
+                    // Preserve exact instruction fuel: the baseline JIT can
+                    // execute a linked chain after the trace-head instruction
+                    // and still overshoot. Keep the remainder of this run in
+                    // single-step mode, not just the first tail instruction.
+                    self.exact_fuel_tail = true;
+                    return Some(risky_jit::STOP_UNSUPPORTED);
+                }
+                let f: extern "C" fn(*mut Cpu64, *mut ContigArena, u64) -> u64 =
+                    unsafe { std::mem::transmute::<usize, _>(t.fnptr) };
+                let before = cpu.instret;
+                let raw_code = f(&raw mut *cpu, &raw mut *mem, allowed_iters);
+                let retired = cpu.instret.wrapping_sub(before);
+                let guard_exit = matches!(raw_code, TRACE_EXIT_BRANCH | TRACE_EXIT_INDIRECT);
+                let low_value = guard_exit && retired < t.instrs_per_iteration.saturating_mul(8);
+                if low_value {
+                    t.low_value_streak = t.low_value_streak.saturating_add(1);
+                } else {
+                    t.low_value_streak = 0;
+                }
+                note_entry(retired, raw_code, low_value);
+                let deopt = self.deopt_after != 0 && t.low_value_streak >= self.deopt_after;
+                if deopt {
+                    *entry = None;
+                    note_deoptimized();
+                }
+                let normalized = match raw_code {
+                    TRACE_EXIT_BRANCH | TRACE_EXIT_INDIRECT => risky_jit::STOP_NEXT_BLOCK,
+                    code => code,
+                };
+                return Some(normalized);
             }
             let c = self.hits.entry(pc).or_insert(0);
             *c += 1;
             if *c < self.threshold {
                 return None;
             }
-            let installed = record_and_compile(cpu, mem, pre, pc, self.max_blocks);
+            note_record_attempt();
+            let record_budget = remaining_fuel.min(self.max_record_instrs);
+            let attempt_started = Instant::now();
+            let installed = record_and_compile(cpu, mem, pre, pc, self.max_blocks, record_budget);
+            note_record_and_compile_ns(
+                u64::try_from(attempt_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+            if installed.is_some() {
+                note_installed();
+            } else {
+                note_record_failure();
+            }
             self.cache.insert(pc, installed);
             // Recording executed guest work (advanced cpu.pc/instret), so the
             // run loop must NOT re-dispatch the (now stale) `pc`.
@@ -1845,8 +1935,10 @@ mod tracejit {
         pre: &Predecoded,
         head: u64,
         max_blocks: usize,
+        max_record_instrs: u64,
     ) -> Option<Installed> {
         let mut blocks: Vec<TraceBlock> = Vec::new();
+        let mut recorded_instrs = 0u64;
         loop {
             let start = cpu.pc;
             let mut body: Vec<(u64, Instr, u64)> = Vec::new();
@@ -1860,9 +1952,13 @@ mod tracejit {
                 }
                 let delta = if slot.length == 8 { 2 } else { 1 };
                 if is_terminator(&slot.instr) {
+                    if recorded_instrs.saturating_add(u64::from(delta)) > max_record_instrs {
+                        return None;
+                    }
                     if !step_n(cpu, mem, delta) {
                         return None; // trapped stepping the terminator
                     }
+                    recorded_instrs += u64::from(delta);
                     count += delta;
                     break build_term(slot.instr, pc, len, cpu.pc)?;
                 }
@@ -1871,9 +1967,13 @@ mod tracejit {
                 }
                 body.push((pc, slot.instr, len));
                 count += delta;
+                if recorded_instrs.saturating_add(u64::from(delta)) > max_record_instrs {
+                    return None;
+                }
                 if !step_n(cpu, mem, delta) {
                     return None; // trapped in body (e.g. real fault)
                 }
+                recorded_instrs += u64::from(delta);
                 if body.len() > 8192 {
                     return None;
                 }
@@ -1882,12 +1982,26 @@ mod tracejit {
             blocks.push(TraceBlock { start_pc: start, body, instr_count: count, term });
             if succ == head {
                 let tr = RecordedTrace { head_pc: head, blocks };
+                let instrs_per_iteration =
+                    tr.blocks.iter().map(|b| u64::from(b.instr_count)).sum();
+                let compile_started = Instant::now();
                 let cb = compile_trace(&tr)?;
+                note_compiled(
+                    u64::try_from(compile_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    tr.blocks.len() as u64,
+                    instrs_per_iteration,
+                    cb.bytes.len() as u64,
+                );
                 let mut exec = ExecMem::alloc(cb.bytes.len()).ok()?;
                 exec.write(&cb.bytes);
                 exec.finalize();
                 let fnptr = exec.as_ptr() as usize;
-                return Some(Installed { fnptr, _mem: exec });
+                return Some(Installed {
+                    fnptr,
+                    instrs_per_iteration,
+                    low_value_streak: 0,
+                    _mem: exec,
+                });
             }
             if blocks.len() >= max_blocks {
                 return None;

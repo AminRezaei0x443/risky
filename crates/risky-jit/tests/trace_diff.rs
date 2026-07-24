@@ -43,13 +43,17 @@ fn sum_loop_trace() -> RecordedTrace {
 }
 
 fn run(tr: &RecordedTrace, arena: &mut ContigArena, cpu: &mut Cpu64) -> u64 {
+    run_for(tr, arena, cpu, 1 << 16)
+}
+
+fn run_for(tr: &RecordedTrace, arena: &mut ContigArena, cpu: &mut Cpu64, iterations: u64) -> u64 {
     let cb = compile_trace(tr).expect("trace compiles");
     let mut exec = ExecMem::alloc(cb.bytes.len()).unwrap();
     exec.write(&cb.bytes);
     exec.finalize();
-    let f: extern "C" fn(*mut Cpu64, *mut ContigArena) -> u64 =
+    let f: extern "C" fn(*mut Cpu64, *mut ContigArena, u64) -> u64 =
         unsafe { std::mem::transmute::<*const u8, _>(exec.as_ptr()) };
-    f(&raw mut *cpu, &raw mut *arena)
+    f(&raw mut *cpu, &raw mut *arena, iterations)
 }
 
 #[test]
@@ -72,7 +76,7 @@ fn trace_memory_sum_matches_oracle() {
     cpu.xregs[12] = n; // count
 
     let code = run(&sum_loop_trace(), &mut arena, &mut cpu);
-    assert_eq!(code, 0, "clean guard exit returns STOP_NEXT_BLOCK");
+    assert_eq!(code, 3, "conditional guard exit is classified");
     assert_eq!(cpu.xregs[10] as i64, oracle, "accumulator");
     assert_eq!(cpu.xregs[12], 0, "count drained");
     assert_eq!(cpu.pc, EXIT, "resumes at the branch fall-through");
@@ -112,4 +116,25 @@ fn trace_fast_window_miss_bails_precisely() {
     // Each completed iteration retired 5; the faulting iteration retired 0
     // before the Ld (it is the first instr in the block).
     assert_eq!(cpu.instret, 5 * win, "instret exact at the bail");
+}
+
+#[test]
+fn trace_iteration_allowance_bounds_retirement_exactly() {
+    let base = 0x30_000u64;
+    let mut arena = ContigArena::new(base, 0x10_000);
+    arena.map(base, 0x10_000, Perm::RW).unwrap();
+    for k in 0..32u64 {
+        arena.write_bytes_unchecked(base + k * 8, &k.to_le_bytes()).unwrap();
+    }
+
+    let mut cpu = Cpu64::new();
+    cpu.pc = HEAD;
+    cpu.xregs[11] = base;
+    cpu.xregs[12] = 32;
+
+    let code = run_for(&sum_loop_trace(), &mut arena, &mut cpu, 7);
+    assert_eq!(code, 0, "iteration budget returns STOP_NEXT_BLOCK");
+    assert_eq!(cpu.xregs[12], 25, "exactly seven iterations ran");
+    assert_eq!(cpu.pc, HEAD, "budget exit resumes at trace head");
+    assert_eq!(cpu.instret, 7 * 5, "retirement is bounded by allowance");
 }

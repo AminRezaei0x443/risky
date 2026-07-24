@@ -31,6 +31,8 @@ fn main() {
         }
     };
     let code = &args[2];
+    #[cfg(feature = "cranelift")]
+    risky_jit::trace::reset_stats();
 
     let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../elfs/cpython");
     let bin = base.join("python-rv64");
@@ -103,18 +105,37 @@ fn main() {
     #[cfg(feature = "cranelift")]
     let clif = {
         let (hit, seen) = risky_jit::cranelift_backend::coverage();
+        let trace = risky_jit::trace::stats();
         let pct = if seen > 0 {
             hit as f64 / seen as f64 * 100.0
         } else {
             0.0
         };
-        format!(" clif_blocks={hit}/{seen} ({pct:.1}%)")
+        format!(
+            " clif_blocks={hit}/{seen} ({pct:.1}%) trace_attempts={} trace_failures={} trace_installed={} trace_entries={} trace_budget={} trace_branch={} trace_indirect={} trace_memory={} trace_low_value={} trace_deopt={} trace_retired={} trace_total_ms={:.1} trace_compile_ms={:.1} trace_blocks={} trace_instrs={} trace_bytes={}",
+            trace.record_attempts,
+            trace.record_failures,
+            trace.installed,
+            trace.entries,
+            trace.budget_exits,
+            trace.branch_exits,
+            trace.indirect_exits,
+            trace.memory_exits,
+            trace.low_value_exits,
+            trace.deoptimized,
+            trace.retired_in_traces,
+            trace.record_and_compile_ns as f64 / 1e6,
+            trace.compile_ns as f64 / 1e6,
+            trace.compiled_blocks,
+            trace.compiled_instrs,
+            trace.compiled_bytes,
+        )
     };
     #[cfg(not(feature = "cranelift"))]
     let clif = String::new();
     let label = std::env::var("RISKY_BENCH_LABEL").unwrap_or_else(|_| args[1].clone());
     println!(
-        "RESULT engine={label} load_ms={load_ms:.1} instantiate_ms={instantiate_ms:.1} wall_ms={:.1} total_ms={total_ms:.1} instr={instret} mips={mips:.1} ok={ok} out={out1:?}{clif}",
+        "RESULT engine={label} load_ms={load_ms:.1} instantiate_ms={instantiate_ms:.1} wall_ms={:.1} total_ms={total_ms:.1} instr={instret} mips={mips:.1} ok={ok} outcome={outcome:?} out={out1:?}{clif}",
         wall * 1e3
     );
 }
