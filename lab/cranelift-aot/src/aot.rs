@@ -24,7 +24,8 @@ use std::time::Instant;
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    types, AbiParam, Block as ClifBlock, BlockCall, InstBuilder, JumpTableData, MemFlags, Value,
+    types, AbiParam, Block as ClifBlock, BlockCall, InstBuilder, JumpTableData, MemFlags, TrapCode,
+    Value,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{isa, Context};
@@ -262,6 +263,7 @@ struct Tr<'a> {
     instret: Variable,
     ram: Variable,
     regs: Variable,
+    guard_memory: bool,
 }
 
 impl Tr<'_> {
@@ -325,9 +327,19 @@ impl Tr<'_> {
     }
 
     /// Host pointer for a guest load/store: ram_base + (rs1 + imm).
-    fn addr(&mut self, rs1: u8, imm: i64) -> Value {
+    ///
+    /// `--guarded` adds a non-wrapping flat-RAM bounds check. It still does
+    /// not model page permissions or CoW, but separates register-allocation
+    /// gains from the largest missing sandbox cost.
+    fn addr(&mut self, rs1: u8, imm: i64, width: u64) -> Value {
         let base = self.rd(rs1);
         let a = self.b.ins().iadd_imm(base, imm);
+        if self.guard_memory {
+            let last_start = RAM_SIZE as u64 - width;
+            let in_bounds =
+                self.b.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, a, last_start as i64);
+            self.b.ins().trapz(in_bounds, TrapCode::unwrap_user(1));
+        }
         let ram = self.b.use_var(self.ram);
         self.b.ins().iadd(ram, a)
     }
@@ -377,17 +389,17 @@ impl Tr<'_> {
             Instr::Divuw { rd, rs1, rs2 } => { let (a, c) = (self.rd(rs1), self.rd(rs2)); let a32 = self.b.ins().ireduce(types::I32, a); let a = self.b.ins().uextend(types::I64, a32); let c32 = self.b.ins().ireduce(types::I32, c); let c = self.b.ins().uextend(types::I64, c32); let r = self.safe_div(a, c, false); let v = self.sext_w(r); self.wr(rd, v); }
             Instr::Remw { rd, rs1, rs2 } => { let (a, c) = (self.rd(rs1), self.rd(rs2)); let a32 = self.b.ins().ireduce(types::I32, a); let a = self.b.ins().sextend(types::I64, a32); let c32 = self.b.ins().ireduce(types::I32, c); let c = self.b.ins().sextend(types::I64, c32); let r = self.safe_rem(a, c, true); let v = self.sext_w(r); self.wr(rd, v); }
             Instr::Remuw { rd, rs1, rs2 } => { let (a, c) = (self.rd(rs1), self.rd(rs2)); let a32 = self.b.ins().ireduce(types::I32, a); let a = self.b.ins().uextend(types::I64, a32); let c32 = self.b.ins().ireduce(types::I32, c); let c = self.b.ins().uextend(types::I64, c32); let r = self.safe_rem(a, c, false); let v = self.sext_w(r); self.wr(rd, v); }
-            Instr::Lb { rd, rs1, imm } => { let p = self.addr(rs1, imm); let x = self.b.ins().load(types::I8, MemFlags::trusted(), p, 0); let v = self.b.ins().sextend(types::I64, x); self.wr(rd, v); }
-            Instr::Lbu { rd, rs1, imm } => { let p = self.addr(rs1, imm); let x = self.b.ins().load(types::I8, MemFlags::trusted(), p, 0); let v = self.b.ins().uextend(types::I64, x); self.wr(rd, v); }
-            Instr::Lh { rd, rs1, imm } => { let p = self.addr(rs1, imm); let x = self.b.ins().load(types::I16, MemFlags::trusted(), p, 0); let v = self.b.ins().sextend(types::I64, x); self.wr(rd, v); }
-            Instr::Lhu { rd, rs1, imm } => { let p = self.addr(rs1, imm); let x = self.b.ins().load(types::I16, MemFlags::trusted(), p, 0); let v = self.b.ins().uextend(types::I64, x); self.wr(rd, v); }
-            Instr::Lw { rd, rs1, imm } => { let p = self.addr(rs1, imm); let x = self.b.ins().load(types::I32, MemFlags::trusted(), p, 0); let v = self.b.ins().sextend(types::I64, x); self.wr(rd, v); }
-            Instr::Lwu { rd, rs1, imm } => { let p = self.addr(rs1, imm); let x = self.b.ins().load(types::I32, MemFlags::trusted(), p, 0); let v = self.b.ins().uextend(types::I64, x); self.wr(rd, v); }
-            Instr::Ld { rd, rs1, imm } => { let p = self.addr(rs1, imm); let v = self.b.ins().load(types::I64, MemFlags::trusted(), p, 0); self.wr(rd, v); }
-            Instr::Sb { rs1, rs2, imm } => { let p = self.addr(rs1, imm); let x = self.rd(rs2); let x8 = self.b.ins().ireduce(types::I8, x); self.b.ins().store(MemFlags::trusted(), x8, p, 0); }
-            Instr::Sh { rs1, rs2, imm } => { let p = self.addr(rs1, imm); let x = self.rd(rs2); let x16 = self.b.ins().ireduce(types::I16, x); self.b.ins().store(MemFlags::trusted(), x16, p, 0); }
-            Instr::Sw { rs1, rs2, imm } => { let p = self.addr(rs1, imm); let x = self.rd(rs2); let x32 = self.b.ins().ireduce(types::I32, x); self.b.ins().store(MemFlags::trusted(), x32, p, 0); }
-            Instr::Sd { rs1, rs2, imm } => { let p = self.addr(rs1, imm); let x = self.rd(rs2); self.b.ins().store(MemFlags::trusted(), x, p, 0); }
+            Instr::Lb { rd, rs1, imm } => { let p = self.addr(rs1, imm, 1); let x = self.b.ins().load(types::I8, MemFlags::trusted(), p, 0); let v = self.b.ins().sextend(types::I64, x); self.wr(rd, v); }
+            Instr::Lbu { rd, rs1, imm } => { let p = self.addr(rs1, imm, 1); let x = self.b.ins().load(types::I8, MemFlags::trusted(), p, 0); let v = self.b.ins().uextend(types::I64, x); self.wr(rd, v); }
+            Instr::Lh { rd, rs1, imm } => { let p = self.addr(rs1, imm, 2); let x = self.b.ins().load(types::I16, MemFlags::trusted(), p, 0); let v = self.b.ins().sextend(types::I64, x); self.wr(rd, v); }
+            Instr::Lhu { rd, rs1, imm } => { let p = self.addr(rs1, imm, 2); let x = self.b.ins().load(types::I16, MemFlags::trusted(), p, 0); let v = self.b.ins().uextend(types::I64, x); self.wr(rd, v); }
+            Instr::Lw { rd, rs1, imm } => { let p = self.addr(rs1, imm, 4); let x = self.b.ins().load(types::I32, MemFlags::trusted(), p, 0); let v = self.b.ins().sextend(types::I64, x); self.wr(rd, v); }
+            Instr::Lwu { rd, rs1, imm } => { let p = self.addr(rs1, imm, 4); let x = self.b.ins().load(types::I32, MemFlags::trusted(), p, 0); let v = self.b.ins().uextend(types::I64, x); self.wr(rd, v); }
+            Instr::Ld { rd, rs1, imm } => { let p = self.addr(rs1, imm, 8); let v = self.b.ins().load(types::I64, MemFlags::trusted(), p, 0); self.wr(rd, v); }
+            Instr::Sb { rs1, rs2, imm } => { let p = self.addr(rs1, imm, 1); let x = self.rd(rs2); let x8 = self.b.ins().ireduce(types::I8, x); self.b.ins().store(MemFlags::trusted(), x8, p, 0); }
+            Instr::Sh { rs1, rs2, imm } => { let p = self.addr(rs1, imm, 2); let x = self.rd(rs2); let x16 = self.b.ins().ireduce(types::I16, x); self.b.ins().store(MemFlags::trusted(), x16, p, 0); }
+            Instr::Sw { rs1, rs2, imm } => { let p = self.addr(rs1, imm, 4); let x = self.rd(rs2); let x32 = self.b.ins().ireduce(types::I32, x); self.b.ins().store(MemFlags::trusted(), x32, p, 0); }
+            Instr::Sd { rs1, rs2, imm } => { let p = self.addr(rs1, imm, 8); let x = self.rd(rs2); self.b.ins().store(MemFlags::trusted(), x, p, 0); }
             Instr::Fence | Instr::FenceI => {}
             other => panic!("unsupported instruction in AOT lab: {other:?} @ {pc:#x}"),
         }
@@ -396,7 +408,7 @@ impl Tr<'_> {
 
 /// Populate `ctx.func` with the whole-program translation. Returns nothing;
 /// the function is left ready for `Module::define_function`.
-fn build(ctx: &mut Context, fbctx: &mut FunctionBuilderContext, img: &Image, blocks: &BTreeMap<u64, GBlock>, ptr: types::Type) {
+fn build(ctx: &mut Context, fbctx: &mut FunctionBuilderContext, img: &Image, blocks: &BTreeMap<u64, GBlock>, ptr: types::Type, guard_memory: bool) {
     ctx.func.signature.params.push(AbiParam::new(ptr)); // regs
     ctx.func.signature.params.push(AbiParam::new(ptr)); // ram
     ctx.func.signature.returns.push(AbiParam::new(types::I64)); // retired
@@ -467,7 +479,7 @@ fn build(ctx: &mut Context, fbctx: &mut FunctionBuilderContext, img: &Image, blo
     b.def_var(instret, zero);
     b.ins().jump(cb[&img.entry], &[]);
 
-    let mut t = Tr { b, xr, instret, ram, regs };
+    let mut t = Tr { b, xr, instret, ram, regs, guard_memory };
 
     for (pc, blk) in blocks {
         t.b.switch_to_block(cb[pc]);
@@ -590,7 +602,7 @@ fn run(f: extern "C" fn(*mut i64, *mut u8) -> i64, img: &Image) -> (i64, i64, f6
     (retired, regs[10], wall)
 }
 
-fn run_jit(img: &Image, blocks: &BTreeMap<u64, GBlock>) {
+fn run_jit(img: &Image, blocks: &BTreeMap<u64, GBlock>, guard_memory: bool) {
     let isa = host_isa();
     let ptr = isa.pointer_type();
     let builder = JITBuilder::with_isa(isa, default_libcall_names());
@@ -599,7 +611,7 @@ fn run_jit(img: &Image, blocks: &BTreeMap<u64, GBlock>) {
     let mut fbctx = FunctionBuilderContext::new();
 
     let t0 = Instant::now();
-    build(&mut ctx, &mut fbctx, img, blocks, ptr);
+    build(&mut ctx, &mut fbctx, img, blocks, ptr, guard_memory);
     let id = module
         .declare_function("guest_main", Linkage::Export, &ctx.func.signature)
         .unwrap();
@@ -614,7 +626,8 @@ fn run_jit(img: &Image, blocks: &BTreeMap<u64, GBlock>) {
     let (retired, a0, wall) = run(f, img);
     let mips = (retired as f64 / (wall / 1e3)) / 1e6;
     println!(
-        "RESULT backend=jit blocks={} compile_ms={:.2} code_bytes={} run_ms={:.1} retired={} mips={:.1} a0={}",
+        "RESULT backend={} blocks={} compile_ms={:.2} code_bytes={} run_ms={:.1} retired={} mips={:.1} a0={}",
+        if guard_memory { "jit-guarded" } else { "jit" },
         blocks.len(), compile_ms, code_len, wall, retired, mips, a0
     );
 }
@@ -625,7 +638,7 @@ fn ctx_code_len(_m: &JITModule, _id: cranelift_module::FuncId) -> usize {
     0
 }
 
-fn run_object(img: &Image, blocks: &BTreeMap<u64, GBlock>) {
+fn run_object(img: &Image, blocks: &BTreeMap<u64, GBlock>, guard_memory: bool) {
     let isa = host_isa();
     let ptr = isa.pointer_type();
     let obj = ObjectBuilder::new(isa, "guest", default_libcall_names()).unwrap();
@@ -634,7 +647,7 @@ fn run_object(img: &Image, blocks: &BTreeMap<u64, GBlock>) {
     let mut fbctx = FunctionBuilderContext::new();
 
     let t0 = Instant::now();
-    build(&mut ctx, &mut fbctx, img, blocks, ptr);
+    build(&mut ctx, &mut fbctx, img, blocks, ptr, guard_memory);
     let id = module
         .declare_function("guest_main", Linkage::Export, &ctx.func.signature)
         .unwrap();
@@ -677,15 +690,16 @@ fn run_object(img: &Image, blocks: &BTreeMap<u64, GBlock>) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: aot <kernel.elf> [--object]");
+        eprintln!("usage: aot <kernel.elf> [--object] [--guarded]");
         std::process::exit(2);
     }
     let bytes = std::fs::read(&args[1]).expect("read elf");
     let img = Image::load(&bytes);
     let blocks = discover(&img);
+    let guarded = args.iter().any(|a| a == "--guarded");
     if args.iter().any(|a| a == "--object") {
-        run_object(&img, &blocks);
+        run_object(&img, &blocks, guarded);
     } else {
-        run_jit(&img, &blocks);
+        run_jit(&img, &blocks, guarded);
     }
 }
