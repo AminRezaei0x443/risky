@@ -102,6 +102,21 @@ fn jit_link_budget_off() -> i32 {
 }
 
 #[inline]
+fn jit_edge_from_off() -> i32 {
+    core::mem::offset_of!(Cpu64, jit_edge_from) as i32
+}
+
+#[inline]
+fn jit_edge_to_off() -> i32 {
+    core::mem::offset_of!(Cpu64, jit_edge_to) as i32
+}
+
+#[inline]
+fn jit_edge_seq_off() -> i32 {
+    core::mem::offset_of!(Cpu64, jit_edge_seq) as i32
+}
+
+#[inline]
 fn ibc_base_off() -> i32 {
     core::mem::offset_of!(Cpu64, ibc) as i32
 }
@@ -540,14 +555,14 @@ fn emit_instr(
             write_xreg_imm(e, rd, pc.wrapping_add(length));
             emit_set_pc_imm(e, pc.wrapping_add(imm as u64));
             emit_bump_instret(e, retired);
-            emit_linked_exit(e, link_sites, pc.wrapping_add(imm as u64));
+            emit_linked_exit(e, link_sites, pc, pc.wrapping_add(imm as u64));
         }
         FusedAuipcJalr { rd, imm } => {
             let target = pc.wrapping_add(imm as u64) & !1;
             write_xreg_imm(e, rd, pc.wrapping_add(length));
             emit_set_pc_imm(e, target);
             emit_bump_instret(e, retired);
-            emit_linked_exit(e, link_sites, target);
+            emit_linked_exit(e, link_sites, pc, target);
         }
         Jalr { rd, rs1, imm } => {
             emit_jalr_ic(e, pc, length, rd, rs1, imm, retired);
@@ -1027,12 +1042,12 @@ fn emit_branch(
     e.cmp_rr64(Reg64::Rax, Reg64::Rcx);
     let taken_jcc = e.jcc_rel32(cond);
     emit_set_pc_imm(e, pc.wrapping_add(length));
-    emit_linked_exit(e, link_sites, pc.wrapping_add(length));
+    emit_linked_exit(e, link_sites, pc, pc.wrapping_add(length));
     let taken_label = e.len();
     e.patch_rel32(taken_jcc, taken_label);
     let target = pc.wrapping_add(imm as u64);
     emit_set_pc_imm(e, target);
-    emit_linked_exit(e, link_sites, target);
+    emit_linked_exit(e, link_sites, pc, target);
 }
 
 fn emit_set_pc_imm(e: &mut Emit, pc: u64) {
@@ -1131,9 +1146,14 @@ fn emit_canonical_return(e: &mut Emit, code: u64) {
     e.ret();
 }
 
-fn emit_linked_exit(e: &mut Emit, link_sites: &mut Vec<PendingLinkSite>, target_pc: u64) {
+fn emit_linked_exit(
+    e: &mut Emit,
+    link_sites: &mut Vec<PendingLinkSite>,
+    source_pc: u64,
+    target_pc: u64,
+) {
     if !e.resident {
-        emit_canonical_linked_exit(e, link_sites, target_pc);
+        emit_canonical_linked_exit(e, link_sites, source_pc, target_pc);
         return;
     }
     e.mov_rm64(Reg64::Rax, Reg64::Rdi, jit_link_budget_off());
@@ -1151,6 +1171,7 @@ fn emit_linked_exit(e: &mut Emit, link_sites: &mut Vec<PendingLinkSite>, target_
     e.patch_rel32(zero_before, runtime_exit);
     e.patch_rel32(zero_after, runtime_exit);
     e.patch_rel32(unresolved, runtime_exit);
+    emit_edge_sample_imm(e, source_pc, target_pc);
     emit_return(e, STOP_NEXT_BLOCK);
     link_sites.push(PendingLinkSite { disp_off, target_pc });
 }
@@ -1158,6 +1179,7 @@ fn emit_linked_exit(e: &mut Emit, link_sites: &mut Vec<PendingLinkSite>, target_
 fn emit_canonical_linked_exit(
     e: &mut Emit,
     link_sites: &mut Vec<PendingLinkSite>,
+    source_pc: u64,
     target_pc: u64,
 ) {
     e.mov_rm64(Reg64::Rax, Reg64::Rdi, jit_link_budget_off());
@@ -1174,6 +1196,7 @@ fn emit_canonical_linked_exit(
     let runtime_exit = e.len();
     e.patch_rel32(zero_before, runtime_exit);
     e.patch_rel32(zero_after, runtime_exit);
+    emit_edge_sample_imm(e, source_pc, target_pc);
     emit_canonical_return(e, STOP_NEXT_BLOCK);
     link_sites.push(PendingLinkSite { disp_off, target_pc });
 }
@@ -1256,7 +1279,25 @@ fn emit_jalr_ic(
     if stats {
         e.add_m64_imm32(Reg64::Rdi, jit_ibc_budget_exits_off(), 1);
     }
+    emit_edge_sample_reg(e, pc, Reg64::Rdx);
     emit_return(e, STOP_NEXT_BLOCK);
+}
+
+/// Publish one sampled edge. This is deliberately emitted only on paths that
+/// already return to Rust: a linked-chain budget safepoint or IBC miss.
+fn emit_edge_sample_imm(e: &mut Emit, source_pc: u64, target_pc: u64) {
+    e.mov_ri64(Reg64::Rax, source_pc);
+    e.mov_mr64(Reg64::Rdi, jit_edge_from_off(), Reg64::Rax);
+    e.mov_ri64(Reg64::Rax, target_pc);
+    e.mov_mr64(Reg64::Rdi, jit_edge_to_off(), Reg64::Rax);
+    e.add_m64_imm32(Reg64::Rdi, jit_edge_seq_off(), 1);
+}
+
+fn emit_edge_sample_reg(e: &mut Emit, source_pc: u64, target: Reg64) {
+    e.mov_ri64(Reg64::Rax, source_pc);
+    e.mov_mr64(Reg64::Rdi, jit_edge_from_off(), Reg64::Rax);
+    e.mov_mr64(Reg64::Rdi, jit_edge_to_off(), target);
+    e.add_m64_imm32(Reg64::Rdi, jit_edge_seq_off(), 1);
 }
 
 fn finish_link_sites(
@@ -1324,12 +1365,12 @@ pub(crate) fn wrap_linked_body(
     if exits.len() == 2 {
         e.test_rr64(Reg64::Rax, Reg64::Rax);
         let to_taken = e.jcc_rel32(XCond::Ne);
-        emit_canonical_linked_exit(&mut e, &mut pending, exits[0]);
+        emit_canonical_linked_exit(&mut e, &mut pending, start_pc, exits[0]);
         let taken_label = e.len();
         e.patch_rel32(to_taken, taken_label);
-        emit_canonical_linked_exit(&mut e, &mut pending, exits[1]);
+        emit_canonical_linked_exit(&mut e, &mut pending, start_pc, exits[1]);
     } else {
-        emit_canonical_linked_exit(&mut e, &mut pending, exits[0]);
+        emit_canonical_linked_exit(&mut e, &mut pending, start_pc, exits[0]);
     }
     let link_sites = finish_link_sites(&mut e, pending, false);
     e.align_to(16);
@@ -2531,6 +2572,24 @@ mod tests {
         assert_eq!(cpu.xregs[10], 0);
         assert_eq!(cpu.pc, TARGET_PC);
         assert_eq!(cpu.instret, 8);
+
+        // Budget exhaustion is the edge-profiler safepoint: it publishes
+        // the exact indirect edge without entering the target.
+        cpu = Cpu64::new();
+        cpu.pc = SOURCE_PC;
+        cpu.xregs[5] = TARGET_PC;
+        cpu.jit_link_budget = 1;
+        cpu.resident_ibc[ibc_bucket(TARGET_PC)] = IbcEntry {
+            target_pc: TARGET_PC,
+            entry: target_linked_fn as u64,
+        };
+        assert_eq!(
+            source_fn(&raw mut cpu, &raw mut arena),
+            STOP_NEXT_BLOCK
+        );
+        assert_eq!(cpu.jit_edge_from, SOURCE_PC + 28);
+        assert_eq!(cpu.jit_edge_to, TARGET_PC);
+        assert_eq!(cpu.jit_edge_seq, 1);
     }
 
     #[test]

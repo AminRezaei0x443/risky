@@ -40,6 +40,16 @@ pub struct Cpu64 {
     /// cancellation token. The runtime resets this to
     /// [`crate::JIT_LINK_BUDGET`] on entry to each fresh dispatch.
     pub jit_link_budget: i64,
+    /// Most recently sampled native JIT edge source (guest terminator PC).
+    /// The JIT writes this only when an existing linked-chain safepoint is
+    /// reached or an indirect-cache miss already returns to the runtime.
+    pub jit_edge_from: u64,
+    /// Most recently sampled native JIT edge target (guest block PC).
+    pub jit_edge_to: u64,
+    /// Monotonic sequence for the sampled edge pair. A runtime with an
+    /// attached edge profiler compares this around native dispatch, avoiding
+    /// any per-edge Rust callback or atomic operation.
+    pub jit_edge_seq: u64,
     /// JIT indirect-branch cache. A small direct-mapped
     /// table the JALR codegen probes inline: given a runtime-computed
     /// `target_pc`, hash it with [`ibc_bucket`],
@@ -130,6 +140,9 @@ impl Cpu64 {
             jit_fault: 0,
             pending_trap: None,
             jit_link_budget: 0,
+            jit_edge_from: 0,
+            jit_edge_to: 0,
+            jit_edge_seq: 0,
             ibc: [IbcEntry::default(); IBC_SIZE],
             resident_ibc: [IbcEntry::default(); IBC_SIZE],
             jit_ibc_hits: 0,

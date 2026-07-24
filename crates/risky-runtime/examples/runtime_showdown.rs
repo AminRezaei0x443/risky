@@ -22,9 +22,12 @@
 //! excluded); guest stdout is captured (risky) or passed through
 //! (libriscv) — workloads should print a short check line.
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
-use risky_runtime::{Caps, Engine, Module, ModuleConfig, RunOutcome, Runtime, RuntimeConfig};
+use risky_runtime::{
+    Caps, Engine, JitEdgeProfiler, Module, ModuleConfig, RunOutcome, Runtime,
+    RuntimeConfig,
+};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -70,6 +73,11 @@ fn run_risky(engine: &str, elf: &[u8], prog: &str, mem: usize, guest_args: &[&st
     cfg.argv = std::iter::once(prog.as_bytes().to_vec())
         .chain(guest_args.iter().map(|s| s.as_bytes().to_vec()))
         .collect();
+    let edge_profiler = std::env::var_os("RISKY_JIT_EDGE_PROFILE")
+        .map(|_| Arc::new(JitEdgeProfiler::default()));
+    if let Some(profiler) = &edge_profiler {
+        cfg.tracer = Some(profiler.clone());
+    }
     let mut rt = Runtime::instantiate(&module, cfg).expect("instantiate");
     rt.syscalls.passthrough_io = false;
 
@@ -89,12 +97,26 @@ fn run_risky(engine: &str, elf: &[u8], prog: &str, mem: usize, guest_args: &[&st
     } else {
         String::new()
     };
+    let edge_profile = edge_profiler.as_ref().map_or_else(String::new, |profiler| {
+        let snapshot = profiler.snapshot();
+        let top = snapshot
+            .iter()
+            .take(5)
+            .map(|edge| format!("{:#x}->{:#x}:{}", edge.from, edge.to, edge.samples))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            " edge_samples={} edge_unique={} edge_top={top}",
+            profiler.total_samples(),
+            snapshot.len()
+        )
+    });
     let (status, extra) = match outcome {
         RunOutcome::Exited(0) => ("ok".to_string(), String::new()),
         other => ("fail".to_string(), format!(" outcome={other:?}")),
     };
     println!(
-        "RESULT engine={engine} wall_ms={wall:.1} instr={} exit={status} out=\"{out}\"{extra}{ibc}",
+        "RESULT engine={engine} wall_ms={wall:.1} instr={} exit={status} out=\"{out}\"{extra}{ibc}{edge_profile}",
         rt.cpu().instret
     );
 }

@@ -1382,7 +1382,18 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
         let mem_ptr = &raw mut self.mem;
         let f: extern "C" fn(*mut Cpu64, *mut ContigArena) -> u64 =
             unsafe { std::mem::transmute::<usize, _>(fn_ptr) };
-        Some(f(cpu_ptr, mem_ptr))
+        let edge_seq = self
+            .cfg
+            .tracer
+            .as_ref()
+            .map(|_| self.cpu.jit_edge_seq);
+        let stop = f(cpu_ptr, mem_ptr);
+        if let (Some(previous), Some(tracer)) = (edge_seq, self.cfg.tracer.as_ref())
+            && self.cpu.jit_edge_seq != previous
+        {
+            tracer.on_jit_edge_sample(self.cpu.jit_edge_from, self.cpu.jit_edge_to);
+        }
+        Some(stop)
     }
 }
 
@@ -1509,7 +1520,18 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
         let mem_ptr = &raw mut self.mem;
         let f: extern "C" fn(*mut Cpu64, *mut SparsePages) -> u64 =
             unsafe { std::mem::transmute::<usize, _>(fn_ptr) };
-        Some(f(cpu_ptr, mem_ptr))
+        let edge_seq = self
+            .cfg
+            .tracer
+            .as_ref()
+            .map(|_| self.cpu.jit_edge_seq);
+        let stop = f(cpu_ptr, mem_ptr);
+        if let (Some(previous), Some(tracer)) = (edge_seq, self.cfg.tracer.as_ref())
+            && self.cpu.jit_edge_seq != previous
+        {
+            tracer.on_jit_edge_sample(self.cpu.jit_edge_from, self.cpu.jit_edge_to);
+        }
+        Some(stop)
     }
 }
 

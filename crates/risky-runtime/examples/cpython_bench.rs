@@ -10,7 +10,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use risky_runtime::{Caps, Engine, Module, ModuleConfig, RunOutcome, Runtime, RuntimeConfig};
+use risky_runtime::{
+    Caps, Engine, JitEdgeProfiler, Module, ModuleConfig, RunOutcome, Runtime,
+    RuntimeConfig,
+};
 use risky_syscall::LinuxLike;
 use risky_syscall::vfs_v2::{HostDirFs, MountTable};
 
@@ -82,6 +85,11 @@ fn main() {
         .map(|s| s.as_bytes().to_vec())
         .collect();
     cfg.envp = envp;
+    let edge_profiler = std::env::var_os("RISKY_JIT_EDGE_PROFILE")
+        .map(|_| Arc::new(JitEdgeProfiler::default()));
+    if let Some(profiler) = &edge_profiler {
+        cfg.tracer = Some(profiler.clone());
+    }
 
     let handler = LinuxLike::new()
         .with_vfs(MountTable::new().mount(mount_guest, HostDirFs::new(&mount_host).unwrap()));
@@ -143,9 +151,23 @@ fn main() {
     } else {
         String::new()
     };
+    let edge_profile = edge_profiler.as_ref().map_or_else(String::new, |profiler| {
+        let snapshot = profiler.snapshot();
+        let top = snapshot
+            .iter()
+            .take(5)
+            .map(|edge| format!("{:#x}->{:#x}:{}", edge.from, edge.to, edge.samples))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            " edge_samples={} edge_unique={} edge_top={top}",
+            profiler.total_samples(),
+            snapshot.len()
+        )
+    });
     let label = std::env::var("RISKY_BENCH_LABEL").unwrap_or_else(|_| args[1].clone());
     println!(
-        "RESULT engine={label} load_ms={load_ms:.1} instantiate_ms={instantiate_ms:.1} wall_ms={:.1} total_ms={total_ms:.1} instr={instret} mips={mips:.1} ok={ok} outcome={outcome:?} out={out1:?}{clif}{ibc}",
+        "RESULT engine={label} load_ms={load_ms:.1} instantiate_ms={instantiate_ms:.1} wall_ms={:.1} total_ms={total_ms:.1} instr={instret} mips={mips:.1} ok={ok} outcome={outcome:?} out={out1:?}{clif}{ibc}{edge_profile}",
         wall * 1e3
     );
 }

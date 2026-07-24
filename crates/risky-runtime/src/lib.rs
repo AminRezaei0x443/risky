@@ -95,7 +95,7 @@ pub use runtime::{
 };
 pub use risky_syscall::AllocError;
 pub use audit::{syscall_name, SyscallAudit, SyscallRecord};
-pub use tracer::Tracer;
+pub use tracer::{JitEdgeCount, JitEdgeProfiler, Tracer};
 pub use typed::{HostArg, HostArgs, HostInt, StagedArgs, TypedCallError, TypedCallResult};
 
 /// Declare typed wrappers around guest function exports.

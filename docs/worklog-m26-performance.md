@@ -65,3 +65,21 @@ Base: verified Cranelift results at `c03ab3b`
   the wrong boundary—helper and mixed-edge costs exceed saved register loads.
   A future region compiler can reuse the ABI without those transitions.
 - Full report: `docs/bench/m26-register-resident-abi.md`.
+
+## M26.3 — near-zero-cost edge profiler (complete)
+
+- Added `Cpu64` sampled-edge fields and x86 generated-code publication only
+  at the existing 4,096-linked-edge safepoint.
+- Added `Tracer::on_jit_edge_sample` and a reusable `JitEdgeProfiler` with
+  sorted snapshots. Normal linked edges gain no counter, atomic, branch, or
+  callback.
+- Rejected an early design that sampled every IBC miss: a short CPython run
+  produced 553k callbacks. Hot indirect edges are now sampled only after
+  stable IBC hits carry a chain to its normal budget safepoint.
+- Added generated-code and aggregation tests.
+- Five paired real-runtime measurements: CPython collected 18,847 samples
+  across 102 edges at +0.13% median overhead. MicroPython/QuickJS produced
+  zero/one sample because their hot loops are single native self-loops;
+  observed +2–3% deltas there are noise, not sampling work.
+- Six-pair detached-profiler control found no production regression.
+- Full report: `docs/bench/m26-edge-profiler.md`.
