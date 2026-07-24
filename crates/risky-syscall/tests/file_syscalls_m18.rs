@@ -36,6 +36,41 @@ fn put_str(mem: &mut ContigArena, addr: u64, s: &str) {
 }
 
 #[test]
+fn rv64_stat_does_not_overwrite_adjacent_guest_stack() {
+    let root = scratch("stat-size");
+    std::fs::write(root.join("f"), "payload").unwrap();
+    let mut h = LinuxLike::new()
+        .with_vfs(MountTable::new().mount("/data", HostDirFs::new(&root).unwrap()));
+    let mut mem = ContigArena::new(0x1000, 0x8000);
+    mem.map(0x1000, 0x8000, Perm::RW).unwrap();
+    let mut cpu = Cpu64::new();
+
+    let path = 0x1000;
+    let statbuf = 0x2000;
+    put_str(&mut mem, path, "/data/f");
+    // The RV64 ABI ends struct stat at +128. This sentinel models a
+    // compiler's adjacent callee-saved register slot.
+    mem.write_u64(statbuf + 128, 0x0123_4567_89ab_cdef).unwrap();
+
+    let rc = call(
+        &mut h,
+        &mut mem,
+        &mut cpu,
+        nr::NEWFSTATAT,
+        [(-100i64) as u64, path, statbuf, 0, 0, 0],
+    );
+    assert_eq!(rc, 0);
+    assert_eq!(mem.read_u32(statbuf + 16).unwrap() & 0o170000, 0o100000);
+    assert_eq!(mem.read_u64(statbuf + 48).unwrap(), 7);
+    assert_eq!(
+        mem.read_u64(statbuf + 128).unwrap(),
+        0x0123_4567_89ab_cdef
+    );
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
 fn openat_write_read_roundtrip_through_dispatch() {
     let root = scratch("rw");
     let mut h = LinuxLike::new()

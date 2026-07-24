@@ -35,8 +35,8 @@ pub mod mode {
     pub const S_IFCHR: u32 = 0o020000;
 }
 
-/// Minimal Linux-style stat struct (fields zero-padded to 144 bytes by
-/// the syscall handler before this is filled in).
+/// Minimal Linux-style stat struct. The syscall handler serializes this
+/// into Linux's 128-byte RV64 `struct stat` layout.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VfsStat {
     pub mode: u32,

@@ -350,6 +350,9 @@ impl SyscallHandler for LinuxLike {
 }
 
 const ESPIPE: i64 = 29;
+// Linux asm-generic RV64 `struct stat` is 128 bytes. Writing the host
+// x86_64 size (144) corrupts adjacent guest stack slots.
+const RV64_STAT_SIZE: u64 = 128;
 
 impl LinuxLike {
     fn sys_write(&mut self, mem: &mut dyn GuestMemory, fd: u64, buf: u64, len: u64) -> i64 {
@@ -385,7 +388,7 @@ impl LinuxLike {
             Ok(p) => p,
             Err(e) => return e,
         };
-        for i in 0..144u64 {
+        for i in 0..RV64_STAT_SIZE {
             if mem.write_u8(statbuf + i, 0).is_err() {
                 return -EFAULT;
             }
@@ -625,7 +628,7 @@ impl LinuxLike {
     }
 
     fn sys_fstat(&mut self, mem: &mut dyn GuestMemory, fd: u64, statbuf: u64) -> i64 {
-        for i in 0..144u64 {
+        for i in 0..RV64_STAT_SIZE {
             if mem.write_u8(statbuf + i, 0).is_err() {
                 return -EFAULT;
             }
