@@ -1062,7 +1062,7 @@ fn compile_normal(
         .iter()
         .map(|(ldr_site, target_pc)| {
             let pool_offset = e.pc();
-            e.raw_u64(jit_exit_to_runtime as usize as u64);
+            e.raw_u64(jit_exit_to_runtime as *const () as usize as u64);
             // Patch the LDR's imm19 to point at this pool entry.
             let off = pool_offset as i32 - *ldr_site as i32;
             debug_assert!(off & 0x3 == 0, "pool offset misaligned");
@@ -2199,7 +2199,7 @@ fn emit_inline_store_at(e: &mut Emit, size: StoreSize, base: Reg) {
 ///   <bump instret>
 ///   <decrement link budget>
 ///   b.mi slow_label                        ; budget exhausted → ret
-///   <hash bucket = target & (IBC_SIZE-1)>
+///   <hash bucket = (target >> 1) & (IBC_SIZE-1)>
 ///   <addr = &cpu.ibc[bucket]>
 ///   ldr  tag, [addr, #0]                   ; cached target_pc
 ///   cmp  tag, target
@@ -2246,8 +2246,11 @@ fn emit_jalr_ic(
     let to_slow_budget = e.pc();
     e.b_cond(Cond::MI, 0); // patched below
 
-    // Hash: bucket = target & (IBC_SIZE - 1). IBC_SIZE = 64 = 2^6.
-    e.and_imm_lowbits(T_RS1, T_RS2, 6); // T_RS1 = bucket (0..63)
+    // RV64GC instruction addresses are two-byte aligned. Drop the
+    // always-zero bit before masking, otherwise a 64-row table exposes
+    // only 32 usable buckets.
+    e.lsr_imm64(T_RS1, T_RS2, 1);
+    e.and_imm_lowbits(T_RS1, T_RS1, 6); // T_RS1 = bucket (0..63)
 
     // Compute &ibc[bucket] = CPU_BASE + ibc_base_off + bucket * 16.
     let ibc_off = ibc_base_off();
@@ -3883,7 +3886,7 @@ pub fn compile_ir_for(block: &ir::Block, backend: BackendKind) -> Option<Compile
         .iter()
         .map(|(ldr_site, target_pc)| {
             let pool_offset = e.pc();
-            e.raw_u64(jit_exit_to_runtime as usize as u64);
+            e.raw_u64(jit_exit_to_runtime as *const () as usize as u64);
             let off = pool_offset as i32 - *ldr_site as i32;
             debug_assert!(off & 0x3 == 0, "pool offset misaligned");
             let imm19 = ((off >> 2) as u32) & 0x0007_ffff;

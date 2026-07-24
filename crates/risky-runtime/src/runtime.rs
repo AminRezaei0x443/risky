@@ -1333,9 +1333,10 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
             t.on_jit_dispatch(pc, hit);
         }
         // Refill the IBC bucket for this `pc` so a subsequent JALR
-        // miss to this same target finds the entry inline. The hash
-        // is identical to what the JIT emits: `pc & (IBC_SIZE - 1)`.
-        let bucket = (pc as usize) & (risky_core::cpu::IBC_SIZE - 1);
+        // miss to this same target finds the entry inline. The helper
+        // is shared conceptually with both native emitters: discard the
+        // always-zero RV64GC alignment bit before applying the mask.
+        let bucket = risky_core::cpu::ibc_bucket(pc);
         self.cpu.ibc[bucket] = risky_core::cpu::IbcEntry {
             target_pc: pc,
             entry: fn_ptr as u64,
@@ -1442,7 +1443,7 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
         if let Some(t) = &self.cfg.tracer {
             t.on_jit_dispatch(pc, hit);
         }
-        let bucket = (pc as usize) & (risky_core::cpu::IBC_SIZE - 1);
+        let bucket = risky_core::cpu::ibc_bucket(pc);
         self.cpu.ibc[bucket] = risky_core::cpu::IbcEntry {
             target_pc: pc,
             entry: fn_ptr as u64,

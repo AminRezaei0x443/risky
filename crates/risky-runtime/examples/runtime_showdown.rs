@@ -79,12 +79,22 @@ fn run_risky(engine: &str, elf: &[u8], prog: &str, mem: usize, guest_args: &[&st
 
     let out = String::from_utf8_lossy(&rt.syscalls.captured_stdout);
     let out = out.lines().next().unwrap_or("").to_string();
+    let ibc = if std::env::var_os("RISKY_JIT_IBC_STATS").is_some() {
+        format!(
+            " ibc_hits={} ibc_misses={} ibc_budget_exits={}",
+            rt.cpu().jit_ibc_hits,
+            rt.cpu().jit_ibc_misses,
+            rt.cpu().jit_ibc_budget_exits,
+        )
+    } else {
+        String::new()
+    };
     let (status, extra) = match outcome {
         RunOutcome::Exited(0) => ("ok".to_string(), String::new()),
         other => ("fail".to_string(), format!(" outcome={other:?}")),
     };
     println!(
-        "RESULT engine={engine} wall_ms={wall:.1} instr={} exit={status} out=\"{out}\"{extra}",
+        "RESULT engine={engine} wall_ms={wall:.1} instr={} exit={status} out=\"{out}\"{extra}{ibc}",
         rt.cpu().instret
     );
 }

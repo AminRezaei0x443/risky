@@ -87,6 +87,32 @@ fn jit_link_budget_off() -> i32 {
 }
 
 #[inline]
+fn ibc_base_off() -> i32 {
+    core::mem::offset_of!(Cpu64, ibc) as i32
+}
+
+#[inline]
+fn jit_ibc_hits_off() -> i32 {
+    core::mem::offset_of!(Cpu64, jit_ibc_hits) as i32
+}
+
+#[inline]
+fn jit_ibc_misses_off() -> i32 {
+    core::mem::offset_of!(Cpu64, jit_ibc_misses) as i32
+}
+
+#[inline]
+fn jit_ibc_budget_exits_off() -> i32 {
+    core::mem::offset_of!(Cpu64, jit_ibc_budget_exits) as i32
+}
+
+#[inline]
+fn ibc_stats_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RISKY_JIT_IBC_STATS").is_some())
+}
+
+#[inline]
 fn jit_fault_off() -> i32 {
     core::mem::offset_of!(Cpu64, jit_fault) as i32
 }
@@ -482,13 +508,7 @@ fn emit_instr(
             emit_linked_exit(e, link_sites, target);
         }
         Jalr { rd, rs1, imm } => {
-            load_xreg(e, Reg64::Rdx, rs1);
-            e.add_ri32(Reg64::Rdx, imm as i32);
-            e.and_ri32(Reg64::Rdx, -2);
-            write_xreg_imm(e, rd, pc.wrapping_add(length));
-            e.mov_mr64(Reg64::Rdi, pc_off(), Reg64::Rdx);
-            emit_bump_instret(e, retired);
-            emit_return(e, STOP_NEXT_BLOCK);
+            emit_jalr_ic(e, pc, length, rd, rs1, imm, retired);
         }
         Mret => emit_xret_helper(e, retired, true),
         Sret => emit_xret_helper(e, retired, false),
@@ -1042,6 +1062,78 @@ fn emit_linked_exit(e: &mut Emit, link_sites: &mut Vec<PendingLinkSite>, target_
     e.patch_rel32(zero_after, runtime_exit);
     emit_return(e, STOP_NEXT_BLOCK);
     link_sites.push(PendingLinkSite { disp_off, target_pc });
+}
+
+/// Emit an inline indirect-branch-cache probe for x86_64 JALR.
+///
+/// On a tag hit this tail-calls the already-compiled target block without
+/// returning through Rust's dispatcher. A miss exits normally; the runtime
+/// compiles/looks up the target and fills the same cache row. The linked-block
+/// budget remains the safepoint mechanism for limits and cancellation.
+fn emit_jalr_ic(
+    e: &mut Emit,
+    pc: u64,
+    length: u64,
+    rd: u8,
+    rs1: u8,
+    imm: i64,
+    retired: u32,
+) {
+    debug_assert_eq!(risky_core::cpu::IBC_SIZE, 64);
+    let stats = ibc_stats_enabled();
+
+    // RDX is kept live as the exact guest target throughout the probe.
+    load_xreg(e, Reg64::Rdx, rs1);
+    e.add_ri32(Reg64::Rdx, imm as i32);
+    e.and_ri32(Reg64::Rdx, -2);
+    write_xreg_imm(e, rd, pc.wrapping_add(length));
+    e.mov_mr64(Reg64::Rdi, pc_off(), Reg64::Rdx);
+    emit_bump_instret(e, retired);
+
+    // Preserve the existing x86 linking-budget semantics: no tail-call when
+    // entering with zero, and the decrement that reaches zero is a safepoint.
+    e.mov_rm64(Reg64::Rax, Reg64::Rdi, jit_link_budget_off());
+    e.test_rr64(Reg64::Rax, Reg64::Rax);
+    let zero_before = e.jcc_rel32(XCond::E);
+    e.sub_ri32(Reg64::Rax, 1);
+    e.mov_mr64(Reg64::Rdi, jit_link_budget_off(), Reg64::Rax);
+    e.test_rr64(Reg64::Rax, Reg64::Rax);
+    let zero_after = e.jcc_rel32(XCond::E);
+
+    // RV64GC PCs are two-byte aligned. Hashing the raw address wastes bit
+    // zero and leaves half of a 64-row table unreachable.
+    e.mov_rr64(Reg64::Rcx, Reg64::Rdx);
+    e.shift_ri64(Reg64::Rcx, Shift::Shr, 1);
+    e.and_ri32(Reg64::Rcx, (risky_core::cpu::IBC_SIZE - 1) as i32);
+    e.shift_ri64(Reg64::Rcx, Shift::Shl, 4); // sizeof(IbcEntry) = 16
+    e.add_rr64(Reg64::Rcx, Reg64::Rdi);
+
+    e.mov_rm64(Reg64::Rax, Reg64::Rcx, ibc_base_off());
+    e.cmp_rr64(Reg64::Rax, Reg64::Rdx);
+    let miss = e.jcc_rel32(XCond::Ne);
+
+    if stats {
+        e.add_m64_imm32(Reg64::Rdi, jit_ibc_hits_off(), 1);
+    }
+    e.mov_rm64(Reg64::Rax, Reg64::Rcx, ibc_base_off() + 8);
+    restore_args(e);
+    emit_epilogue(e);
+    e.jmp_rax();
+
+    let miss_label = e.len();
+    e.patch_rel32(miss, miss_label);
+    if stats {
+        e.add_m64_imm32(Reg64::Rdi, jit_ibc_misses_off(), 1);
+    }
+    emit_return(e, STOP_NEXT_BLOCK);
+
+    let budget_label = e.len();
+    e.patch_rel32(zero_before, budget_label);
+    e.patch_rel32(zero_after, budget_label);
+    if stats {
+        e.add_m64_imm32(Reg64::Rdi, jit_ibc_budget_exits_off(), 1);
+    }
+    emit_return(e, STOP_NEXT_BLOCK);
 }
 
 fn finish_link_sites(e: &mut Emit, pending: Vec<PendingLinkSite>) -> Vec<LinkSite> {
@@ -2049,8 +2141,12 @@ const fn shift_ext(op: Shift) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{compile_block, compile_block_for, BackendKind, Emit, Reg64, STOP_NEXT_BLOCK, STOP_UNSUPPORTED};
+    use super::{
+        BackendKind, Emit, Reg64, STOP_NEXT_BLOCK, STOP_UNSUPPORTED, compile_block,
+        compile_block_for,
+    };
     use crate::{lower, ExecMem};
+    use risky_core::cpu::{IbcEntry, ibc_bucket};
     use risky_core::decode::Instr;
     use risky_core::{Cpu64, GuestMemory, Predecoded, PredecodedRegion};
     use risky_core::JIT_LINK_BUDGET;
@@ -2118,6 +2214,112 @@ mod tests {
         assert_eq!(cpu.xregs[10], 42);
         assert_eq!(cpu.pc, 0x1008);
         assert_eq!(cpu.instret, 2);
+    }
+
+    #[test]
+    fn jalr_inline_cache_hits_and_collision_misses() {
+        const SOURCE_PC: u64 = 0x1000;
+        const TARGET_PC: u64 = 0x1080;
+        const COLLIDING_PC: u64 = TARGET_PC + 128;
+
+        let mut pre = Predecoded::new();
+        // jalr ra, 0(t0)
+        pre.push_region(PredecodedRegion::from_bytes(
+            SOURCE_PC,
+            &0x0002_80e7u32.to_le_bytes(),
+        ));
+        // addi a0, x0, 42; ebreak
+        let target_words = [0x02a0_0513u32, 0x0010_0073u32];
+        let target_bytes: Vec<u8> = target_words
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        pre.push_region(PredecodedRegion::from_bytes(TARGET_PC, &target_bytes));
+
+        let source = compile_block(&pre, SOURCE_PC).expect("compile JALR source");
+        let target = compile_block(&pre, TARGET_PC).expect("compile target");
+        let mut source_mem = ExecMem::alloc(source.bytes.len()).unwrap();
+        source_mem.write(&source.bytes);
+        source_mem.finalize();
+        let mut target_mem = ExecMem::alloc(target.bytes.len()).unwrap();
+        target_mem.write(&target.bytes);
+        target_mem.finalize();
+        let source_fn: extern "C" fn(
+            *mut Cpu64,
+            *mut risky_memory::ContigArena,
+        ) -> u64 = unsafe { source_mem.as_fn() };
+        let target_fn: extern "C" fn(
+            *mut Cpu64,
+            *mut risky_memory::ContigArena,
+        ) -> u64 = unsafe { target_mem.as_fn() };
+
+        let mut arena = risky_memory::ContigArena::new(0, 4096);
+        let mut cpu = Cpu64::new();
+        cpu.pc = SOURCE_PC;
+        cpu.xregs[5] = TARGET_PC;
+        cpu.jit_link_budget = 2;
+        cpu.ibc[ibc_bucket(TARGET_PC)] = IbcEntry {
+            target_pc: TARGET_PC,
+            entry: target_fn as usize as u64,
+        };
+
+        // One native call executes both blocks: the JALR probe tail-calls
+        // the cached target instead of returning STOP_NEXT_BLOCK.
+        assert_eq!(
+            source_fn(&raw mut cpu, &raw mut arena),
+            STOP_UNSUPPORTED
+        );
+        assert_eq!(cpu.xregs[1], SOURCE_PC + 4);
+        assert_eq!(cpu.xregs[10], 42);
+        assert_eq!(cpu.pc, TARGET_PC + 4);
+        assert_eq!(cpu.instret, 2);
+
+        // A tag collision must not jump to the wrong native block.
+        assert_eq!(ibc_bucket(TARGET_PC), ibc_bucket(COLLIDING_PC));
+        cpu = Cpu64::new();
+        cpu.pc = SOURCE_PC;
+        cpu.xregs[5] = TARGET_PC;
+        cpu.jit_link_budget = 2;
+        cpu.ibc[ibc_bucket(TARGET_PC)] = IbcEntry {
+            target_pc: COLLIDING_PC,
+            entry: target_fn as usize as u64,
+        };
+        assert_eq!(
+            source_fn(&raw mut cpu, &raw mut arena),
+            STOP_NEXT_BLOCK
+        );
+        assert_eq!(cpu.xregs[10], 0);
+        assert_eq!(cpu.pc, TARGET_PC);
+        assert_eq!(cpu.instret, 1);
+    }
+
+    #[test]
+    fn jalr_target_zero_is_not_a_false_hit_in_an_empty_cache() {
+        let mut pre = Predecoded::new();
+        pre.push_region(PredecodedRegion::from_bytes(
+            0x1000,
+            &0x0002_80e7u32.to_le_bytes(), // jalr ra, 0(t0)
+        ));
+        let source = compile_block(&pre, 0x1000).expect("compile JALR source");
+        let mut source_mem = ExecMem::alloc(source.bytes.len()).unwrap();
+        source_mem.write(&source.bytes);
+        source_mem.finalize();
+        let source_fn: extern "C" fn(
+            *mut Cpu64,
+            *mut risky_memory::ContigArena,
+        ) -> u64 = unsafe { source_mem.as_fn() };
+        let mut cpu = Cpu64::new();
+        cpu.pc = 0x1000;
+        cpu.xregs[5] = 0;
+        cpu.jit_link_budget = 2;
+        let mut arena = risky_memory::ContigArena::new(0, 4096);
+
+        assert_eq!(
+            source_fn(&raw mut cpu, &raw mut arena),
+            STOP_NEXT_BLOCK
+        );
+        assert_eq!(cpu.pc, 0);
+        assert_eq!(cpu.instret, 1);
     }
 
     #[test]

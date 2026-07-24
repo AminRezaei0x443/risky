@@ -133,9 +133,19 @@ fn main() {
     };
     #[cfg(not(feature = "cranelift"))]
     let clif = String::new();
+    let ibc = if std::env::var_os("RISKY_JIT_IBC_STATS").is_some() {
+        format!(
+            " ibc_hits={} ibc_misses={} ibc_budget_exits={}",
+            rt.cpu().jit_ibc_hits,
+            rt.cpu().jit_ibc_misses,
+            rt.cpu().jit_ibc_budget_exits,
+        )
+    } else {
+        String::new()
+    };
     let label = std::env::var("RISKY_BENCH_LABEL").unwrap_or_else(|_| args[1].clone());
     println!(
-        "RESULT engine={label} load_ms={load_ms:.1} instantiate_ms={instantiate_ms:.1} wall_ms={:.1} total_ms={total_ms:.1} instr={instret} mips={mips:.1} ok={ok} outcome={outcome:?} out={out1:?}{clif}",
+        "RESULT engine={label} load_ms={load_ms:.1} instantiate_ms={instantiate_ms:.1} wall_ms={:.1} total_ms={total_ms:.1} instr={instret} mips={mips:.1} ok={ok} outcome={outcome:?} out={out1:?}{clif}{ibc}",
         wall * 1e3
     );
 }

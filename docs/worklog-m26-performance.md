@@ -1,0 +1,46 @@
+# M26 performance worklog
+
+Branch: `milestones/m26-performance`
+
+Worktree: `/root/invariant/risky-m26-performance`
+
+Base: verified Cranelift results at `c03ab3b`
+
+## M26.1 — x86_64 inline JALR cache (complete)
+
+- Captured fresh real-runtime baseline data before changing the hot path.
+- Found an architecture-parity gap: AArch64 probed `Cpu64::ibc` inline, while
+  x86_64 returned through Rust for every guest indirect jump.
+- Implemented the x86_64 probe with the existing linked-block budget.
+- Changed the direct-map hash on runtime/x86_64/AArch64 from raw low PC bits
+  to `(pc >> 1) & 63`, using all rows for two-byte-aligned RV64GC code.
+- Made empty rows unambiguous for legal guest target address zero.
+- Added zero-production-cost, opt-in generated-code hit/miss/budget counters.
+- Added hit, collision, target-zero, and full-row-utilization tests.
+- Installed the AArch64 Rust target and cross-checked the revised emitter.
+  New rustc 1.97 required explicit unsafe blocks around pre-existing AArch64
+  cache-maintenance assembly and pointer-first function-item casts; fixed
+  those narrow cross-build blockers.
+- Ran six balanced, interleaved old/new pairs on CPython, MicroPython, and
+  QuickJS. Median paired gains: neutral startup, +7.5% CPython sum, +5.7%
+  CPython sort, +17.9% MicroPython fib, +41.1% QuickJS loop.
+- Full report: `docs/bench/m26-x86-jalr-ibc.md`.
+
+### Bottlenecks and resolution
+
+- Initial sequential matrices showed host-frequency/outlier noise. Kept the
+  raw data, then reran old and new executables interleaved from independent
+  worktrees with alternating order.
+- Instrumentation could have biased the result. Diagnostic counters were
+  compiled only in separate runs; reported timings use blocks with no counter
+  increments.
+- The old hash's lost alignment bit was obvious analytically, but performance
+  attribution between hashing and inline dispatch could not be isolated
+  without adding a benchmark-only runtime mode to production configuration.
+  The report therefore claims the measured gain for the combined M26.1
+  change, and separately proves full hash-row utilization.
+- `cargo fmt --check` under rustfmt 1.97 reports a large pre-existing
+  workspace-wide formatting delta. It was not auto-applied because mixing
+  thousands of unrelated style changes into M26.1 would destroy reviewability.
+  `git diff --check`, clippy `-D warnings`, rustdoc `-D warnings`, the full
+  release suite, and the AArch64 cross-check are clean.
