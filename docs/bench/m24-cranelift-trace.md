@@ -1,5 +1,13 @@
 # Trace JIT — bringing the AOT win to a running guest (2026-07-23)
 
+> **Verification update (2026-07-24):** the stable-loop gains reproduce, but
+> the CPython number below combined tracing with blanket per-block Cranelift,
+> used a non-representative `-Os`/switch-dispatch guest, and lacked separate
+> profiling/compile-cost counters. The independent rerun fixes those issues
+> and narrows the conclusion: the current single-path policy loses on CPython,
+> but cheaper profiling and multi-exit/static regions remain open. See
+> [`m24-cranelift-verification.md`](m24-cranelift-verification.md).
+
 The whole-program AOT lab (`m24-cranelift-aot.md`) showed the ceiling: give
 Cranelift a whole loop as one function, with guest registers held in host
 registers across iterations, and it runs ~4× the per-block JIT. The per-block
@@ -95,13 +103,12 @@ Across the whole M24 arc the curve is now fully pinned, on real workloads:
 Cranelift's benefit is governed by how much *stable, straight-line* hot code
 you can hand it in one unit. When that exists — a tight loop, a loop with a
 call, a recurrence — the trace JIT delivers up to **10×** live. CPython
-specifically denies it: its hot path is neither stable nor straight-line, so
-neither a per-block tier nor a single-trace JIT helps, and only a
-**trace-tree / meta-tracing** design (multiple guarded traces per head with
-specialization — PyPy's approach, a far larger system) could. That is now a
-measured conclusion, not a hypothesis: we built the trace JIT, proved it
-correct, showed it hits the AOT ceiling live on stable loops, and showed
-exactly where and why CPython escapes it.
+specifically defeats this implementation: its hot path is neither stable nor
+straight-line, so neither the current per-block tier nor its single-path trace
+policy helps. The follow-up verification shows that the stronger claim
+("only PyPy-scale meta-tracing could win") was not established:
+low-overhead sampling, benefit-driven admission, multi-exit regions, and
+static hot-function compilation remain untested.
 
 ## Reproduce
 

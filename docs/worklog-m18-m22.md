@@ -343,3 +343,44 @@ measured it on real workloads.
   loops (and hits the AOT ceiling), but CPython escapes both per-block and
   single-trace tiers; only a trace-tree / meta-tracing design (PyPy-scale)
   could win there. Report `docs/bench/m24-cranelift-trace.md`.
+
+## M24.6 — independent verification + blocker audit — 2026-07-24
+
+Performed in the isolated `codex/verify-cranelift-results` worktree.
+
+- Rebuilt CPython from a clean tree and found the prior fixture was `-Os`
+  without computed gotos. Made the build reproducible and representative:
+  static RV64 CPython 3.12.3, `-O3`, computed-goto dispatch.
+- The new guest initially failed identically in ref/fast/JIT. Root cause was
+  a real syscall ABI bug: risky wrote 144 bytes for RV64 `struct stat`;
+  Linux RV64 uses 128 bytes. This overwrote CPython's adjacent saved `s2`.
+  Fixed and pinned with a sentinel regression; computed-goto CPython now exits
+  cleanly in all three engines with identical retired counts.
+- Separated per-block Cranelift, trace profiling, trace-only, adaptive trace,
+  and the old combined configuration. On computed-goto CPython the old
+  combined setup reproduces at 0.20–0.40×, but trace-only is 0.33–0.64× and
+  profiling alone costs 3–14%. The old number was accurate for the combined
+  configuration, not a clean measurement of tracing.
+- Added trace exit/compile/coverage counters, bounded recording, exact
+  remaining-fuel iteration budgets, exact single-step tails, and adaptive
+  low-value deoptimization. A 100,003-instruction regression now stops
+  exactly at 100,003.
+- The full feature suite exposed a host segfault: SparsePages could enter the
+  direct Cranelift path even though its generated memory probes assume
+  ContigArena layout. Restricted that path by backend; all eight sparse tests
+  (including musl hello) now pass with `cranelift` enabled.
+- Legacy CPython trace diagnostics show the actual failure mode:
+  99.45% low-value exits, 118 installed traces, 3.49 MiB emitted, and
+  1.42 seconds recording/compiling during a 2.36-second `sum(2M)` run.
+- Added a bounds-guarded AOT mode. Flat bounds checks cost 26–29% on the
+  memory-intensive hash/memsum cases; the prior unguarded AOT figures are
+  codegen ceilings, not sandbox-equivalent throughput.
+- Reproduced stable-region wins with fresh `n=5` samples: trace 8.47× on
+  callloop and 3.59× on mix; AOT 1.54–11.96× depending on workload.
+- Corrected the M24.5 conclusion: the current single-linear-trace policy is
+  blocked on CPython, but "only PyPy-scale meta-tracing can win" was not
+  established. Cheap sampling, benefit-driven admission, bounded code
+  budgets, multi-exit regions, and static hot-function regions remain open.
+
+Full report: `docs/bench/m24-cranelift-verification.md`; raw pinned-core data
+is under `docs/bench/data/m24-cranelift-verification-*.txt`.

@@ -1,5 +1,11 @@
 # Pushing Cranelift as far as it goes — measured (2026-07-23)
 
+> **Verification update (2026-07-24):** the per-block result reproduces on a
+> clean `-O3` computed-goto CPython build. The follow-up also separates
+> per-block, profiling-only, trace-only, and combined costs, and corrects the
+> AOT memory-sandbox comparison. See
+> [`m24-cranelift-verification.md`](m24-cranelift-verification.md).
+
 Goal: take the Cranelift tier from the M24 experiment (per-block, terminating,
 ALU-only — *slower* than risky's own JIT on CPython) and push it with every
 technique that could help, measuring each on a **real workload** (real

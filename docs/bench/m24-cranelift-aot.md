@@ -1,5 +1,11 @@
 # Cranelift AOT (whole-program) — experiment (2026-07-23)
 
+> **Verification update (2026-07-24):** the wide-region speedups reproduce.
+> A new bounds-guarded mode shows a 26–29% cost on memory-intensive cases;
+> the original trusted-flat-memory numbers are therefore upper bounds rather
+> than sandbox-equivalent throughput. See
+> [`m24-cranelift-verification.md`](m24-cranelift-verification.md).
+
 Follow-up to `m24-cranelift-tier.md`. That report measured Cranelift wired
 as a **per-block** tier and found it 1.4–2.0× *slower* than risky's own JIT
 on CPython. The diagnosis was that the loss came from the *integration*
