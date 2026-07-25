@@ -67,6 +67,8 @@
 
 #[cfg(feature = "experimental-async")]
 mod async_run;
+#[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+pub mod aot;
 mod audit;
 mod caps;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]

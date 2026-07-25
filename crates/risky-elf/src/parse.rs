@@ -79,6 +79,22 @@ pub struct SectionHeader {
     pub sh_entsize: u64,
 }
 
+/// One symbol-table row with the fields needed by offline code discovery.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ElfSymbol {
+    /// Symbol name from the table's linked string table.
+    pub name: String,
+    /// Guest virtual address.
+    pub value: u64,
+    /// Declared byte size. Zero-sized assembler labels are retained by
+    /// [`Elf64::symbols`] but excluded from [`Elf64::function_symbols`].
+    pub size: u64,
+    /// ELF symbol type (`STT_*`, low four bits of `st_info`).
+    pub symbol_type: u8,
+    /// Section index. Zero denotes `SHN_UNDEF`.
+    pub section_index: u16,
+}
+
 impl<'a> Elf64<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, ElfError> {
         if bytes.len() < 64 {
@@ -173,6 +189,35 @@ impl<'a> Elf64<'a> {
     /// `.symtab`). Returns name -> value (guest virtual address).
     pub fn symbols(&self) -> Result<BTreeMap<String, u64>, ElfError> {
         let mut out = BTreeMap::new();
+        for symbol in self.symbol_rows()? {
+            out.insert(symbol.name, symbol.value);
+        }
+        Ok(out)
+    }
+
+    /// Return defined, non-empty `STT_FUNC` symbols in address order.
+    ///
+    /// This is the symbol-guided discovery surface used by the hybrid AOT
+    /// compiler. It deliberately does not infer functions from arbitrary
+    /// labels: stripped binaries need a separate recursive-discovery path.
+    pub fn function_symbols(&self) -> Result<Vec<ElfSymbol>, ElfError> {
+        const STT_FUNC: u8 = 2;
+        let mut out: Vec<_> = self
+            .symbol_rows()?
+            .into_iter()
+            .filter(|symbol| {
+                symbol.symbol_type == STT_FUNC
+                    && symbol.section_index != 0
+                    && symbol.value != 0
+                    && symbol.size != 0
+            })
+            .collect();
+        out.sort_by_key(|symbol| (symbol.value, symbol.size, symbol.name.clone()));
+        Ok(out)
+    }
+
+    fn symbol_rows(&self) -> Result<Vec<ElfSymbol>, ElfError> {
+        let mut out = Vec::new();
         let shdrs = self.section_headers()?;
         for sh in &shdrs {
             if sh.sh_type != SHT_SYMTAB {
@@ -206,13 +251,19 @@ impl<'a> Elf64<'a> {
             let mut p = sym_off;
             while p + entsz <= sym_end {
                 let st_name = u32(self.bytes, p);
+                let st_info = self.bytes[p + 4];
                 let st_value = u64(self.bytes, p + 8);
                 let st_size = u64(self.bytes, p + 0x10);
                 let st_shndx = u16(self.bytes, p + 6);
-                let _ = (st_size, st_shndx); // surfaced when needed
                 if st_name != 0 {
                     if let Some(name) = cstr(strbytes, st_name as usize) {
-                        out.insert(name.to_string(), st_value);
+                        out.push(ElfSymbol {
+                            name: name.to_string(),
+                            value: st_value,
+                            size: st_size,
+                            symbol_type: st_info & 0x0f,
+                            section_index: st_shndx,
+                        });
                     }
                 }
                 p += entsz;
