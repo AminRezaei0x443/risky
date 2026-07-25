@@ -26,9 +26,9 @@
 //! the trace manages `cpu.instret` itself and returns a STOP code with
 //! `cpu.pc` at the resume point.
 
-use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{types, AbiParam, Block as ClifBlock, InstBuilder, MemFlags, Value};
 use cranelift_codegen::Context;
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::{AbiParam, Block as ClifBlock, InstBuilder, MemFlags, Value, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -210,11 +210,28 @@ enum ExitPc {
 #[derive(Clone, Copy, Debug)]
 pub enum TraceTerm {
     /// Conditional branch. `recorded_taken` = the recorder took the branch.
-    Branch { cond: Cond, rs1: u8, rs2: u8, taken_pc: u64, fall_pc: u64, recorded_taken: bool },
+    Branch {
+        cond: Cond,
+        rs1: u8,
+        rs2: u8,
+        taken_pc: u64,
+        fall_pc: u64,
+        recorded_taken: bool,
+    },
     /// Direct jump (`jal`); `target_pc` is the next recorded block.
-    Jump { target_pc: u64, link_reg: u8, link_pc: u64 },
+    Jump {
+        target_pc: u64,
+        link_reg: u8,
+        link_pc: u64,
+    },
     /// Indirect jump (`jalr`); guard `computed == recorded_target`.
-    Indirect { rs1: u8, imm: i64, link_reg: u8, link_pc: u64, recorded_target: u64 },
+    Indirect {
+        rs1: u8,
+        imm: i64,
+        link_reg: u8,
+        link_pc: u64,
+        recorded_target: u64,
+    },
 }
 
 impl TraceTerm {
@@ -222,11 +239,22 @@ impl TraceTerm {
     #[must_use]
     pub fn recorded_succ(&self) -> u64 {
         match *self {
-            TraceTerm::Branch { taken_pc, fall_pc, recorded_taken, .. } => {
-                if recorded_taken { taken_pc } else { fall_pc }
+            TraceTerm::Branch {
+                taken_pc,
+                fall_pc,
+                recorded_taken,
+                ..
+            } => {
+                if recorded_taken {
+                    taken_pc
+                } else {
+                    fall_pc
+                }
             }
             TraceTerm::Jump { target_pc, .. } => target_pc,
-            TraceTerm::Indirect { recorded_target, .. } => recorded_target,
+            TraceTerm::Indirect {
+                recorded_target, ..
+            } => recorded_target,
         }
     }
 }
@@ -246,6 +274,51 @@ pub struct TraceBlock {
 pub struct RecordedTrace {
     pub head_pc: u64,
     pub blocks: Vec<TraceBlock>,
+}
+
+/// A region branch preserves both architectural successors. Either successor
+/// may stay inside the region when its block was observed during recording;
+/// otherwise it is a precise side exit.
+#[derive(Clone, Debug)]
+pub enum RegionTerm {
+    /// Conditional branch with both architectural successors.
+    Branch {
+        cond: Cond,
+        rs1: u8,
+        rs2: u8,
+        taken_pc: u64,
+        fall_pc: u64,
+    },
+    /// Direct jump.
+    Jump {
+        target_pc: u64,
+        link_reg: u8,
+        link_pc: u64,
+    },
+    /// Indirect jump with every target observed while forming the region.
+    Indirect {
+        rs1: u8,
+        imm: i64,
+        link_reg: u8,
+        link_pc: u64,
+        targets: Vec<u64>,
+    },
+}
+
+/// One block in a multi-exit hot region.
+#[derive(Clone)]
+pub struct RegionBlock {
+    pub start_pc: u64,
+    pub body: Vec<(u64, Instr, u64)>,
+    pub instr_count: u32,
+    pub term: RegionTerm,
+}
+
+/// A cyclic hot subgraph compiled as one Cranelift function.
+#[derive(Clone)]
+pub struct RecordedRegion {
+    pub head_pc: u64,
+    pub blocks: Vec<RegionBlock>,
 }
 
 /// Only these instructions can appear in a trace body (RV64IM + mem + the
@@ -294,20 +367,29 @@ impl T<'_> {
         self.b.seal_block(blk);
         for r in 1..32u8 {
             let v = self.b.use_var(self.xr[r as usize]);
-            self.b.ins().store(MemFlags::trusted(), v, self.cpu, cb::xreg_off(r));
+            self.b
+                .ins()
+                .store(MemFlags::trusted(), v, self.cpu, cb::xreg_off(r));
         }
-        let cur = self.b.ins().load(types::I64, MemFlags::trusted(), self.cpu, cb::instret_off());
+        let cur = self
+            .b
+            .ins()
+            .load(types::I64, MemFlags::trusted(), self.cpu, cb::instret_off());
         let ret = self.b.use_var(self.retired);
         let mut add = self.b.ins().iadd(cur, ret);
         if extra > 0 {
             add = self.b.ins().iadd_imm(add, i64::from(extra));
         }
-        self.b.ins().store(MemFlags::trusted(), add, self.cpu, cb::instret_off());
+        self.b
+            .ins()
+            .store(MemFlags::trusted(), add, self.cpu, cb::instret_off());
         let pcv = match exit_pc {
             ExitPc::Const(c) => self.b.ins().iconst(types::I64, c as i64),
             ExitPc::Val(v) => v,
         };
-        self.b.ins().store(MemFlags::trusted(), pcv, self.cpu, cb::pc_off());
+        self.b
+            .ins()
+            .store(MemFlags::trusted(), pcv, self.cpu, cb::pc_off());
         let c = self.b.ins().iconst(types::I64, code as i64);
         self.b.ins().return_(&[c]);
     }
@@ -363,8 +445,14 @@ pub fn compile_trace(tr: &RecordedTrace) -> Option<CompiledBlock> {
             cb::cond_cc(cond)?;
         }
     }
-    let needs_load = tr.blocks.iter().any(|b| b.body.iter().any(|(_, i, _)| is_load(i)));
-    let needs_store = tr.blocks.iter().any(|b| b.body.iter().any(|(_, i, _)| is_store(i)));
+    let needs_load = tr
+        .blocks
+        .iter()
+        .any(|b| b.body.iter().any(|(_, i, _)| is_load(i)));
+    let needs_store = tr
+        .blocks
+        .iter()
+        .any(|b| b.body.iter().any(|(_, i, _)| is_store(i)));
 
     let isa = cb::host_isa();
     let ptr = isa.pointer_type();
@@ -386,7 +474,10 @@ pub fn compile_trace(tr: &RecordedTrace) -> Option<CompiledBlock> {
             if pc == tr.head_pc {
                 return Some(header);
             }
-            tr.blocks.iter().position(|x| x.start_pc == pc).map(|i| bodyblk[i])
+            tr.blocks
+                .iter()
+                .position(|x| x.start_pc == pc)
+                .map(|i| bodyblk[i])
         };
 
         let xr: [Variable; 32] = std::array::from_fn(|i| Variable::from_u32(i as u32));
@@ -405,7 +496,9 @@ pub fn compile_trace(tr: &RecordedTrace) -> Option<CompiledBlock> {
         let mem = b.block_params(entry)[1];
         let iteration_budget = b.block_params(entry)[2];
         for r in 1..32u8 {
-            let v = b.ins().load(types::I64, MemFlags::trusted(), cpu, cb::xreg_off(r));
+            let v = b
+                .ins()
+                .load(types::I64, MemFlags::trusted(), cpu, cb::xreg_off(r));
             b.def_var(xr[r as usize], v);
         }
         let z = b.ins().iconst(types::I64, 0);
@@ -413,21 +506,59 @@ pub fn compile_trace(tr: &RecordedTrace) -> Option<CompiledBlock> {
         b.def_var(iters, iteration_budget);
         let load_win = needs_load.then(|| {
             (
-                b.ins().load(types::I64, MemFlags::trusted(), mem, cb::arena_load_base_off()),
-                b.ins().load(types::I64, MemFlags::trusted(), mem, cb::arena_load_size_off()),
-                b.ins().load(types::I64, MemFlags::trusted(), mem, cb::arena_load_host_off()),
+                b.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    mem,
+                    cb::arena_load_base_off(),
+                ),
+                b.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    mem,
+                    cb::arena_load_size_off(),
+                ),
+                b.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    mem,
+                    cb::arena_load_host_off(),
+                ),
             )
         });
         let store_win = needs_store.then(|| {
             (
-                b.ins().load(types::I64, MemFlags::trusted(), mem, cb::arena_store_base_off()),
-                b.ins().load(types::I64, MemFlags::trusted(), mem, cb::arena_store_size_off()),
-                b.ins().load(types::I64, MemFlags::trusted(), mem, cb::arena_store_host_off()),
+                b.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    mem,
+                    cb::arena_store_base_off(),
+                ),
+                b.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    mem,
+                    cb::arena_store_size_off(),
+                ),
+                b.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    mem,
+                    cb::arena_store_host_off(),
+                ),
             )
         });
         b.ins().jump(header, &[]);
 
-        let mut t = T { b, cpu, xr, retired, iters, load_win, store_win };
+        let mut t = T {
+            b,
+            cpu,
+            xr,
+            retired,
+            iters,
+            load_win,
+            store_win,
+        };
 
         // Loop header: budget check, then fall into the first trace block.
         t.b.switch_to_block(header);
@@ -460,14 +591,23 @@ pub fn compile_trace(tr: &RecordedTrace) -> Option<CompiledBlock> {
             let succ = blk.term.recorded_succ();
             let cont = pc_to_blk(succ)?;
             match blk.term {
-                TraceTerm::Jump { link_reg, link_pc, .. } => {
+                TraceTerm::Jump {
+                    link_reg, link_pc, ..
+                } => {
                     if link_reg != 0 {
                         let v = t.b.ins().iconst(types::I64, link_pc as i64);
                         t.wr(link_reg, v);
                     }
                     t.b.ins().jump(cont, &[]);
                 }
-                TraceTerm::Branch { cond, rs1, rs2, taken_pc, fall_pc, recorded_taken } => {
+                TraceTerm::Branch {
+                    cond,
+                    rs1,
+                    rs2,
+                    taken_pc,
+                    fall_pc,
+                    recorded_taken,
+                } => {
                     let cc = cb::cond_cc(cond).expect("checked");
                     let l = t.rd(rs1);
                     let r = t.rd(rs2);
@@ -481,7 +621,13 @@ pub fn compile_trace(tr: &RecordedTrace) -> Option<CompiledBlock> {
                     }
                     t.side_exit(exit, ExitPc::Const(other_pc), 0, TRACE_EXIT_BRANCH);
                 }
-                TraceTerm::Indirect { rs1, imm, link_reg, link_pc, recorded_target } => {
+                TraceTerm::Indirect {
+                    rs1,
+                    imm,
+                    link_reg,
+                    link_pc,
+                    recorded_target,
+                } => {
                     let base = t.rd(rs1);
                     let raw = t.b.ins().iadd_imm(base, imm);
                     let tgt = t.b.ins().band_imm(raw, -2);
@@ -489,7 +635,9 @@ pub fn compile_trace(tr: &RecordedTrace) -> Option<CompiledBlock> {
                         let v = t.b.ins().iconst(types::I64, link_pc as i64);
                         t.wr(link_reg, v);
                     }
-                    let hit = t.b.ins().icmp_imm(IntCC::Equal, tgt, recorded_target as i64);
+                    let hit =
+                        t.b.ins()
+                            .icmp_imm(IntCC::Equal, tgt, recorded_target as i64);
                     let exit = t.b.create_block();
                     t.b.ins().brif(hit, cont, &[], exit, &[]);
                     // Mispredicted indirect: resume at the computed target.
@@ -519,7 +667,10 @@ pub fn compile_trace(tr: &RecordedTrace) -> Option<CompiledBlock> {
     };
     if !compiled.buffer.relocs().is_empty() {
         if std::env::var_os("RISKY_TRACE_DEBUG").is_some() {
-            eprintln!("trace has {} relocs, bailing", compiled.buffer.relocs().len());
+            eprintln!(
+                "trace has {} relocs, bailing",
+                compiled.buffer.relocs().len()
+            );
         }
         return None;
     }
@@ -533,15 +684,370 @@ pub fn compile_trace(tr: &RecordedTrace) -> Option<CompiledBlock> {
     })
 }
 
+/// Compile a multi-exit hot region into one Cranelift function.
+///
+/// Unlike [`compile_trace`], conditional branches retain every observed
+/// in-region successor and indirect dispatch may target several observed
+/// blocks. Only edges leaving the recorded subgraph flush architectural state
+/// and return to Runtime.
+#[must_use]
+pub fn compile_region(region: &RecordedRegion) -> Option<CompiledBlock> {
+    if region.blocks.is_empty()
+        || !region
+            .blocks
+            .iter()
+            .any(|block| block.start_pc == region.head_pc)
+    {
+        return None;
+    }
+    for block in &region.blocks {
+        if block
+            .body
+            .iter()
+            .any(|(_, instr, _)| !cb::direct_supported(instr))
+        {
+            return None;
+        }
+        if let RegionTerm::Branch { cond, .. } = block.term {
+            cb::cond_cc(cond)?;
+        }
+    }
+
+    let needs_load = region
+        .blocks
+        .iter()
+        .any(|block| block.body.iter().any(|(_, instr, _)| is_load(instr)));
+    let needs_store = region
+        .blocks
+        .iter()
+        .any(|block| block.body.iter().any(|(_, instr, _)| is_store(instr)));
+
+    let isa = cb::host_isa();
+    let ptr = isa.pointer_type();
+    let mut ctx = Context::new();
+    ctx.func.signature.params.push(AbiParam::new(ptr));
+    ctx.func.signature.params.push(AbiParam::new(ptr));
+    ctx.func.signature.params.push(AbiParam::new(types::I64));
+    ctx.func.signature.returns.push(AbiParam::new(types::I64));
+
+    let mut fbctx = FunctionBuilderContext::new();
+    {
+        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        let header = builder.create_block();
+        let body_blocks: Vec<ClifBlock> = region
+            .blocks
+            .iter()
+            .map(|_| builder.create_block())
+            .collect();
+        let by_pc: std::collections::HashMap<u64, usize> = region
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(index, block)| (block.start_pc, index))
+            .collect();
+        let internal = |pc: u64| -> Option<ClifBlock> {
+            if pc == region.head_pc {
+                Some(header)
+            } else {
+                by_pc.get(&pc).map(|&index| body_blocks[index])
+            }
+        };
+
+        let xr: [Variable; 32] = std::array::from_fn(|index| Variable::from_u32(index as u32));
+        let retired = Variable::from_u32(32);
+        let iters = Variable::from_u32(33);
+        for &var in &xr {
+            builder.declare_var(var, types::I64);
+        }
+        builder.declare_var(retired, types::I64);
+        builder.declare_var(iters, types::I64);
+
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        let cpu = builder.block_params(entry)[0];
+        let mem = builder.block_params(entry)[1];
+        let iteration_budget = builder.block_params(entry)[2];
+        for reg in 1..32u8 {
+            let value = builder
+                .ins()
+                .load(types::I64, MemFlags::trusted(), cpu, cb::xreg_off(reg));
+            builder.def_var(xr[reg as usize], value);
+        }
+        let zero = builder.ins().iconst(types::I64, 0);
+        builder.def_var(retired, zero);
+        builder.def_var(iters, iteration_budget);
+        let load_win = needs_load.then(|| {
+            (
+                builder.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    mem,
+                    cb::arena_load_base_off(),
+                ),
+                builder.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    mem,
+                    cb::arena_load_size_off(),
+                ),
+                builder.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    mem,
+                    cb::arena_load_host_off(),
+                ),
+            )
+        });
+        let store_win = needs_store.then(|| {
+            (
+                builder.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    mem,
+                    cb::arena_store_base_off(),
+                ),
+                builder.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    mem,
+                    cb::arena_store_size_off(),
+                ),
+                builder.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    mem,
+                    cb::arena_store_host_off(),
+                ),
+            )
+        });
+        builder.ins().jump(header, &[]);
+
+        let mut translator = T {
+            b: builder,
+            cpu,
+            xr,
+            retired,
+            iters,
+            load_win,
+            store_win,
+        };
+
+        translator.b.switch_to_block(header);
+        let remaining = translator.b.use_var(translator.iters);
+        let spent = translator.b.ins().icmp_imm(IntCC::Equal, remaining, 0);
+        let budget_exit = translator.b.create_block();
+        let run = translator.b.create_block();
+        translator.b.ins().brif(spent, budget_exit, &[], run, &[]);
+        translator.b.seal_block(run);
+        translator.side_exit(
+            budget_exit,
+            ExitPc::Const(region.head_pc),
+            0,
+            STOP_NEXT_BLOCK,
+        );
+        translator.b.switch_to_block(run);
+        let decremented = translator.b.ins().iadd_imm(remaining, -1);
+        translator.b.def_var(translator.iters, decremented);
+        let head_index = *by_pc.get(&region.head_pc)?;
+        translator.b.ins().jump(body_blocks[head_index], &[]);
+
+        for (index, block) in region.blocks.iter().enumerate() {
+            translator.b.switch_to_block(body_blocks[index]);
+            let mut partial = 0u32;
+            for &(pc, instr, len) in &block.body {
+                emit_body_instr(&mut translator, instr, pc, partial);
+                partial += if len == 8 { 2 } else { 1 };
+            }
+            let current = translator.b.use_var(translator.retired);
+            let bumped = translator
+                .b
+                .ins()
+                .iadd_imm(current, i64::from(block.instr_count));
+            translator.b.def_var(translator.retired, bumped);
+
+            match &block.term {
+                RegionTerm::Jump {
+                    target_pc,
+                    link_reg,
+                    link_pc,
+                } => {
+                    if *link_reg != 0 {
+                        let link = translator.b.ins().iconst(types::I64, *link_pc as i64);
+                        translator.wr(*link_reg, link);
+                    }
+                    if let Some(target) = internal(*target_pc) {
+                        translator.b.ins().jump(target, &[]);
+                    } else {
+                        let exit = translator.b.create_block();
+                        translator.b.ins().jump(exit, &[]);
+                        translator.side_exit(exit, ExitPc::Const(*target_pc), 0, TRACE_EXIT_BRANCH);
+                    }
+                }
+                RegionTerm::Branch {
+                    cond,
+                    rs1,
+                    rs2,
+                    taken_pc,
+                    fall_pc,
+                } => {
+                    let left = translator.rd(*rs1);
+                    let right = translator.rd(*rs2);
+                    let condition = translator.b.ins().icmp(
+                        cb::cond_cc(*cond).expect("validated"),
+                        left,
+                        right,
+                    );
+                    let taken = internal(*taken_pc);
+                    let fall = internal(*fall_pc);
+                    match (taken, fall) {
+                        (Some(taken), Some(fall)) => {
+                            translator.b.ins().brif(condition, taken, &[], fall, &[]);
+                        }
+                        (Some(taken), None) => {
+                            let exit = translator.b.create_block();
+                            translator.b.ins().brif(condition, taken, &[], exit, &[]);
+                            translator.side_exit(
+                                exit,
+                                ExitPc::Const(*fall_pc),
+                                0,
+                                TRACE_EXIT_BRANCH,
+                            );
+                        }
+                        (None, Some(fall)) => {
+                            let exit = translator.b.create_block();
+                            translator.b.ins().brif(condition, exit, &[], fall, &[]);
+                            translator.side_exit(
+                                exit,
+                                ExitPc::Const(*taken_pc),
+                                0,
+                                TRACE_EXIT_BRANCH,
+                            );
+                        }
+                        (None, None) => {
+                            let taken_exit = translator.b.create_block();
+                            let fall_exit = translator.b.create_block();
+                            translator
+                                .b
+                                .ins()
+                                .brif(condition, taken_exit, &[], fall_exit, &[]);
+                            translator.side_exit(
+                                taken_exit,
+                                ExitPc::Const(*taken_pc),
+                                0,
+                                TRACE_EXIT_BRANCH,
+                            );
+                            translator.side_exit(
+                                fall_exit,
+                                ExitPc::Const(*fall_pc),
+                                0,
+                                TRACE_EXIT_BRANCH,
+                            );
+                        }
+                    }
+                }
+                RegionTerm::Indirect {
+                    rs1,
+                    imm,
+                    link_reg,
+                    link_pc,
+                    targets,
+                } => {
+                    let base = translator.rd(*rs1);
+                    let raw = translator.b.ins().iadd_imm(base, *imm);
+                    let target_value = translator.b.ins().band_imm(raw, -2);
+                    if *link_reg != 0 {
+                        let link = translator.b.ins().iconst(types::I64, *link_pc as i64);
+                        translator.wr(*link_reg, link);
+                    }
+                    let internal_targets: Vec<_> = targets
+                        .iter()
+                        .filter_map(|&pc| internal(pc).map(|block| (pc, block)))
+                        .collect();
+                    if internal_targets.is_empty() {
+                        let exit = translator.b.create_block();
+                        translator.b.ins().jump(exit, &[]);
+                        translator.side_exit(
+                            exit,
+                            ExitPc::Val(target_value),
+                            0,
+                            TRACE_EXIT_INDIRECT,
+                        );
+                    } else {
+                        for (target_index, &(target_pc, target_block)) in
+                            internal_targets.iter().enumerate()
+                        {
+                            let hit = translator.b.ins().icmp_imm(
+                                IntCC::Equal,
+                                target_value,
+                                target_pc as i64,
+                            );
+                            let miss = translator.b.create_block();
+                            translator.b.ins().brif(hit, target_block, &[], miss, &[]);
+                            if target_index + 1 == internal_targets.len() {
+                                translator.side_exit(
+                                    miss,
+                                    ExitPc::Val(target_value),
+                                    0,
+                                    TRACE_EXIT_INDIRECT,
+                                );
+                            } else {
+                                translator.b.switch_to_block(miss);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        translator.b.seal_block(header);
+        for &block in &body_blocks {
+            translator.b.seal_block(block);
+        }
+        translator.b.finalize();
+    }
+
+    let mut control = cranelift_codegen::control::ControlPlane::default();
+    let compiled = match ctx.compile(&*isa, &mut control) {
+        Ok(code) => code,
+        Err(error) => {
+            if std::env::var_os("RISKY_TRACE_DEBUG").is_some() {
+                eprintln!("region compile error: {error:?}");
+            }
+            return None;
+        }
+    };
+    if !compiled.buffer.relocs().is_empty() {
+        return None;
+    }
+    Some(CompiledBlock {
+        start_pc: region.head_pc,
+        end_pc: region.head_pc,
+        bytes: compiled.code_buffer().to_vec(),
+        instr_count: 0,
+        link_sites: Vec::new(),
+        linked_entry_offset: None,
+    })
+}
+
 fn is_load(i: &Instr) -> bool {
     matches!(
         i,
-        Instr::Lb { .. } | Instr::Lbu { .. } | Instr::Lh { .. } | Instr::Lhu { .. }
-            | Instr::Lw { .. } | Instr::Lwu { .. } | Instr::Ld { .. }
+        Instr::Lb { .. }
+            | Instr::Lbu { .. }
+            | Instr::Lh { .. }
+            | Instr::Lhu { .. }
+            | Instr::Lw { .. }
+            | Instr::Lwu { .. }
+            | Instr::Ld { .. }
     )
 }
 fn is_store(i: &Instr) -> bool {
-    matches!(i, Instr::Sb { .. } | Instr::Sh { .. } | Instr::Sw { .. } | Instr::Sd { .. })
+    matches!(
+        i,
+        Instr::Sb { .. } | Instr::Sh { .. } | Instr::Sw { .. } | Instr::Sd { .. }
+    )
 }
 
 /// Translate one straight-line body instruction into the trace function.
@@ -550,62 +1056,366 @@ fn is_store(i: &Instr) -> bool {
 fn emit_body_instr(t: &mut T, i: Instr, pc: u64, partial: u32) {
     use Instr as I;
     match i {
-        I::Lui { rd, imm } | I::FusedLuiAddi { rd, imm } => { let v = t.b.ins().iconst(types::I64, imm); t.wr(rd, v); }
-        I::Auipc { rd, imm } | I::FusedAuipcAddi { rd, imm } => { let v = t.b.ins().iconst(types::I64, pc.wrapping_add(imm as u64) as i64); t.wr(rd, v); }
-        I::FusedZext32 { rd, rs1 } => { let a = t.rd(rs1); let lo = t.b.ins().ireduce(types::I32, a); let v = t.b.ins().uextend(types::I64, lo); t.wr(rd, v); }
-        I::FusedSext32 { rd, rs1 } => { let a = t.rd(rs1); let v = t.sext_w(a); t.wr(rd, v); }
-        I::Addi { rd, rs1, imm } => { let a = t.rd(rs1); let v = t.b.ins().iadd_imm(a, imm); t.wr(rd, v); }
-        I::Addiw { rd, rs1, imm } => { let a = t.rd(rs1); let s = t.b.ins().iadd_imm(a, imm); let v = t.sext_w(s); t.wr(rd, v); }
-        I::Andi { rd, rs1, imm } => { let a = t.rd(rs1); let v = t.b.ins().band_imm(a, imm); t.wr(rd, v); }
-        I::Ori { rd, rs1, imm } => { let a = t.rd(rs1); let v = t.b.ins().bor_imm(a, imm); t.wr(rd, v); }
-        I::Xori { rd, rs1, imm } => { let a = t.rd(rs1); let v = t.b.ins().bxor_imm(a, imm); t.wr(rd, v); }
-        I::Slti { rd, rs1, imm } => { let a = t.rd(rs1); let c = t.b.ins().icmp_imm(IntCC::SignedLessThan, a, imm); let v = t.b.ins().uextend(types::I64, c); t.wr(rd, v); }
-        I::Sltiu { rd, rs1, imm } => { let a = t.rd(rs1); let c = t.b.ins().icmp_imm(IntCC::UnsignedLessThan, a, imm); let v = t.b.ins().uextend(types::I64, c); t.wr(rd, v); }
-        I::Slli { rd, rs1, shamt } => { let a = t.rd(rs1); let v = t.b.ins().ishl_imm(a, i64::from(shamt)); t.wr(rd, v); }
-        I::Srli { rd, rs1, shamt } => { let a = t.rd(rs1); let v = t.b.ins().ushr_imm(a, i64::from(shamt)); t.wr(rd, v); }
-        I::Srai { rd, rs1, shamt } => { let a = t.rd(rs1); let v = t.b.ins().sshr_imm(a, i64::from(shamt)); t.wr(rd, v); }
-        I::Slliw { rd, rs1, shamt } => { let a = t.rd(rs1); let s = t.b.ins().ishl_imm(a, i64::from(shamt & 31)); let v = t.sext_w(s); t.wr(rd, v); }
-        I::Srliw { rd, rs1, shamt } => { let a = t.rd(rs1); let a32 = t.b.ins().ireduce(types::I32, a); let lo = t.b.ins().uextend(types::I64, a32); let s = t.b.ins().ushr_imm(lo, i64::from(shamt & 31)); let v = t.sext_w(s); t.wr(rd, v); }
-        I::Sraiw { rd, rs1, shamt } => { let a = t.rd(rs1); let lo32 = t.b.ins().ireduce(types::I32, a); let r = t.b.ins().sshr_imm(lo32, i64::from(shamt & 31)); let v = t.b.ins().sextend(types::I64, r); t.wr(rd, v); }
-        I::Add { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let v = t.b.ins().iadd(a, c); t.wr(rd, v); }
-        I::Sub { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let v = t.b.ins().isub(a, c); t.wr(rd, v); }
-        I::And { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let v = t.b.ins().band(a, c); t.wr(rd, v); }
-        I::Or { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let v = t.b.ins().bor(a, c); t.wr(rd, v); }
-        I::Xor { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let v = t.b.ins().bxor(a, c); t.wr(rd, v); }
-        I::Sll { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let m = t.b.ins().band_imm(c, 63); let v = t.b.ins().ishl(a, m); t.wr(rd, v); }
-        I::Srl { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let m = t.b.ins().band_imm(c, 63); let v = t.b.ins().ushr(a, m); t.wr(rd, v); }
-        I::Sra { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let m = t.b.ins().band_imm(c, 63); let v = t.b.ins().sshr(a, m); t.wr(rd, v); }
-        I::Slt { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let cmp = t.b.ins().icmp(IntCC::SignedLessThan, a, c); let v = t.b.ins().uextend(types::I64, cmp); t.wr(rd, v); }
-        I::Sltu { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let cmp = t.b.ins().icmp(IntCC::UnsignedLessThan, a, c); let v = t.b.ins().uextend(types::I64, cmp); t.wr(rd, v); }
-        I::Addw { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let s = t.b.ins().iadd(a, c); let v = t.sext_w(s); t.wr(rd, v); }
-        I::Subw { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let s = t.b.ins().isub(a, c); let v = t.sext_w(s); t.wr(rd, v); }
-        I::Sllw { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let m = t.b.ins().band_imm(c, 31); let s = t.b.ins().ishl(a, m); let v = t.sext_w(s); t.wr(rd, v); }
-        I::Srlw { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let a32 = t.b.ins().ireduce(types::I32, a); let lo = t.b.ins().uextend(types::I64, a32); let m = t.b.ins().band_imm(c, 31); let s = t.b.ins().ushr(lo, m); let v = t.sext_w(s); t.wr(rd, v); }
-        I::Sraw { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let lo32 = t.b.ins().ireduce(types::I32, a); let bm = t.b.ins().band_imm(c, 31); let m32 = t.b.ins().ireduce(types::I32, bm); let r = t.b.ins().sshr(lo32, m32); let v = t.b.ins().sextend(types::I64, r); t.wr(rd, v); }
-        I::Mul { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let v = t.b.ins().imul(a, c); t.wr(rd, v); }
-        I::Mulw { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let s = t.b.ins().imul(a, c); let v = t.sext_w(s); t.wr(rd, v); }
-        I::Mulh { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let a = t.b.ins().sextend(types::I128, a); let c = t.b.ins().sextend(types::I128, c); let p = t.b.ins().imul(a, c); let hi = t.b.ins().sshr_imm(p, 64); let v = t.b.ins().ireduce(types::I64, hi); t.wr(rd, v); }
-        I::Mulhu { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let a = t.b.ins().uextend(types::I128, a); let c = t.b.ins().uextend(types::I128, c); let p = t.b.ins().imul(a, c); let hi = t.b.ins().ushr_imm(p, 64); let v = t.b.ins().ireduce(types::I64, hi); t.wr(rd, v); }
-        I::Mulhsu { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let a = t.b.ins().sextend(types::I128, a); let c = t.b.ins().uextend(types::I128, c); let p = t.b.ins().imul(a, c); let hi = t.b.ins().sshr_imm(p, 64); let v = t.b.ins().ireduce(types::I64, hi); t.wr(rd, v); }
-        I::Div { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let v = cb::cl_safe_div(&mut t.b, a, c, true); t.wr(rd, v); }
-        I::Divu { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let v = cb::cl_safe_div(&mut t.b, a, c, false); t.wr(rd, v); }
-        I::Rem { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let v = cb::cl_safe_rem(&mut t.b, a, c, true); t.wr(rd, v); }
-        I::Remu { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let v = cb::cl_safe_rem(&mut t.b, a, c, false); t.wr(rd, v); }
-        I::Divw { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let a32 = t.b.ins().ireduce(types::I32, a); let a = t.b.ins().sextend(types::I64, a32); let c32 = t.b.ins().ireduce(types::I32, c); let c = t.b.ins().sextend(types::I64, c32); let r = cb::cl_safe_div(&mut t.b, a, c, true); let v = t.sext_w(r); t.wr(rd, v); }
-        I::Divuw { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let a32 = t.b.ins().ireduce(types::I32, a); let a = t.b.ins().uextend(types::I64, a32); let c32 = t.b.ins().ireduce(types::I32, c); let c = t.b.ins().uextend(types::I64, c32); let r = cb::cl_safe_div(&mut t.b, a, c, false); let v = t.sext_w(r); t.wr(rd, v); }
-        I::Remw { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let a32 = t.b.ins().ireduce(types::I32, a); let a = t.b.ins().sextend(types::I64, a32); let c32 = t.b.ins().ireduce(types::I32, c); let c = t.b.ins().sextend(types::I64, c32); let r = cb::cl_safe_rem(&mut t.b, a, c, true); let v = t.sext_w(r); t.wr(rd, v); }
-        I::Remuw { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let a32 = t.b.ins().ireduce(types::I32, a); let a = t.b.ins().uextend(types::I64, a32); let c32 = t.b.ins().ireduce(types::I32, c); let c = t.b.ins().uextend(types::I64, c32); let r = cb::cl_safe_rem(&mut t.b, a, c, false); let v = t.sext_w(r); t.wr(rd, v); }
-        I::Lb { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_addr(rs1, imm, 1, w, pc, partial); let x = t.b.ins().load(types::I8, MemFlags::trusted(), p, 0); let v = t.b.ins().sextend(types::I64, x); t.wr(rd, v); }
-        I::Lbu { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_addr(rs1, imm, 1, w, pc, partial); let x = t.b.ins().load(types::I8, MemFlags::trusted(), p, 0); let v = t.b.ins().uextend(types::I64, x); t.wr(rd, v); }
-        I::Lh { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_addr(rs1, imm, 2, w, pc, partial); let x = t.b.ins().load(types::I16, MemFlags::trusted(), p, 0); let v = t.b.ins().sextend(types::I64, x); t.wr(rd, v); }
-        I::Lhu { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_addr(rs1, imm, 2, w, pc, partial); let x = t.b.ins().load(types::I16, MemFlags::trusted(), p, 0); let v = t.b.ins().uextend(types::I64, x); t.wr(rd, v); }
-        I::Lw { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_addr(rs1, imm, 4, w, pc, partial); let x = t.b.ins().load(types::I32, MemFlags::trusted(), p, 0); let v = t.b.ins().sextend(types::I64, x); t.wr(rd, v); }
-        I::Lwu { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_addr(rs1, imm, 4, w, pc, partial); let x = t.b.ins().load(types::I32, MemFlags::trusted(), p, 0); let v = t.b.ins().uextend(types::I64, x); t.wr(rd, v); }
-        I::Ld { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_addr(rs1, imm, 8, w, pc, partial); let v = t.b.ins().load(types::I64, MemFlags::trusted(), p, 0); t.wr(rd, v); }
-        I::Sb { rs1, rs2, imm } => { let w = t.store_win.expect("scanned"); let p = t.checked_addr(rs1, imm, 1, w, pc, partial); let x = t.rd(rs2); let x8 = t.b.ins().ireduce(types::I8, x); t.b.ins().store(MemFlags::trusted(), x8, p, 0); }
-        I::Sh { rs1, rs2, imm } => { let w = t.store_win.expect("scanned"); let p = t.checked_addr(rs1, imm, 2, w, pc, partial); let x = t.rd(rs2); let x16 = t.b.ins().ireduce(types::I16, x); t.b.ins().store(MemFlags::trusted(), x16, p, 0); }
-        I::Sw { rs1, rs2, imm } => { let w = t.store_win.expect("scanned"); let p = t.checked_addr(rs1, imm, 4, w, pc, partial); let x = t.rd(rs2); let x32 = t.b.ins().ireduce(types::I32, x); t.b.ins().store(MemFlags::trusted(), x32, p, 0); }
-        I::Sd { rs1, rs2, imm } => { let w = t.store_win.expect("scanned"); let p = t.checked_addr(rs1, imm, 8, w, pc, partial); let x = t.rd(rs2); t.b.ins().store(MemFlags::trusted(), x, p, 0); }
+        I::Lui { rd, imm } | I::FusedLuiAddi { rd, imm } => {
+            let v = t.b.ins().iconst(types::I64, imm);
+            t.wr(rd, v);
+        }
+        I::Auipc { rd, imm } | I::FusedAuipcAddi { rd, imm } => {
+            let v =
+                t.b.ins()
+                    .iconst(types::I64, pc.wrapping_add(imm as u64) as i64);
+            t.wr(rd, v);
+        }
+        I::FusedZext32 { rd, rs1 } => {
+            let a = t.rd(rs1);
+            let lo = t.b.ins().ireduce(types::I32, a);
+            let v = t.b.ins().uextend(types::I64, lo);
+            t.wr(rd, v);
+        }
+        I::FusedSext32 { rd, rs1 } => {
+            let a = t.rd(rs1);
+            let v = t.sext_w(a);
+            t.wr(rd, v);
+        }
+        I::Addi { rd, rs1, imm } => {
+            let a = t.rd(rs1);
+            let v = t.b.ins().iadd_imm(a, imm);
+            t.wr(rd, v);
+        }
+        I::Addiw { rd, rs1, imm } => {
+            let a = t.rd(rs1);
+            let s = t.b.ins().iadd_imm(a, imm);
+            let v = t.sext_w(s);
+            t.wr(rd, v);
+        }
+        I::Andi { rd, rs1, imm } => {
+            let a = t.rd(rs1);
+            let v = t.b.ins().band_imm(a, imm);
+            t.wr(rd, v);
+        }
+        I::Ori { rd, rs1, imm } => {
+            let a = t.rd(rs1);
+            let v = t.b.ins().bor_imm(a, imm);
+            t.wr(rd, v);
+        }
+        I::Xori { rd, rs1, imm } => {
+            let a = t.rd(rs1);
+            let v = t.b.ins().bxor_imm(a, imm);
+            t.wr(rd, v);
+        }
+        I::Slti { rd, rs1, imm } => {
+            let a = t.rd(rs1);
+            let c = t.b.ins().icmp_imm(IntCC::SignedLessThan, a, imm);
+            let v = t.b.ins().uextend(types::I64, c);
+            t.wr(rd, v);
+        }
+        I::Sltiu { rd, rs1, imm } => {
+            let a = t.rd(rs1);
+            let c = t.b.ins().icmp_imm(IntCC::UnsignedLessThan, a, imm);
+            let v = t.b.ins().uextend(types::I64, c);
+            t.wr(rd, v);
+        }
+        I::Slli { rd, rs1, shamt } => {
+            let a = t.rd(rs1);
+            let v = t.b.ins().ishl_imm(a, i64::from(shamt));
+            t.wr(rd, v);
+        }
+        I::Srli { rd, rs1, shamt } => {
+            let a = t.rd(rs1);
+            let v = t.b.ins().ushr_imm(a, i64::from(shamt));
+            t.wr(rd, v);
+        }
+        I::Srai { rd, rs1, shamt } => {
+            let a = t.rd(rs1);
+            let v = t.b.ins().sshr_imm(a, i64::from(shamt));
+            t.wr(rd, v);
+        }
+        I::Slliw { rd, rs1, shamt } => {
+            let a = t.rd(rs1);
+            let s = t.b.ins().ishl_imm(a, i64::from(shamt & 31));
+            let v = t.sext_w(s);
+            t.wr(rd, v);
+        }
+        I::Srliw { rd, rs1, shamt } => {
+            let a = t.rd(rs1);
+            let a32 = t.b.ins().ireduce(types::I32, a);
+            let lo = t.b.ins().uextend(types::I64, a32);
+            let s = t.b.ins().ushr_imm(lo, i64::from(shamt & 31));
+            let v = t.sext_w(s);
+            t.wr(rd, v);
+        }
+        I::Sraiw { rd, rs1, shamt } => {
+            let a = t.rd(rs1);
+            let lo32 = t.b.ins().ireduce(types::I32, a);
+            let r = t.b.ins().sshr_imm(lo32, i64::from(shamt & 31));
+            let v = t.b.ins().sextend(types::I64, r);
+            t.wr(rd, v);
+        }
+        I::Add { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let v = t.b.ins().iadd(a, c);
+            t.wr(rd, v);
+        }
+        I::Sub { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let v = t.b.ins().isub(a, c);
+            t.wr(rd, v);
+        }
+        I::And { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let v = t.b.ins().band(a, c);
+            t.wr(rd, v);
+        }
+        I::Or { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let v = t.b.ins().bor(a, c);
+            t.wr(rd, v);
+        }
+        I::Xor { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let v = t.b.ins().bxor(a, c);
+            t.wr(rd, v);
+        }
+        I::Sll { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let m = t.b.ins().band_imm(c, 63);
+            let v = t.b.ins().ishl(a, m);
+            t.wr(rd, v);
+        }
+        I::Srl { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let m = t.b.ins().band_imm(c, 63);
+            let v = t.b.ins().ushr(a, m);
+            t.wr(rd, v);
+        }
+        I::Sra { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let m = t.b.ins().band_imm(c, 63);
+            let v = t.b.ins().sshr(a, m);
+            t.wr(rd, v);
+        }
+        I::Slt { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let cmp = t.b.ins().icmp(IntCC::SignedLessThan, a, c);
+            let v = t.b.ins().uextend(types::I64, cmp);
+            t.wr(rd, v);
+        }
+        I::Sltu { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let cmp = t.b.ins().icmp(IntCC::UnsignedLessThan, a, c);
+            let v = t.b.ins().uextend(types::I64, cmp);
+            t.wr(rd, v);
+        }
+        I::Addw { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let s = t.b.ins().iadd(a, c);
+            let v = t.sext_w(s);
+            t.wr(rd, v);
+        }
+        I::Subw { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let s = t.b.ins().isub(a, c);
+            let v = t.sext_w(s);
+            t.wr(rd, v);
+        }
+        I::Sllw { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let m = t.b.ins().band_imm(c, 31);
+            let s = t.b.ins().ishl(a, m);
+            let v = t.sext_w(s);
+            t.wr(rd, v);
+        }
+        I::Srlw { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let a32 = t.b.ins().ireduce(types::I32, a);
+            let lo = t.b.ins().uextend(types::I64, a32);
+            let m = t.b.ins().band_imm(c, 31);
+            let s = t.b.ins().ushr(lo, m);
+            let v = t.sext_w(s);
+            t.wr(rd, v);
+        }
+        I::Sraw { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let lo32 = t.b.ins().ireduce(types::I32, a);
+            let bm = t.b.ins().band_imm(c, 31);
+            let m32 = t.b.ins().ireduce(types::I32, bm);
+            let r = t.b.ins().sshr(lo32, m32);
+            let v = t.b.ins().sextend(types::I64, r);
+            t.wr(rd, v);
+        }
+        I::Mul { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let v = t.b.ins().imul(a, c);
+            t.wr(rd, v);
+        }
+        I::Mulw { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let s = t.b.ins().imul(a, c);
+            let v = t.sext_w(s);
+            t.wr(rd, v);
+        }
+        I::Mulh { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let a = t.b.ins().sextend(types::I128, a);
+            let c = t.b.ins().sextend(types::I128, c);
+            let p = t.b.ins().imul(a, c);
+            let hi = t.b.ins().sshr_imm(p, 64);
+            let v = t.b.ins().ireduce(types::I64, hi);
+            t.wr(rd, v);
+        }
+        I::Mulhu { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let a = t.b.ins().uextend(types::I128, a);
+            let c = t.b.ins().uextend(types::I128, c);
+            let p = t.b.ins().imul(a, c);
+            let hi = t.b.ins().ushr_imm(p, 64);
+            let v = t.b.ins().ireduce(types::I64, hi);
+            t.wr(rd, v);
+        }
+        I::Mulhsu { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let a = t.b.ins().sextend(types::I128, a);
+            let c = t.b.ins().uextend(types::I128, c);
+            let p = t.b.ins().imul(a, c);
+            let hi = t.b.ins().sshr_imm(p, 64);
+            let v = t.b.ins().ireduce(types::I64, hi);
+            t.wr(rd, v);
+        }
+        I::Div { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let v = cb::cl_safe_div(&mut t.b, a, c, true);
+            t.wr(rd, v);
+        }
+        I::Divu { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let v = cb::cl_safe_div(&mut t.b, a, c, false);
+            t.wr(rd, v);
+        }
+        I::Rem { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let v = cb::cl_safe_rem(&mut t.b, a, c, true);
+            t.wr(rd, v);
+        }
+        I::Remu { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let v = cb::cl_safe_rem(&mut t.b, a, c, false);
+            t.wr(rd, v);
+        }
+        I::Divw { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let a32 = t.b.ins().ireduce(types::I32, a);
+            let a = t.b.ins().sextend(types::I64, a32);
+            let c32 = t.b.ins().ireduce(types::I32, c);
+            let c = t.b.ins().sextend(types::I64, c32);
+            let r = cb::cl_safe_div(&mut t.b, a, c, true);
+            let v = t.sext_w(r);
+            t.wr(rd, v);
+        }
+        I::Divuw { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let a32 = t.b.ins().ireduce(types::I32, a);
+            let a = t.b.ins().uextend(types::I64, a32);
+            let c32 = t.b.ins().ireduce(types::I32, c);
+            let c = t.b.ins().uextend(types::I64, c32);
+            let r = cb::cl_safe_div(&mut t.b, a, c, false);
+            let v = t.sext_w(r);
+            t.wr(rd, v);
+        }
+        I::Remw { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let a32 = t.b.ins().ireduce(types::I32, a);
+            let a = t.b.ins().sextend(types::I64, a32);
+            let c32 = t.b.ins().ireduce(types::I32, c);
+            let c = t.b.ins().sextend(types::I64, c32);
+            let r = cb::cl_safe_rem(&mut t.b, a, c, true);
+            let v = t.sext_w(r);
+            t.wr(rd, v);
+        }
+        I::Remuw { rd, rs1, rs2 } => {
+            let (a, c) = (t.rd(rs1), t.rd(rs2));
+            let a32 = t.b.ins().ireduce(types::I32, a);
+            let a = t.b.ins().uextend(types::I64, a32);
+            let c32 = t.b.ins().ireduce(types::I32, c);
+            let c = t.b.ins().uextend(types::I64, c32);
+            let r = cb::cl_safe_rem(&mut t.b, a, c, false);
+            let v = t.sext_w(r);
+            t.wr(rd, v);
+        }
+        I::Lb { rd, rs1, imm } => {
+            let w = t.load_win.expect("scanned");
+            let p = t.checked_addr(rs1, imm, 1, w, pc, partial);
+            let x = t.b.ins().load(types::I8, MemFlags::trusted(), p, 0);
+            let v = t.b.ins().sextend(types::I64, x);
+            t.wr(rd, v);
+        }
+        I::Lbu { rd, rs1, imm } => {
+            let w = t.load_win.expect("scanned");
+            let p = t.checked_addr(rs1, imm, 1, w, pc, partial);
+            let x = t.b.ins().load(types::I8, MemFlags::trusted(), p, 0);
+            let v = t.b.ins().uextend(types::I64, x);
+            t.wr(rd, v);
+        }
+        I::Lh { rd, rs1, imm } => {
+            let w = t.load_win.expect("scanned");
+            let p = t.checked_addr(rs1, imm, 2, w, pc, partial);
+            let x = t.b.ins().load(types::I16, MemFlags::trusted(), p, 0);
+            let v = t.b.ins().sextend(types::I64, x);
+            t.wr(rd, v);
+        }
+        I::Lhu { rd, rs1, imm } => {
+            let w = t.load_win.expect("scanned");
+            let p = t.checked_addr(rs1, imm, 2, w, pc, partial);
+            let x = t.b.ins().load(types::I16, MemFlags::trusted(), p, 0);
+            let v = t.b.ins().uextend(types::I64, x);
+            t.wr(rd, v);
+        }
+        I::Lw { rd, rs1, imm } => {
+            let w = t.load_win.expect("scanned");
+            let p = t.checked_addr(rs1, imm, 4, w, pc, partial);
+            let x = t.b.ins().load(types::I32, MemFlags::trusted(), p, 0);
+            let v = t.b.ins().sextend(types::I64, x);
+            t.wr(rd, v);
+        }
+        I::Lwu { rd, rs1, imm } => {
+            let w = t.load_win.expect("scanned");
+            let p = t.checked_addr(rs1, imm, 4, w, pc, partial);
+            let x = t.b.ins().load(types::I32, MemFlags::trusted(), p, 0);
+            let v = t.b.ins().uextend(types::I64, x);
+            t.wr(rd, v);
+        }
+        I::Ld { rd, rs1, imm } => {
+            let w = t.load_win.expect("scanned");
+            let p = t.checked_addr(rs1, imm, 8, w, pc, partial);
+            let v = t.b.ins().load(types::I64, MemFlags::trusted(), p, 0);
+            t.wr(rd, v);
+        }
+        I::Sb { rs1, rs2, imm } => {
+            let w = t.store_win.expect("scanned");
+            let p = t.checked_addr(rs1, imm, 1, w, pc, partial);
+            let x = t.rd(rs2);
+            let x8 = t.b.ins().ireduce(types::I8, x);
+            t.b.ins().store(MemFlags::trusted(), x8, p, 0);
+        }
+        I::Sh { rs1, rs2, imm } => {
+            let w = t.store_win.expect("scanned");
+            let p = t.checked_addr(rs1, imm, 2, w, pc, partial);
+            let x = t.rd(rs2);
+            let x16 = t.b.ins().ireduce(types::I16, x);
+            t.b.ins().store(MemFlags::trusted(), x16, p, 0);
+        }
+        I::Sw { rs1, rs2, imm } => {
+            let w = t.store_win.expect("scanned");
+            let p = t.checked_addr(rs1, imm, 4, w, pc, partial);
+            let x = t.rd(rs2);
+            let x32 = t.b.ins().ireduce(types::I32, x);
+            t.b.ins().store(MemFlags::trusted(), x32, p, 0);
+        }
+        I::Sd { rs1, rs2, imm } => {
+            let w = t.store_win.expect("scanned");
+            let p = t.checked_addr(rs1, imm, 8, w, pc, partial);
+            let x = t.rd(rs2);
+            t.b.ins().store(MemFlags::trusted(), x, p, 0);
+        }
         I::Fence | I::FenceI => {}
         other => unreachable!("body_supported pre-validated: {other:?}"),
     }

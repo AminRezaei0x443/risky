@@ -10,13 +10,13 @@ use risky_core::{
     Cpu64, ExitReason, GuestMemory, LoaderMemory, Perm, Predecoded, StepOutcome, Trap, step,
     step_with_instr,
 };
-use std::sync::Arc;
 use risky_elf::{LoadOptions, load_into};
 use risky_memory::{ArenaSnapshot, ContigArena, SparsePages};
 use risky_syscall::{
     AllocError, LinuxLike, LinuxLikeSnapshot, SyscallContext, SyscallHandler, SyscallOutcome,
     extract_args,
 };
+use std::sync::Arc;
 use thiserror::Error;
 
 /// How the run loop terminates.
@@ -84,9 +84,13 @@ impl Engine {
     #[must_use]
     pub fn best() -> Self {
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-        { Engine::Jit }
+        {
+            Engine::Jit
+        }
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        { Engine::Fast }
+        {
+            Engine::Fast
+        }
     }
 }
 
@@ -596,7 +600,8 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
                 // One big RW mapping for [program_break, stack_base).
                 let len = (stack_base - program_break) as usize;
                 if len > 0 {
-                    mem.map(program_break, len, Perm::RW).map_err(RuntimeError::Mem)?;
+                    mem.map(program_break, len, Perm::RW)
+                        .map_err(RuntimeError::Mem)?;
                 }
             }
             HeapLayout {
@@ -619,7 +624,11 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
         };
 
         let mut cpu = Cpu64::new();
-        cpu.pc = if module.entry != 0 { module.entry } else { loaded.entry };
+        cpu.pc = if module.entry != 0 {
+            module.entry
+        } else {
+            loaded.entry
+        };
         if cfg.linux_stack {
             cpu.set_x(2, loaded.initial_sp); // sp = x2
         }
@@ -638,7 +647,12 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
         // `-4096` from guest `mmap` — which glibc-static uses as a valid
         // pointer, faulting early in startup.
         let mut syscalls = syscalls;
-        syscalls.configure_layout(layout.program_break, layout.brk_max, layout.mmap_floor, layout.mmap_top);
+        syscalls.configure_layout(
+            layout.program_break,
+            layout.brk_max,
+            layout.mmap_floor,
+            layout.mmap_top,
+        );
 
         Ok(Self {
             cpu,
@@ -693,7 +707,8 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
             if program_break < stack_base {
                 let len = (stack_base - program_break) as usize;
                 if len > 0 {
-                    mem.map(program_break, len, Perm::RW).map_err(RuntimeError::Mem)?;
+                    mem.map(program_break, len, Perm::RW)
+                        .map_err(RuntimeError::Mem)?;
                 }
             }
             HeapLayout {
@@ -716,7 +731,11 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
         };
 
         let mut cpu = Cpu64::new();
-        cpu.pc = if module.entry != 0 { module.entry } else { loaded.entry };
+        cpu.pc = if module.entry != 0 {
+            module.entry
+        } else {
+            loaded.entry
+        };
         if cfg.linux_stack {
             cpu.set_x(2, loaded.initial_sp);
         }
@@ -730,7 +749,11 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
         };
 
         Ok(Self {
-            cpu, mem, syscalls, tohost_addr, layout,
+            cpu,
+            mem,
+            syscalls,
+            tohost_addr,
+            layout,
             mediator: Arc::new(CapMediator::new(cfg.caps.clone())),
             cfg,
             limit_state: LimitState::new(),
@@ -755,7 +778,8 @@ impl Runtime<LinuxLike, SparsePages> {
     pub fn instantiate_sparse(module: &Module, cfg: RuntimeConfig) -> Result<Self, RuntimeError> {
         let mut rt = Self::instantiate_sparse_with(module, cfg, LinuxLike::new())?;
         let l = rt.layout;
-        rt.syscalls.configure(l.program_break, l.brk_max, l.mmap_floor, l.mmap_top);
+        rt.syscalls
+            .configure(l.program_break, l.brk_max, l.mmap_floor, l.mmap_top);
         Ok(rt)
     }
 
@@ -863,20 +887,24 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     /// for zero-copy reads use [`Runtime::mem`] directly.
     pub fn read_guest(&self, addr: u64, len: usize) -> Result<Vec<u8>, Trap> {
         let mut buf = vec![0u8; len];
-        self.mem.read_bytes(addr, &mut buf).map_err(|_| Trap::LoadFault {
-            pc: self.cpu.pc,
-            addr,
-        })?;
+        self.mem
+            .read_bytes(addr, &mut buf)
+            .map_err(|_| Trap::LoadFault {
+                pc: self.cpu.pc,
+                addr,
+            })?;
         Ok(buf)
     }
 
     /// Write `src` to guest memory starting at `addr`. Requires `W`
     /// permission on every covered address.
     pub fn write_guest(&mut self, addr: u64, src: &[u8]) -> Result<(), Trap> {
-        self.mem.write_bytes(addr, src).map_err(|_| Trap::StoreFault {
-            pc: self.cpu.pc,
-            addr,
-        })
+        self.mem
+            .write_bytes(addr, src)
+            .map_err(|_| Trap::StoreFault {
+                pc: self.cpu.pc,
+                addr,
+            })
     }
 
     /// Mutate the resource [`Limits`] in-place. Embedders use this to
@@ -1082,7 +1110,13 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                     // RISC-V instructions; count both for instret/limit
                     // accounting so the count matches the reference interp.
                     let n = if slot.length == 8 { 2 } else { 1 };
-                    let r = step_with_instr(&mut self.cpu, &mut self.mem, pc, slot.instr, u64::from(slot.length));
+                    let r = step_with_instr(
+                        &mut self.cpu,
+                        &mut self.mem,
+                        pc,
+                        slot.instr,
+                        u64::from(slot.length),
+                    );
                     (r, n)
                 } else {
                     (step(&mut self.cpu, &mut self.mem), 1)
@@ -1147,9 +1181,9 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                         RunMode::TestRunner { .. } => {
                             // Bare-metal test convention: vector to mtvec
                             // with mepc/mcause/mtval set, like real M-mode.
-                            self.cpu.write_csr(0x341, epc);          // mepc
-                            self.cpu.write_csr(0x342, 11);           // mcause = ECALL from M
-                            self.cpu.write_csr(0x343, 0);            // mtval
+                            self.cpu.write_csr(0x341, epc); // mepc
+                            self.cpu.write_csr(0x342, 11); // mcause = ECALL from M
+                            self.cpu.write_csr(0x343, 0); // mtval
                             let mtvec = self.cpu.read_csr(0x305);
                             // Direct mode: PC = mtvec & ~3. (Vectored mode
                             // would offset by cause * 4 for interrupts.)
@@ -1200,9 +1234,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     /// means the guest `ret`-urned to us — the success case.
     pub(crate) fn call_finish(&self, outcome: RunOutcome) -> CallResult {
         match outcome {
-            RunOutcome::Trapped(Trap::InstructionFault { pc })
-                if pc == CALL_RETURN_SENTINEL =>
-            {
+            RunOutcome::Trapped(Trap::InstructionFault { pc }) if pc == CALL_RETURN_SENTINEL => {
                 CallResult::Returned {
                     a0: self.cpu.x(10),
                     a1: self.cpu.x(11),
@@ -1267,9 +1299,12 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
                     .saturating_sub(state.retired)
             };
             #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
-            let stop_code = tracejit
-                .run_or_form(&mut self.cpu, &mut self.mem, &pre, pc, trace_fuel)
-                .or_else(|| self.dispatch_jit(&pre, pc));
+            let stop_code = if tracejit.should_poll(&self.cpu) {
+                tracejit.run_or_form(&mut self.cpu, &mut self.mem, &pre, pc, trace_fuel)
+            } else {
+                None
+            }
+            .or_else(|| self.dispatch_jit(&pre, pc));
             #[cfg(not(all(feature = "cranelift", target_arch = "x86_64")))]
             let stop_code = self.dispatch_jit(&pre, pc);
             let retired_now = self.cpu.instret.wrapping_sub(pre_instret);
@@ -1319,12 +1354,7 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
         let (fn_ptr, linked_fn_ptr, resident_abi, hit) = match self.jit_local.entry(pc) {
             std::collections::hash_map::Entry::Occupied(e) => {
                 let local = e.into_mut().as_ref()?;
-                (
-                    local.fn_ptr,
-                    local.linked_fn_ptr,
-                    local.resident_abi,
-                    true,
-                )
+                (local.fn_ptr, local.linked_fn_ptr, local.resident_abi, true)
             }
             std::collections::hash_map::Entry::Vacant(slot) => {
                 let local = self
@@ -1342,12 +1372,7 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
                         keepalive: arc,
                     });
                 let local = slot.insert(local).as_ref()?;
-                (
-                    local.fn_ptr,
-                    local.linked_fn_ptr,
-                    local.resident_abi,
-                    false,
-                )
+                (local.fn_ptr, local.linked_fn_ptr, local.resident_abi, false)
             }
         };
         if let Some(t) = &self.cfg.tracer {
@@ -1382,11 +1407,7 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
         let mem_ptr = &raw mut self.mem;
         let f: extern "C" fn(*mut Cpu64, *mut ContigArena) -> u64 =
             unsafe { std::mem::transmute::<usize, _>(fn_ptr) };
-        let edge_seq = self
-            .cfg
-            .tracer
-            .as_ref()
-            .map(|_| self.cpu.jit_edge_seq);
+        let edge_seq = self.cfg.tracer.as_ref().map(|_| self.cpu.jit_edge_seq);
         let stop = f(cpu_ptr, mem_ptr);
         if let (Some(previous), Some(tracer)) = (edge_seq, self.cfg.tracer.as_ref())
             && self.cpu.jit_edge_seq != previous
@@ -1465,12 +1486,7 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
         let (fn_ptr, linked_fn_ptr, resident_abi, hit) = match self.jit_local.entry(pc) {
             std::collections::hash_map::Entry::Occupied(e) => {
                 let local = e.into_mut().as_ref()?;
-                (
-                    local.fn_ptr,
-                    local.linked_fn_ptr,
-                    local.resident_abi,
-                    true,
-                )
+                (local.fn_ptr, local.linked_fn_ptr, local.resident_abi, true)
             }
             std::collections::hash_map::Entry::Vacant(slot) => {
                 let local = self
@@ -1488,12 +1504,7 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
                         keepalive: arc,
                     });
                 let local = slot.insert(local).as_ref()?;
-                (
-                    local.fn_ptr,
-                    local.linked_fn_ptr,
-                    local.resident_abi,
-                    false,
-                )
+                (local.fn_ptr, local.linked_fn_ptr, local.resident_abi, false)
             }
         };
         if let Some(t) = &self.cfg.tracer {
@@ -1520,11 +1531,7 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
         let mem_ptr = &raw mut self.mem;
         let f: extern "C" fn(*mut Cpu64, *mut SparsePages) -> u64 =
             unsafe { std::mem::transmute::<usize, _>(fn_ptr) };
-        let edge_seq = self
-            .cfg
-            .tracer
-            .as_ref()
-            .map(|_| self.cpu.jit_edge_seq);
+        let edge_seq = self.cfg.tracer.as_ref().map(|_| self.cpu.jit_edge_seq);
         let stop = f(cpu_ptr, mem_ptr);
         if let (Some(previous), Some(tracer)) = (edge_seq, self.cfg.tracer.as_ref())
             && self.cpu.jit_edge_seq != previous
@@ -1649,7 +1656,8 @@ impl Runtime<LinuxLike> {
     pub fn instantiate(module: &Module, cfg: RuntimeConfig) -> Result<Self, RuntimeError> {
         let mut rt = Self::instantiate_with(module, cfg, LinuxLike::new())?;
         let l = rt.layout;
-        rt.syscalls.configure(l.program_break, l.brk_max, l.mmap_floor, l.mmap_top);
+        rt.syscalls
+            .configure(l.program_break, l.brk_max, l.mmap_floor, l.mmap_top);
         Ok(rt)
     }
 
@@ -1710,7 +1718,9 @@ impl Runtime<LinuxLike> {
     /// Also clears the cumulative [`LimitState`] — a reset starts a
     /// fresh budget.
     pub fn reset(&mut self, snap: &Snapshot) -> Result<(), RuntimeError> {
-        self.mem.restore_from(&snap.arena).map_err(RuntimeError::Mem)?;
+        self.mem
+            .restore_from(&snap.arena)
+            .map_err(RuntimeError::Mem)?;
         self.cpu = snap.cpu.clone();
         self.tohost_addr = snap.tohost_addr;
         self.layout = snap.layout;
@@ -1804,14 +1814,15 @@ impl From<ExitReason> for RunOutcome {
 /// Opt-in via `RISKY_TRACE`; `RISKY_TRACE_THRESHOLD` sets the hotness bar.
 #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
 mod tracejit {
-    use risky_core::{step, Cpu64, Instr, Predecoded, StepOutcome};
+    use risky_core::{Cpu64, Instr, Predecoded, StepOutcome, step};
+    use risky_jit::ExecMem;
     use risky_jit::ir::Cond;
     use risky_jit::trace::{
-        body_supported, compile_trace, note_compiled, note_deoptimized, note_entry, note_installed,
-        note_record_and_compile_ns, note_record_attempt, note_record_failure, RecordedTrace,
-        TraceBlock, TraceTerm, TRACE_EXIT_BRANCH, TRACE_EXIT_INDIRECT,
+        RecordedRegion, RecordedTrace, RegionBlock, RegionTerm, TRACE_EXIT_BRANCH,
+        TRACE_EXIT_INDIRECT, TraceBlock, TraceTerm, body_supported, compile_region, compile_trace,
+        note_compiled, note_deoptimized, note_entry, note_installed, note_record_and_compile_ns,
+        note_record_attempt, note_record_failure,
     };
-    use risky_jit::ExecMem;
     use risky_memory::ContigArena;
     use std::collections::HashMap;
     use std::time::Instant;
@@ -1823,8 +1834,20 @@ mod tracejit {
         _mem: ExecMem,
     }
 
+    const REGION_SAMPLE_SLOTS: usize = 256;
+
+    #[derive(Clone, Copy)]
+    struct SampleHead {
+        pc: u64,
+        count: u32,
+    }
+
     pub(super) struct TraceEngine {
         enabled: bool,
+        region_enabled: bool,
+        region_record_iters: usize,
+        region_sample_threshold: u32,
+        region_min_instrs: u64,
         threshold: u32,
         max_blocks: usize,
         max_record_instrs: u64,
@@ -1832,12 +1855,28 @@ mod tracejit {
         deopt_after: u32,
         exact_fuel_tail: bool,
         hits: HashMap<u64, u32>,
+        sampled_heads: [SampleHead; REGION_SAMPLE_SLOTS],
+        last_edge_sequence: u64,
+        installed_count: usize,
         cache: HashMap<u64, Option<Installed>>,
     }
 
     impl TraceEngine {
         pub(super) fn new() -> Self {
             let enabled = std::env::var_os("RISKY_TRACE").is_some();
+            let region_enabled = std::env::var_os("RISKY_REGION").is_some();
+            let region_record_iters = std::env::var("RISKY_REGION_RECORD_ITERS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(16);
+            let region_sample_threshold = std::env::var("RISKY_REGION_SAMPLE_THRESHOLD")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(8);
+            let region_min_instrs = std::env::var("RISKY_REGION_MIN_INSTRS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(128);
             let threshold = std::env::var("RISKY_TRACE_THRESHOLD")
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -1858,9 +1897,18 @@ mod tracejit {
             let deopt_after = std::env::var("RISKY_TRACE_DEOPT_AFTER")
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .unwrap_or(16);
+                .unwrap_or(if region_enabled { 2 } else { 16 });
+            if std::env::var_os("RISKY_TRACE_DEBUG").is_some() {
+                eprintln!(
+                    "trace engine new: trace={enabled} region={region_enabled} threshold={threshold}"
+                );
+            }
             TraceEngine {
-                enabled,
+                enabled: enabled || region_enabled,
+                region_enabled,
+                region_record_iters,
+                region_sample_threshold,
+                region_min_instrs,
                 threshold,
                 max_blocks,
                 max_record_instrs,
@@ -1868,8 +1916,42 @@ mod tracejit {
                 deopt_after,
                 exact_fuel_tail: false,
                 hits: HashMap::new(),
+                sampled_heads: [SampleHead { pc: 0, count: 0 }; REGION_SAMPLE_SLOTS],
+                last_edge_sequence: 0,
+                installed_count: 0,
                 cache: HashMap::new(),
             }
+        }
+
+        /// Keep the region-disabled and no-candidate hot path outside the
+        /// large recorder/dispatcher function. LLVM can inline this pair of
+        /// comparisons into `run_jit`, avoiding a call on every baseline JIT
+        /// dispatch for workloads whose native-edge sampler never nominates a
+        /// region.
+        #[inline]
+        pub(super) fn should_poll(&self, cpu: &Cpu64) -> bool {
+            self.enabled
+                && (!self.region_enabled
+                    || self.installed_count != 0
+                    || cpu.jit_edge_seq != self.last_edge_sequence)
+        }
+
+        fn sample_slot(pc: u64) -> usize {
+            ((pc >> 1) as usize) & (REGION_SAMPLE_SLOTS - 1)
+        }
+
+        fn note_sample(&mut self, pc: u64) {
+            let slot = &mut self.sampled_heads[Self::sample_slot(pc)];
+            if slot.pc != pc {
+                *slot = SampleHead { pc, count: 1 };
+            } else {
+                slot.count = slot.count.saturating_add(1);
+            }
+        }
+
+        fn sample_count(&self, pc: u64) -> u32 {
+            let slot = self.sampled_heads[Self::sample_slot(pc)];
+            if slot.pc == pc { slot.count } else { 0 }
         }
 
         /// If a trace covers `pc`, run it and return its stop code. Otherwise
@@ -1888,8 +1970,22 @@ mod tracejit {
             if !self.enabled {
                 return None;
             }
+            let new_region_sample =
+                self.region_enabled && cpu.jit_edge_seq != self.last_edge_sequence;
+            if new_region_sample {
+                self.last_edge_sequence = cpu.jit_edge_seq;
+                self.note_sample(cpu.jit_edge_to);
+            }
             if self.exact_fuel_tail {
                 return Some(risky_jit::STOP_UNSUPPORTED);
+            }
+            // With no installed region and no newly sampled edge, the common
+            // baseline-only path is two integer comparisons—no HashMap
+            // lookup. This matters for recursive CPython workloads whose IBC
+            // collisions return to Runtime frequently but never form a
+            // profitable region.
+            if self.region_enabled && !new_region_sample && self.installed_count == 0 {
+                return None;
             }
             if let Some(entry) = self.cache.get_mut(&pc) {
                 let Some(t) = entry else {
@@ -1897,6 +1993,12 @@ mod tracejit {
                 };
                 let fuel_iters = remaining_fuel / t.instrs_per_iteration.max(1);
                 let allowed_iters = self.max_trace_iters.min(fuel_iters);
+                if std::env::var_os("RISKY_TRACE_DEBUG").is_some() {
+                    eprintln!(
+                        "region/trace entry pc={pc:#x} remaining={remaining_fuel} per_iter={} allowed={allowed_iters}",
+                        t.instrs_per_iteration
+                    );
+                }
                 if allowed_iters == 0 {
                     // Preserve exact instruction fuel: the baseline JIT can
                     // execute a linked chain after the trace-head instruction
@@ -1921,6 +2023,7 @@ mod tracejit {
                 let deopt = self.deopt_after != 0 && t.low_value_streak >= self.deopt_after;
                 if deopt {
                     *entry = None;
+                    self.installed_count = self.installed_count.saturating_sub(1);
                     note_deoptimized();
                 }
                 let normalized = match raw_code {
@@ -1929,21 +2032,63 @@ mod tracejit {
                 };
                 return Some(normalized);
             }
-            let c = self.hits.entry(pc).or_insert(0);
-            *c += 1;
-            if *c < self.threshold {
-                return None;
+            if self.region_enabled {
+                if self.sample_count(pc) < self.region_sample_threshold {
+                    // Run the baseline JIT so M26.3 can sample hot linked
+                    // edges. Region formation is driven by those samples,
+                    // not by a callback/counter at every block entry.
+                    return None;
+                }
+            } else {
+                let count = self.hits.entry(pc).or_insert(0);
+                *count += 1;
+                if *count >= self.threshold {
+                    // Fall through and form the linear trace.
+                } else {
+                    // Warm candidates with one precise interpreter step. Falling
+                    // through to the baseline JIT here can execute an entire
+                    // 4,096-linked-block chain after M26.1's inline JALR cache,
+                    // skipping both the requested hotness threshold and an exact
+                    // instruction-fuel boundary.
+                    return Some(risky_jit::STOP_UNSUPPORTED);
+                }
             }
             note_record_attempt();
             let record_budget = remaining_fuel.min(self.max_record_instrs);
             let attempt_started = Instant::now();
-            let installed = record_and_compile(cpu, mem, pre, pc, self.max_blocks, record_budget);
+            let installed = if self.region_enabled {
+                record_region_and_compile(
+                    cpu,
+                    mem,
+                    pre,
+                    pc,
+                    RegionRecordConfig {
+                        max_blocks: self.max_blocks,
+                        max_record_instrs: record_budget,
+                        record_iters: self.region_record_iters,
+                        min_region_instrs: self.region_min_instrs,
+                    },
+                )
+            } else {
+                record_and_compile(cpu, mem, pre, pc, self.max_blocks, record_budget)
+            };
             note_record_and_compile_ns(
                 u64::try_from(attempt_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
             );
             if installed.is_some() {
+                self.installed_count += 1;
                 note_installed();
             } else {
+                if std::env::var_os("RISKY_TRACE_DEBUG").is_some() {
+                    eprintln!(
+                        "{} formation failed at pc={pc:#x}",
+                        if self.region_enabled {
+                            "region"
+                        } else {
+                            "trace"
+                        }
+                    );
+                }
                 note_record_failure();
             }
             self.cache.insert(pc, installed);
@@ -1956,10 +2101,20 @@ mod tracejit {
     fn is_terminator(i: &Instr) -> bool {
         matches!(
             i,
-            Instr::Beq { .. } | Instr::Bne { .. } | Instr::Blt { .. } | Instr::Bge { .. }
-                | Instr::Bltu { .. } | Instr::Bgeu { .. }
-                | Instr::Jal { .. } | Instr::Jalr { .. } | Instr::FusedAuipcJalr { .. }
-                | Instr::Ecall | Instr::Ebreak | Instr::Mret | Instr::Sret | Instr::Wfi
+            Instr::Beq { .. }
+                | Instr::Bne { .. }
+                | Instr::Blt { .. }
+                | Instr::Bge { .. }
+                | Instr::Bltu { .. }
+                | Instr::Bgeu { .. }
+                | Instr::Jal { .. }
+                | Instr::Jalr { .. }
+                | Instr::FusedAuipcJalr { .. }
+                | Instr::Ecall
+                | Instr::Ebreak
+                | Instr::Mret
+                | Instr::Sret
+                | Instr::Wfi
         )
     }
 
@@ -1967,7 +2122,14 @@ mod tracejit {
         let br = |cond: Cond, rs1: u8, rs2: u8, imm: i64| {
             let taken_pc = pc.wrapping_add(imm as u64);
             let fall_pc = pc + len;
-            TraceTerm::Branch { cond, rs1, rs2, taken_pc, fall_pc, recorded_taken: succ == taken_pc }
+            TraceTerm::Branch {
+                cond,
+                rs1,
+                rs2,
+                taken_pc,
+                fall_pc,
+                recorded_taken: succ == taken_pc,
+            }
         };
         Some(match i {
             Instr::Beq { rs1, rs2, imm } => br(Cond::EQ, rs1, rs2, imm),
@@ -2055,11 +2217,18 @@ mod tracejit {
                 }
             };
             let succ = term.recorded_succ();
-            blocks.push(TraceBlock { start_pc: start, body, instr_count: count, term });
+            blocks.push(TraceBlock {
+                start_pc: start,
+                body,
+                instr_count: count,
+                term,
+            });
             if succ == head {
-                let tr = RecordedTrace { head_pc: head, blocks };
-                let instrs_per_iteration =
-                    tr.blocks.iter().map(|b| u64::from(b.instr_count)).sum();
+                let tr = RecordedTrace {
+                    head_pc: head,
+                    blocks,
+                };
+                let instrs_per_iteration = tr.blocks.iter().map(|b| u64::from(b.instr_count)).sum();
                 let compile_started = Instant::now();
                 let cb = compile_trace(&tr)?;
                 note_compiled(
@@ -2083,5 +2252,372 @@ mod tracejit {
                 return None;
             }
         }
+    }
+
+    /// Record several complete head-to-head iterations, merge their observed
+    /// blocks/indirect targets into one subgraph, reject any newly-created
+    /// cycle that bypasses the region head, then compile the whole graph.
+    struct RegionRecordConfig {
+        max_blocks: usize,
+        max_record_instrs: u64,
+        record_iters: usize,
+        min_region_instrs: u64,
+    }
+
+    fn record_region_and_compile(
+        cpu: &mut Cpu64,
+        mem: &mut ContigArena,
+        pre: &Predecoded,
+        head: u64,
+        config: RegionRecordConfig,
+    ) -> Option<Installed> {
+        use std::collections::BTreeMap;
+
+        let mut merged: BTreeMap<u64, RegionBlock> = BTreeMap::new();
+        let mut total_recorded = 0u64;
+        let mut max_iteration_instrs = 0u64;
+        for _ in 0..config.record_iters.max(1) {
+            if cpu.pc != head || total_recorded >= config.max_record_instrs {
+                break;
+            }
+            let remaining = config.max_record_instrs - total_recorded;
+            let (blocks, retired) =
+                record_one_iteration(cpu, mem, pre, head, config.max_blocks, remaining)?;
+            total_recorded = total_recorded.saturating_add(retired);
+            max_iteration_instrs = max_iteration_instrs.max(retired);
+            for block in blocks {
+                merge_region_block(&mut merged, block)?;
+                if merged.len() > config.max_blocks {
+                    return None;
+                }
+            }
+        }
+        if merged.is_empty() || max_iteration_instrs == 0 {
+            return None;
+        }
+        let region = RecordedRegion {
+            head_pc: head,
+            blocks: merged.into_values().collect(),
+        };
+        if !cycles_flow_through_head(&region) {
+            return None;
+        }
+        let max_region_instrs = max_region_iteration_instrs(&region)?;
+        if max_region_instrs < config.min_region_instrs {
+            return None;
+        }
+        let compile_started = Instant::now();
+        let compiled = compile_region(&region)?;
+        note_compiled(
+            u64::try_from(compile_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            region.blocks.len() as u64,
+            max_region_instrs,
+            compiled.bytes.len() as u64,
+        );
+        let mut exec = ExecMem::alloc(compiled.bytes.len()).ok()?;
+        exec.write(&compiled.bytes);
+        exec.finalize();
+        let fnptr = exec.as_ptr() as usize;
+        Some(Installed {
+            fnptr,
+            // Fuel uses the maximum complete path observed during formation,
+            // so every admitted region iteration fits the remaining budget.
+            instrs_per_iteration: max_region_instrs,
+            low_value_streak: 0,
+            _mem: exec,
+        })
+    }
+
+    fn record_one_iteration(
+        cpu: &mut Cpu64,
+        mem: &mut ContigArena,
+        pre: &Predecoded,
+        head: u64,
+        max_blocks: usize,
+        max_record_instrs: u64,
+    ) -> Option<(Vec<TraceBlock>, u64)> {
+        let mut blocks = Vec::new();
+        let mut recorded_instrs = 0u64;
+        loop {
+            let start = cpu.pc;
+            let mut body = Vec::new();
+            let mut count = 0u32;
+            let term = loop {
+                let pc = cpu.pc;
+                let slot = *pre.slot(pc)?;
+                let len = u64::from(slot.length);
+                if len == 0 {
+                    return None;
+                }
+                let delta = if slot.length == 8 { 2 } else { 1 };
+                if recorded_instrs.saturating_add(u64::from(delta)) > max_record_instrs {
+                    return None;
+                }
+                if is_terminator(&slot.instr) {
+                    if !step_n(cpu, mem, delta) {
+                        return None;
+                    }
+                    recorded_instrs += u64::from(delta);
+                    count += delta;
+                    break build_term(slot.instr, pc, len, cpu.pc)?;
+                }
+                if !body_supported(&slot.instr) {
+                    return None;
+                }
+                body.push((pc, slot.instr, len));
+                count += delta;
+                if !step_n(cpu, mem, delta) {
+                    return None;
+                }
+                recorded_instrs += u64::from(delta);
+                if body.len() > 8192 {
+                    return None;
+                }
+            };
+            let successor = term.recorded_succ();
+            blocks.push(TraceBlock {
+                start_pc: start,
+                body,
+                instr_count: count,
+                term,
+            });
+            if successor == head {
+                return Some((blocks, recorded_instrs));
+            }
+            if blocks.len() >= max_blocks {
+                return None;
+            }
+        }
+    }
+
+    fn merge_region_block(
+        blocks: &mut std::collections::BTreeMap<u64, RegionBlock>,
+        observed: TraceBlock,
+    ) -> Option<()> {
+        use std::collections::btree_map::Entry;
+
+        match blocks.entry(observed.start_pc) {
+            Entry::Vacant(entry) => {
+                let term = match observed.term {
+                    TraceTerm::Branch {
+                        cond,
+                        rs1,
+                        rs2,
+                        taken_pc,
+                        fall_pc,
+                        ..
+                    } => RegionTerm::Branch {
+                        cond,
+                        rs1,
+                        rs2,
+                        taken_pc,
+                        fall_pc,
+                    },
+                    TraceTerm::Jump {
+                        target_pc,
+                        link_reg,
+                        link_pc,
+                    } => RegionTerm::Jump {
+                        target_pc,
+                        link_reg,
+                        link_pc,
+                    },
+                    TraceTerm::Indirect {
+                        rs1,
+                        imm,
+                        link_reg,
+                        link_pc,
+                        recorded_target,
+                    } => RegionTerm::Indirect {
+                        rs1,
+                        imm,
+                        link_reg,
+                        link_pc,
+                        targets: vec![recorded_target],
+                    },
+                };
+                entry.insert(RegionBlock {
+                    start_pc: observed.start_pc,
+                    body: observed.body,
+                    instr_count: observed.instr_count,
+                    term,
+                });
+            }
+            Entry::Occupied(mut entry) => {
+                let existing = entry.get_mut();
+                if existing.body != observed.body || existing.instr_count != observed.instr_count {
+                    return None;
+                }
+                match (&mut existing.term, observed.term) {
+                    (
+                        RegionTerm::Branch {
+                            cond: left_cond,
+                            rs1: left_rs1,
+                            rs2: left_rs2,
+                            taken_pc: left_taken,
+                            fall_pc: left_fall,
+                        },
+                        TraceTerm::Branch {
+                            cond,
+                            rs1,
+                            rs2,
+                            taken_pc,
+                            fall_pc,
+                            ..
+                        },
+                    ) if *left_cond == cond
+                        && *left_rs1 == rs1
+                        && *left_rs2 == rs2
+                        && *left_taken == taken_pc
+                        && *left_fall == fall_pc => {}
+                    (
+                        RegionTerm::Jump {
+                            target_pc: left_target,
+                            link_reg: left_reg,
+                            link_pc: left_link,
+                        },
+                        TraceTerm::Jump {
+                            target_pc,
+                            link_reg,
+                            link_pc,
+                        },
+                    ) if *left_target == target_pc
+                        && *left_reg == link_reg
+                        && *left_link == link_pc => {}
+                    (
+                        RegionTerm::Indirect {
+                            rs1: left_rs1,
+                            imm: left_imm,
+                            link_reg: left_reg,
+                            link_pc: left_link,
+                            targets,
+                        },
+                        TraceTerm::Indirect {
+                            rs1,
+                            imm,
+                            link_reg,
+                            link_pc,
+                            recorded_target,
+                        },
+                    ) if *left_rs1 == rs1
+                        && *left_imm == imm
+                        && *left_reg == link_reg
+                        && *left_link == link_pc =>
+                    {
+                        if !targets.contains(&recorded_target) {
+                            targets.push(recorded_target);
+                            targets.sort_unstable();
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// Unioning individually cyclic traces can theoretically create a novel
+    /// cycle that never revisits the budgeted head. Reject such a graph.
+    fn cycles_flow_through_head(region: &RecordedRegion) -> bool {
+        let blocks: std::collections::HashMap<_, _> = region
+            .blocks
+            .iter()
+            .map(|block| (block.start_pc, block))
+            .collect();
+        fn successors(term: &RegionTerm) -> Vec<u64> {
+            match term {
+                RegionTerm::Branch {
+                    taken_pc, fall_pc, ..
+                } => vec![*taken_pc, *fall_pc],
+                RegionTerm::Jump { target_pc, .. } => vec![*target_pc],
+                RegionTerm::Indirect { targets, .. } => targets.clone(),
+            }
+        }
+        fn visit(
+            pc: u64,
+            head: u64,
+            blocks: &std::collections::HashMap<u64, &RegionBlock>,
+            colors: &mut std::collections::HashMap<u64, u8>,
+        ) -> bool {
+            if pc == head || !blocks.contains_key(&pc) {
+                return true;
+            }
+            match colors.get(&pc).copied().unwrap_or(0) {
+                1 => return false,
+                2 => return true,
+                _ => {}
+            }
+            colors.insert(pc, 1);
+            let block = blocks[&pc];
+            for next in successors(&block.term) {
+                if !visit(next, head, blocks, colors) {
+                    return false;
+                }
+            }
+            colors.insert(pc, 2);
+            true
+        }
+
+        let mut colors = std::collections::HashMap::new();
+        region
+            .blocks
+            .iter()
+            .filter(|block| block.start_pc != region.head_pc)
+            .all(|block| visit(block.start_pc, region.head_pc, &blocks, &mut colors))
+    }
+
+    /// Maximum instructions on any in-region path from the head back to the
+    /// head (or to a side exit). The graph is acyclic after removing the head,
+    /// as checked above. Using an observed-path maximum is insufficient:
+    /// merging several traces can create a longer legal combination of their
+    /// branches than any one recording happened to take.
+    fn max_region_iteration_instrs(region: &RecordedRegion) -> Option<u64> {
+        let blocks: std::collections::HashMap<_, _> = region
+            .blocks
+            .iter()
+            .map(|block| (block.start_pc, block))
+            .collect();
+        fn successors(term: &RegionTerm) -> Vec<u64> {
+            match term {
+                RegionTerm::Branch {
+                    taken_pc, fall_pc, ..
+                } => vec![*taken_pc, *fall_pc],
+                RegionTerm::Jump { target_pc, .. } => vec![*target_pc],
+                RegionTerm::Indirect { targets, .. } => targets.clone(),
+            }
+        }
+        fn cost(
+            pc: u64,
+            head: u64,
+            blocks: &std::collections::HashMap<u64, &RegionBlock>,
+            memo: &mut std::collections::HashMap<u64, u64>,
+        ) -> Option<u64> {
+            if let Some(&known) = memo.get(&pc) {
+                return Some(known);
+            }
+            let block = blocks.get(&pc)?;
+            let tail = successors(&block.term)
+                .into_iter()
+                .map(|next| {
+                    if next == head || !blocks.contains_key(&next) {
+                        Some(0)
+                    } else {
+                        cost(next, head, blocks, memo)
+                    }
+                })
+                .collect::<Option<Vec<_>>>()?
+                .into_iter()
+                .max()
+                .unwrap_or(0);
+            let total = u64::from(block.instr_count).saturating_add(tail);
+            memo.insert(pc, total);
+            Some(total)
+        }
+        cost(
+            region.head_pc,
+            region.head_pc,
+            &blocks,
+            &mut std::collections::HashMap::new(),
+        )
     }
 }

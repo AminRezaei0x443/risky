@@ -83,3 +83,25 @@ Base: verified Cranelift results at `c03ab3b`
   observed +2–3% deltas there are noise, not sampling work.
 - Six-pair detached-profiler control found no production regression.
 - Full report: `docs/bench/m26-edge-profiler.md`.
+
+## M26.4 — multi-exit Cranelift regions (complete, experimental)
+
+- Replaced one-path traces with merged cyclic subgraphs: both branch arms and
+  observed indirect targets stay in one Cranelift SSA function.
+- Promotion is driven by M26.3 samples. A 256-row fixed sampler replaced an
+  early `HashMap` design that measurably hurt allocation-heavy runtimes.
+- Safety: reject cycles bypassing the budgeted head; compute the maximum path
+  through the merged graph for exact-fuel admission; precise side exits retain
+  existing memory/trap semantics.
+- CPython `sum(range(2M))`: paired median **1.371x** (5 pairs), one 46-block
+  region; roughly 26 ms record+compile time.
+- Startup, recursive fib, sort, string hash, MicroPython, and QuickJS did not
+  produce a repeatable win. Small/unstable candidates are rejected or
+  deoptimized.
+- Correctness: multi-arm oracle test, exact 200,003-fuel Runtime test,
+  differential engines, JIT e2e, upstream ISA suite, full release workspace,
+  strict clippy/rustdoc, and AArch64 cross-check all pass.
+- The AArch64 check initially found the host missing
+  `gcc-aarch64-linux-gnu`, required by `sha2-asm`; installed it and reran the
+  unchanged gate successfully.
+- Full report: `docs/bench/m26-multi-exit-regions.md`.
