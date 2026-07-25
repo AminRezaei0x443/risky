@@ -40,6 +40,9 @@ carries QuickJS at ~640 emulated MIPS and compute-heavy CPython at
   image, ~1.5 µs per first-write page fault.
 - **OnDisk code cache** — compiled blocks persist keyed by module hash
   + JIT version + arch/OS/ABI; warm cold-starts skip recompilation.
+- **Experimental hybrid AOT (x86_64)** — module-keyed, whole-function
+  Cranelift images accelerate profitable real-CPython functions while
+  preserving checked memory, exact fuel, and baseline-JIT fallback.
 
 ## Performance
 
@@ -60,6 +63,13 @@ The CPython figures are medians of five pinned-core runs. The full
 six-mode matrix (ref/fast/jit, JIT+Cranelift, libriscv interpreter/BT),
 raw samples, and competitor caveats are in
 `docs/bench/m25-cpython-bench.md`.
+
+The later M27 hybrid-AOT experiment improves a fresh five-workload CPython
+matrix by **1.17–1.44× after Module load** (startup 795→551 ms,
+`sorted(100k)` 1322→1067 ms). Its 147 MiB image has a ~1.01s one-time
+validate/install cost, so it breaks even after roughly 3–5 instances.
+Architecture, security constraints, and raw samples:
+`docs/bench/m27-cpython-hybrid-aot.md`.
 
 **Vs other RISC-V emulators** (median wall time, compute fixtures; lower
 is better):

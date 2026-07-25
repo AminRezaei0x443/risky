@@ -33,7 +33,7 @@ The host embedder is trusted to:
   default is `Caps::empty()`, deny-everything.
 - Choose an appropriate `SyscallHandler` (the default `LinuxLike`
   passes-through stdio; `Deny` denies everything).
-- Point native-code caches (OnDisk JIT or experimental
+- Point native-code caches (OnDisk JIT, hybrid AOT images, or experimental
   `RISKY_REGION_CACHE_DIR`) at directories only trusted code can write
   (see below).
 - Not pass adversarial values through the embedding API.
@@ -50,22 +50,23 @@ The host embedder is trusted to:
 | Unauthorized host I/O | Capability sandbox, **default-deny** (M13): boundary-crossing syscalls (`openat`, socket family, `clock_gettime`, `getrandom`, `clone`/`execve`) require an explicit `Cap` grant; `openat` is path-scoped against the granted patterns. Denial = `-EPERM` (or a hard `RunOutcome::Halted` abort with `halt_on_cap_deny`). Every check fires the audit hook. |
 | Over-privileged plugins | `Manifest` validation at instantiate: required caps are checked against grants by kind **and scope** (path coverage, range containment, ops subsets); mismatches fail before the guest runs. |
 | Stack/heap unbounded growth | Guest stack sized by `RuntimeConfig::stack_size`; `brk` and `mmap` are bounded within pre-sized regions. Guest OOM surfaces as NULL/`-ENOMEM` to the guest, never as host allocation growth beyond `mem_size`. |
-| Infinite loops | `Limits::instruction_limit` (cumulative across calls since M12.7), checked every 256 retired instructions in fast/JIT engines; `Limits::wall_deadline`; `CancelToken` safe to fire from any thread. |
+| Infinite loops | `Limits::instruction_limit` (cumulative across calls since M12.7), checked every 256 retired instructions in fast/JIT engines. Hybrid AOT pre-charges each complete block and returns `STOP_FUEL` without overshoot or retry livelock. `Limits::wall_deadline`; `CancelToken` safe to fire from any thread. |
 | Syscall escape | `LinuxLike` allowlist is small; unknown numbers return `-ENOSYS`. No host filesystem passthrough by default (VFS-routed `openat`). No network. No ambient host fd inheritance. The `SyscallAudit` tracer / `risky run --audit` enumerate exactly what a plugin touches. |
-| Malformed ELF / `.risky` input | `risky-elf` validates magic, class, endian, machine, type, and all header offsets/sizes with typed errors (fuzzed in M3). `.risky` images are magic- and version-checked; any mismatch or truncation is a typed `RiskyFormat` error, not a panic. |
+| Malformed ELF / `.risky` / hybrid-AOT input | `risky-elf` validates magic, class, endian, machine, type, and all header offsets/sizes with typed errors (fuzzed in M3). `.risky` images are magic- and version-checked. Hybrid AOT validates framing, bounded sizes/ranges, payload SHA-256, exact ELF SHA-256, native ABI, unique aligned PCs, and then copies code into one W^X mapping. An explicitly configured invalid image fails module construction. |
 | Engine drift | Differential runner covers the upstream conformance corpus + local fixtures across ref/fast/JIT — same `RunOutcome`, same final CPU state. |
-| Stale/foreign JIT cache blocks | OnDisk cache entries are keyed by module SHA-256 + JIT version + host arch + host OS + cache ABI + memory backend; any mismatch is a miss. Experimental Cranelift-region blobs are keyed by native ABI + complete region graph and include a payload SHA-256. Helper addresses are re-materialized for the current process on load (baseline cache reuse is same-process in v0.1). |
+| Stale/foreign JIT cache blocks | OnDisk cache entries are keyed by module SHA-256 + JIT version + host arch + host OS + cache ABI + memory backend; any mismatch is a miss. Experimental Cranelift-region blobs are keyed by native ABI + complete region graph and include a payload SHA-256. Hybrid AOT images additionally require the exact ELF SHA-256 and current AOT ABI before W^X installation. Helper addresses are re-materialized for the current process on load (baseline cache reuse is same-process in v0.1). |
 
 ## What risky v0.1 does **not** protect against
 
-- **A writable native-code cache directory.** The baseline OnDisk and
-  experimental Cranelift-region caches are keyed and corruption-checked but
-  **not signed**. Anything that can write either cache directory can inject
+- **A writable native-code cache directory or AOT artifact.** The baseline
+  OnDisk, hybrid AOT, and experimental Cranelift-region formats are keyed and
+  corruption-checked but **not signed**. Anything that can write them can inject
   native code that risky will map executable.
   Treat the cache dir with the same trust as the risky binary itself
-  (they are opt-in via `ModuleConfig::with_ondisk_cache_dir` or
-  `RISKY_REGION_CACHE_DIR`; don't point either at guest- or tenant-writable
-  storage).
+  (they are opt-in via `ModuleConfig::with_ondisk_cache_dir`,
+  `ModuleConfig::with_aot_image`, or `RISKY_REGION_CACHE_DIR`; don't point
+  any of them at guest- or tenant-writable storage). SHA-256 detects
+  corruption and mismatches; it does not authenticate a malicious writer.
 - **Side channels.** Timing, cache, branch-predictor side channels
   between the guest and the host process (or co-tenant guests in the
   same process). `Cap::Time { resolution }` exists to coarsen guest
@@ -99,6 +100,8 @@ workspace-wide):
   buffers and pool entries.
 - `risky-runtime/src/jit.rs` — reloading OnDisk cache blocks into
   executable mappings.
+- `risky-runtime/src/aot.rs` — validating module-keyed AOT artifacts,
+  copying them into a shared W^X mapping, and calling the native AOT ABI.
 - `risky-memory/src/arena.rs` — the region-cache raw-pointer fast path
   the JIT reads through.
 
@@ -129,7 +132,8 @@ To deploy risky against untrusted code, audit:
 - [ ] `syscalls` is `Deny` or a minimal custom handler if your guest
       shouldn't print to host stdio; `LinuxLike` passes writes through
       to host stdout/stderr by default.
-- [ ] Native-code cache dirs (if enabled) writable only by trusted code.
+- [ ] Native-code cache dirs and AOT artifacts (if enabled) writable only
+      by trusted code.
 - [ ] argv/envp you pass become guest-visible — no secrets.
 
 ## Reporting issues

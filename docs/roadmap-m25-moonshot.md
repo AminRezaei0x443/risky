@@ -156,6 +156,13 @@ is deliberately minimal and omits optional C extensions; the original
 100-line/full-stdlib criterion remains the next breadth step rather
 than being silently claimed by the functional-core result.
 
+**2026-07-25 performance follow-on:** M27's practical hybrid AOT now
+compiles 566 profitable large CPython/glibc functions as whole-CFG
+Cranelift units and falls back to the baseline JIT everywhere else. It
+improves the complete five-workload CPython matrix by 1.17–1.44x after
+module load, with exact output/instruction agreement and no-overshoot
+fuel enforcement. See `docs/bench/m27-cpython-hybrid-aot.md`.
+
 ### M25.2 — Ant JS runtime, no guest codegen (depends on M18–M21)
 Cross-compile **Ant to static RV64 musl** and run it with MIR in
 **interpreter mode** (or lazy-gen disabled) — real JS runtime, real
