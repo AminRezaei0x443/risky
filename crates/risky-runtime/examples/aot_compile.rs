@@ -25,17 +25,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         2
     };
 
-    let bytes = std::fs::read(&input)?;
+    let bytes = std::fs::read(input)?;
     let module = Module::from_elf(bytes, &ModuleConfig::new())?;
     let config = AotCompileConfig {
         min_function_instructions: minimum,
         ..AotCompileConfig::default()
     };
     let (artifact, report) = compile_module(&module, &config)?;
-    artifact.write(&output)?;
-    let artifact_bytes = std::fs::metadata(&output)?.len();
-    println!("input={}", std::path::Path::new(&input).display());
-    println!("output={}", std::path::Path::new(&output).display());
+    artifact.write(output)?;
+    let artifact_bytes = std::fs::metadata(output)?.len();
+    println!("input={}", std::path::Path::new(input).display());
+    println!("output={}", std::path::Path::new(output).display());
     println!("min_function_instructions={minimum}");
     println!("considered_functions={}", report.considered_functions);
     println!("compiled_functions={}", report.compiled_functions);

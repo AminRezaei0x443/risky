@@ -108,12 +108,37 @@ pub struct AotFunctionBlob {
 }
 
 /// Versioned hybrid AOT artifact for one exact ELF image.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct AotArtifact {
     abi: String,
     module_hash: [u8; 32],
     /// Successfully compiled function units.
     pub functions: Vec<AotFunctionBlob>,
+}
+
+#[derive(Deserialize)]
+struct SerializedAotArtifact {
+    abi: String,
+    module_hash: [u8; 32],
+    functions: Vec<AotFunctionBlob>,
+}
+
+impl<'de> Deserialize<'de> for AotArtifact {
+    fn deserialize<Deserializer>(deserializer: Deserializer) -> Result<Self, Deserializer::Error>
+    where
+        Deserializer: serde::Deserializer<'de>,
+    {
+        // Keep untrusted bytes in a data-only type. The resulting artifact is
+        // still inert: `from_bytes` validates its checksum, ABI, exact module
+        // hash, ranges, entries, and code sizes before `install` can create an
+        // executable mapping.
+        let serialized = SerializedAotArtifact::deserialize(deserializer)?;
+        Ok(Self {
+            abi: serialized.abi,
+            module_hash: serialized.module_hash,
+            functions: serialized.functions,
+        })
+    }
 }
 
 /// Offline compilation statistics.
@@ -187,7 +212,12 @@ impl std::fmt::Debug for InstalledAotImage {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("InstalledAotImage")
+            .field("base_pc", &self.base_pc)
+            .field("table_slots", &self.by_halfword.len())
+            .field("installed_functions", &self.functions.len())
+            .field("has_executable_mapping", &self.executable.is_some())
             .field("mapped_pcs", &self.mapped_pcs)
+            .field("telemetry", &self.telemetry)
             .field("entries", &self.entries.load(Ordering::Relaxed))
             .field("retired", &self.retired.load(Ordering::Relaxed))
             .finish()
