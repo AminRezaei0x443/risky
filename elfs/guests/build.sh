@@ -13,6 +13,10 @@ for src in file_io; do
   echo "built $here/$src"
 done
 
+"$CC" -nostdlib -static -O2 -march=rv64imac -mabi=lp64 \
+      "$here/aot_loop.S" -o "$here/aot_loop"
+echo "built $here/aot_loop"
+
 # A tiny glibc-static guest — proves risky runs a full glibc C runtime
 # (used to isolate the M25.1 CPython bring-up; see docs/bench/m25-cpython.md).
 "$CC" -static -O2 "$here/glibc_hello.c" -o "$here/glibc_hello"

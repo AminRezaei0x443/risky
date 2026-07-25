@@ -497,6 +497,10 @@ pub struct Runtime<H: SyscallHandler = LinuxLike, M: LoaderMemory = ContigArena>
     /// never evict in M6, but this is the safe pattern).
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     jit_local: std::collections::HashMap<u64, Option<JitLocalEntry>>,
+    /// Module-shared hybrid AOT image. Only ContigArena dispatches it;
+    /// missing PCs fall through to the ordinary baseline JIT.
+    #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+    aot_image: Option<Arc<crate::aot::InstalledAotImage>>,
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -668,6 +672,8 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
             jit_cache: module.jit_cache.clone(),
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             jit_local: std::collections::HashMap::new(),
+            #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+            aot_image: module.aot_image.clone(),
         })
     }
 }
@@ -769,6 +775,8 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
             jit_cache: module.jit_cache_sparse.clone(),
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             jit_local: std::collections::HashMap::new(),
+            #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+            aot_image: None,
         })
     }
 }
@@ -820,6 +828,8 @@ impl Runtime<LinuxLike, SparsePages> {
             jit_cache: module.jit_cache_sparse.clone(),
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             jit_local: std::collections::HashMap::new(),
+            #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+            aot_image: None,
         }
     }
 }
@@ -880,6 +890,24 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     /// / `write_guest` for permission-checked bulk ops.
     pub fn mem(&mut self) -> &mut M {
         &mut self.mem
+    }
+
+    /// Cumulative native AOT entries through this module-shared image.
+    ///
+    /// The counter is shared across runtimes instantiated from the same
+    /// module. Zero means no image is installed or no covered PC ran yet.
+    #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+    #[must_use]
+    pub fn aot_entries(&self) -> u64 {
+        self.aot_image.as_ref().map_or(0, |image| image.entries())
+    }
+
+    /// Guest instructions retired in AOT code when `RISKY_AOT_STATS` is
+    /// enabled before installing the module image.
+    #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+    #[must_use]
+    pub fn aot_retired(&self) -> u64 {
+        self.aot_image.as_ref().map_or(0, |image| image.retired())
     }
 
     /// Read `len` bytes from guest memory at `addr`. Requires `R`
@@ -1290,7 +1318,7 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
             let pc = self.cpu.pc;
             let pre_instret = self.cpu.instret;
             #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
-            let trace_fuel = if self.cfg.limits.instruction_limit == 0 {
+            let native_fuel = if self.cfg.limits.instruction_limit == 0 {
                 u64::MAX
             } else {
                 self.cfg
@@ -1299,12 +1327,22 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
                     .saturating_sub(state.retired)
             };
             #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
-            let stop_code = if tracejit.should_poll(&self.cpu) {
-                tracejit.run_or_form(&mut self.cpu, &mut self.mem, &pre, pc, trace_fuel)
-            } else {
-                None
-            }
-            .or_else(|| self.dispatch_jit(&pre, pc));
+            let aot_stop = self.aot_image.as_ref().and_then(|image| {
+                // SAFETY: `run_jit` exclusively owns both mutable fields for
+                // the complete native call. The module validated and
+                // installed this image against the exact guest ELF.
+                unsafe { image.dispatch(pc, &raw mut self.cpu, &raw mut self.mem, native_fuel) }
+            });
+            #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+            let stop_code = aot_stop
+                .or_else(|| {
+                    if tracejit.should_poll(&self.cpu) {
+                        tracejit.run_or_form(&mut self.cpu, &mut self.mem, &pre, pc, native_fuel)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| self.dispatch_jit(&pre, pc));
             #[cfg(not(all(feature = "cranelift", target_arch = "x86_64")))]
             let stop_code = self.dispatch_jit(&pre, pc);
             let retired_now = self.cpu.instret.wrapping_sub(pre_instret);
@@ -1312,6 +1350,12 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
 
             match stop_code {
                 Some(risky_jit::STOP_NEXT_BLOCK) => {}
+                #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+                Some(risky_jit::STOP_FUEL) => {
+                    self.finalize_run_state(&state);
+                    self.trace_limit("instruction_limit");
+                    return RunOutcome::LimitReached("instruction_limit");
+                }
                 Some(risky_jit::STOP_FAULT) => {
                     // A JIT load/store helper set cpu.pending_trap.
                     // Consume it and surface as a precise trap.
@@ -1694,6 +1738,8 @@ impl Runtime<LinuxLike> {
             jit_cache: module.jit_cache.clone(),
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             jit_local: std::collections::HashMap::new(),
+            #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+            aot_image: module.aot_image.clone(),
         })
     }
 
@@ -2164,10 +2210,7 @@ mod tracejit {
                         max_record_instrs: record_budget,
                         record_iters: self.region_record_iters,
                         min_region_instrs: self.region_min_instrs,
-                        memory_hoist: matches!(
-                            self.region_memory_mode,
-                            RegionMemoryMode::Hoisted
-                        ),
+                        memory_hoist: matches!(self.region_memory_mode, RegionMemoryMode::Hoisted),
                     },
                 );
                 let formation = prepared.map_or(RegionFormation::Rejected, |prepared| {

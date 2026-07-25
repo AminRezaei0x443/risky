@@ -40,10 +40,24 @@ fn main() {
     let bin = base.join("python-rv64");
     let lib = base.join(".src/Python-3.12.3/Lib");
     let started_load = Instant::now();
+    let module_config = ModuleConfig::new();
+    #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+    let module_config = {
+        let config = if let Some(path) = std::env::var_os("RISKY_AOT_IMAGE") {
+            module_config.with_aot_image(path)
+        } else {
+            module_config
+        };
+        let minimum = std::env::var("RISKY_AOT_MIN_INSTRS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        config.with_aot_min_guest_instructions(minimum)
+    };
     let module = Arc::new(
         Module::from_elf(
             std::fs::read(&bin).expect("cpython not built"),
-            &ModuleConfig::new(),
+            &module_config,
         )
         .unwrap(),
     );
@@ -78,7 +92,10 @@ fn main() {
     cfg.stack_top = cfg.mem_size as u64;
     cfg.caps = Caps::permissive_legacy();
     cfg.engine = engine;
-    cfg.limits.instruction_limit = 0; // unlimited (trusted bench)
+    cfg.limits.instruction_limit = std::env::var("RISKY_INSTRUCTION_LIMIT")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0); // unlimited unless a limit experiment requests fuel
     cfg.argv = [argv0, "-S", "-c", code]
         .iter()
         .map(|s| s.as_bytes().to_vec())
@@ -119,7 +136,10 @@ fn main() {
             0.0
         };
         format!(
-            " clif_blocks={hit}/{seen} ({pct:.1}%) trace_attempts={} trace_failures={} trace_installed={} trace_entries={} trace_budget={} trace_branch={} trace_indirect={} trace_memory={} trace_low_value={} trace_deopt={} trace_retired={} trace_total_ms={:.1} trace_compile_ms={:.1} trace_blocks={} trace_instrs={} trace_bytes={} trace_bg_queued={} trace_bg_ready={} trace_cache_hits={} trace_cache_writes={} trace_hoisted_bases={} trace_hoisted_accesses={}",
+            " clif_blocks={hit}/{seen} ({pct:.1}%) aot_mapped_pcs={} aot_entries={} aot_retired={} trace_attempts={} trace_failures={} trace_installed={} trace_entries={} trace_budget={} trace_branch={} trace_indirect={} trace_memory={} trace_low_value={} trace_deopt={} trace_retired={} trace_total_ms={:.1} trace_compile_ms={:.1} trace_blocks={} trace_instrs={} trace_bytes={} trace_bg_queued={} trace_bg_ready={} trace_cache_hits={} trace_cache_writes={} trace_hoisted_bases={} trace_hoisted_accesses={}",
+            module.aot_mapped_pcs(),
+            rt.aot_entries(),
+            rt.aot_retired(),
             trace.record_attempts,
             trace.record_failures,
             trace.installed,
