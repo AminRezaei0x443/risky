@@ -87,9 +87,11 @@ dependencies = [
  "cranelift-jit",
  "cranelift-module",
  "cranelift-object",
+ "libc",
  "libloading",
  "risky-core",
  "risky-elf",
+ "risky-jit",
  "risky-runtime",
  "risky-syscall",
  "target-lexicon",
@@ -491,9 +493,12 @@ dependencies = [
 name = "risky-jit"
 version = "0.1.0"
 dependencies = [
+ "cranelift-codegen",
+ "cranelift-frontend",
  "libc",
  "risky-core",
  "risky-memory",
+ "target-lexicon",
  "thiserror",
 ]
 
@@ -509,6 +514,7 @@ dependencies = [
 name = "risky-runtime"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "postcard",
  "risky-core",
  "risky-elf",

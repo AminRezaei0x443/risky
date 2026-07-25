@@ -32,3 +32,5 @@ target-m26region/
 lab/cranelift-aot/workloads/*.elf
 lab/cranelift-aot/workloads-data.txt
 lab/cranelift-aot/target-runtime-clif/
+target-m26/
+lab/cranelift-aot/target-m26/

@@ -25,6 +25,8 @@ fn main() {
             std::process::exit(2);
         }
     };
+    #[cfg(feature = "cranelift")]
+    risky_jit::trace::reset_stats();
     let bytes = std::fs::read(&args[2]).expect("read elf");
     let module = Arc::new(Module::from_elf(bytes, &ModuleConfig::new()).unwrap());
 
@@ -44,8 +46,29 @@ fn main() {
     let a0 = rt.cpu().xregs[10] as i64;
     let mips = (instret as f64 / wall) / 1e6;
     let ok = matches!(outcome, RunOutcome::Exited(_));
+    #[cfg(feature = "cranelift")]
+    let region = {
+        let stats = risky_jit::trace::stats();
+        format!(
+            " region_installed={} region_entries={} region_retired={} region_memory_exits={} region_hoisted_bases={} region_hoisted_accesses={}",
+            stats.installed,
+            stats.entries,
+            stats.retired_in_traces,
+            stats.memory_exits,
+            stats.hoisted_memory_bases,
+            stats.hoisted_memory_accesses
+        )
+    };
+    #[cfg(not(feature = "cranelift"))]
+    let region = String::new();
     println!(
-        "RESULT backend={} run_ms={:.1} retired={} mips={:.1} a0={} ok={}",
-        args[1], wall * 1e3, instret, mips, a0, ok
+        "RESULT backend={} run_ms={:.1} retired={} mips={:.1} a0={} ok={}{}",
+        args[1],
+        wall * 1e3,
+        instret,
+        mips,
+        a0,
+        ok,
+        region
     );
 }

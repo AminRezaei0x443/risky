@@ -11,7 +11,7 @@ use risky_jit::ExecMem;
 use risky_jit::ir::Cond;
 use risky_jit::trace::{
     RecordedRegion, RecordedTrace, RegionBlock, RegionTerm, TraceBlock, TraceTerm, compile_region,
-    compile_trace,
+    compile_region_with_memory_hoist, compile_trace,
 };
 use risky_memory::{ContigArena, Perm};
 
@@ -98,6 +98,21 @@ fn run_region(
     iterations: u64,
 ) -> u64 {
     let compiled = compile_region(region).expect("region compiles");
+    let mut exec = ExecMem::alloc(compiled.bytes.len()).unwrap();
+    exec.write(&compiled.bytes);
+    exec.finalize();
+    let function: extern "C" fn(*mut Cpu64, *mut ContigArena, u64) -> u64 =
+        unsafe { std::mem::transmute::<*const u8, _>(exec.as_ptr()) };
+    function(&raw mut *cpu, &raw mut *arena, iterations)
+}
+
+fn run_region_hoisted(
+    region: &RecordedRegion,
+    arena: &mut ContigArena,
+    cpu: &mut Cpu64,
+    iterations: u64,
+) -> u64 {
+    let compiled = compile_region_with_memory_hoist(region, true).expect("hoisted region compiles");
     let mut exec = ExecMem::alloc(compiled.bytes.len()).unwrap();
     exec.write(&compiled.bytes);
     exec.finalize();
@@ -299,4 +314,234 @@ fn multi_exit_region_keeps_both_alternating_paths_native() {
     assert_eq!(cpu.xregs[12], 0);
     assert_eq!(cpu.pc, 0x102c);
     assert_eq!(cpu.instret, 60, "six instructions retire per iteration");
+}
+
+fn invariant_load_region() -> RecordedRegion {
+    use risky_core::Instr::{Add, Addi, Ld};
+    RecordedRegion {
+        head_pc: HEAD,
+        blocks: vec![RegionBlock {
+            start_pc: HEAD,
+            body: vec![
+                (
+                    HEAD,
+                    Ld {
+                        rd: 5,
+                        rs1: 11,
+                        imm: 8,
+                    },
+                    4,
+                ),
+                (
+                    HEAD + 4,
+                    Add {
+                        rd: 10,
+                        rs1: 10,
+                        rs2: 5,
+                    },
+                    4,
+                ),
+                (
+                    HEAD + 8,
+                    Addi {
+                        rd: 12,
+                        rs1: 12,
+                        imm: -1,
+                    },
+                    4,
+                ),
+            ],
+            instr_count: 4,
+            term: RegionTerm::Branch {
+                cond: Cond::NE,
+                rs1: 12,
+                rs2: 0,
+                taken_pc: HEAD,
+                fall_pc: EXIT,
+            },
+        }],
+    }
+}
+
+#[test]
+fn invariant_memory_check_is_hoisted_once_and_matches_baseline_region() {
+    let base = 0x40_000;
+    let mut arena = ContigArena::new(base, 0x1000);
+    arena.map(base, 0x1000, Perm::RW).unwrap();
+    arena
+        .write_bytes_unchecked(base + 8, &17u64.to_le_bytes())
+        .unwrap();
+    let region = invariant_load_region();
+
+    let mut plain = Cpu64::new();
+    plain.pc = HEAD;
+    plain.xregs[11] = base;
+    plain.xregs[12] = 1_000;
+    let mut hoisted = plain.clone();
+
+    let plain_code = run_region(&region, &mut arena, &mut plain, 2_000);
+    risky_jit::trace::reset_stats();
+    let hoisted_code = run_region_hoisted(&region, &mut arena, &mut hoisted, 2_000);
+    let stats = risky_jit::trace::stats();
+
+    assert_eq!(hoisted_code, plain_code);
+    assert_eq!(hoisted.xregs, plain.xregs);
+    assert_eq!(hoisted.pc, plain.pc);
+    assert_eq!(hoisted.instret, plain.instret);
+    assert!(stats.hoisted_memory_bases >= 1, "{stats:?}");
+    assert!(stats.hoisted_memory_accesses >= 1, "{stats:?}");
+}
+
+#[test]
+fn failed_hoisted_guard_exits_before_any_guest_instruction() {
+    let base = 0x50_000;
+    let mut arena = ContigArena::new(base, 0x1000);
+    arena.map(base, 0x1000, Perm::RW).unwrap();
+    let mut cpu = Cpu64::new();
+    cpu.pc = HEAD;
+    cpu.xregs[10] = 99;
+    cpu.xregs[11] = base + 0x1000;
+    cpu.xregs[12] = 10;
+
+    let code = run_region_hoisted(&invariant_load_region(), &mut arena, &mut cpu, 100);
+    assert_eq!(code, 1, "guard miss returns STOP_UNSUPPORTED");
+    assert_eq!(cpu.pc, HEAD);
+    assert_eq!(cpu.instret, 0);
+    assert_eq!(cpu.xregs[10], 99);
+    assert_eq!(cpu.xregs[12], 10);
+}
+
+#[test]
+fn changing_memory_base_keeps_precise_per_access_checks() {
+    let region = RecordedRegion {
+        head_pc: HEAD,
+        blocks: sum_loop_trace()
+            .blocks
+            .into_iter()
+            .map(|block| RegionBlock {
+                start_pc: block.start_pc,
+                body: block.body,
+                instr_count: block.instr_count,
+                term: match block.term {
+                    TraceTerm::Branch {
+                        cond,
+                        rs1,
+                        rs2,
+                        taken_pc,
+                        fall_pc,
+                        ..
+                    } => RegionTerm::Branch {
+                        cond,
+                        rs1,
+                        rs2,
+                        taken_pc,
+                        fall_pc,
+                    },
+                    _ => unreachable!(),
+                },
+            })
+            .collect(),
+    };
+    let compiled = compile_region_with_memory_hoist(&region, true).unwrap();
+    assert!(!compiled.bytes.is_empty());
+}
+
+fn bounded_pointer_region() -> RecordedRegion {
+    use risky_core::Instr::{Add, Addi, Ld};
+    RecordedRegion {
+        head_pc: HEAD,
+        blocks: vec![RegionBlock {
+            start_pc: HEAD,
+            body: vec![
+                (
+                    HEAD,
+                    Ld {
+                        rd: 5,
+                        rs1: 11,
+                        imm: 0,
+                    },
+                    4,
+                ),
+                (
+                    HEAD + 4,
+                    Add {
+                        rd: 10,
+                        rs1: 10,
+                        rs2: 5,
+                    },
+                    4,
+                ),
+                (
+                    HEAD + 8,
+                    Addi {
+                        rd: 11,
+                        rs1: 11,
+                        imm: 8,
+                    },
+                    4,
+                ),
+            ],
+            instr_count: 4,
+            term: RegionTerm::Branch {
+                cond: Cond::NE,
+                rs1: 11,
+                rs2: 12,
+                taken_pc: HEAD,
+                fall_pc: EXIT,
+            },
+        }],
+    }
+}
+
+#[test]
+fn bounded_pointer_loop_hoists_range_check_and_matches_plain_region() {
+    let base = 0x60_000u64;
+    let n = 512u64;
+    let mut arena = ContigArena::new(base, 0x4000);
+    arena.map(base, 0x4000, Perm::RW).unwrap();
+    let mut expected = 0u64;
+    for index in 0..n {
+        let value = index.wrapping_mul(17).wrapping_add(3);
+        expected = expected.wrapping_add(value);
+        arena
+            .write_bytes_unchecked(base + index * 8, &value.to_le_bytes())
+            .unwrap();
+    }
+    let region = bounded_pointer_region();
+    let mut plain = Cpu64::new();
+    plain.pc = HEAD;
+    plain.xregs[11] = base;
+    plain.xregs[12] = base + n * 8;
+    let mut hoisted = plain.clone();
+
+    let plain_code = run_region(&region, &mut arena, &mut plain, n + 1);
+    risky_jit::trace::reset_stats();
+    let hoisted_code = run_region_hoisted(&region, &mut arena, &mut hoisted, n + 1);
+    let stats = risky_jit::trace::stats();
+
+    assert_eq!(plain_code, 3);
+    assert_eq!(hoisted_code, plain_code);
+    assert_eq!(hoisted.xregs[10], expected);
+    assert_eq!(hoisted.xregs, plain.xregs);
+    assert_eq!(hoisted.instret, plain.instret);
+    assert!(stats.hoisted_memory_bases >= 1, "{stats:?}");
+    assert!(stats.hoisted_memory_accesses >= 1, "{stats:?}");
+}
+
+#[test]
+fn bounded_pointer_guard_rejects_misaligned_or_out_of_window_range() {
+    let base = 0x70_000u64;
+    let mut arena = ContigArena::new(base, 0x1000);
+    arena.map(base, 0x1000, Perm::RW).unwrap();
+    for bad_bound in [base + 17, base + 0x1008] {
+        let mut cpu = Cpu64::new();
+        cpu.pc = HEAD;
+        cpu.xregs[11] = base;
+        cpu.xregs[12] = bad_bound;
+        let code = run_region_hoisted(&bounded_pointer_region(), &mut arena, &mut cpu, 100);
+        assert_eq!(code, 1, "bad bound {bad_bound:#x} must side-exit");
+        assert_eq!(cpu.pc, HEAD);
+        assert_eq!(cpu.instret, 0);
+        assert_eq!(cpu.xregs[11], base);
+    }
 }

@@ -4,6 +4,10 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 
+[features]
+default = []
+cranelift = ["risky-runtime/cranelift", "dep:risky-jit"]
+
 # Standalone lab (excluded from the workspace via the root Cargo.toml
 # `exclude = [..., "lab"]`). Experiment: whole-program static translation
 # of a fully-translatable RV64 compute kernel to native code via Cranelift's
@@ -25,8 +29,10 @@ cranelift-module = "0.116"
 cranelift-object = "0.116"
 target-lexicon = "0.13"
 libloading = "0.8"
+libc = "0.2"
 
 risky-core = { path = "../../crates/risky-core" }
 risky-elf = { path = "../../crates/risky-elf" }
 risky-runtime = { path = "../../crates/risky-runtime" }
+risky-jit = { path = "../../crates/risky-jit", optional = true, features = ["cranelift"] }
 risky-syscall = { path = "../../crates/risky-syscall" }

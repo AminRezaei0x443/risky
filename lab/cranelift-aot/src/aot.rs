@@ -39,6 +39,55 @@ use risky_core::{decode, Instr};
 use risky_elf::Elf64;
 
 const RAM_SIZE: usize = 64 << 20; // 64 MiB flat guest RAM
+const CAGE_GUARD: usize = 64 << 10;
+
+#[cfg(target_os = "linux")]
+struct Cage {
+    mapping: *mut libc::c_void,
+    mapping_len: usize,
+    ram: *mut u8,
+}
+
+#[cfg(target_os = "linux")]
+impl Cage {
+    fn new() -> Self {
+        let mapping_len = RAM_SIZE + 2 * CAGE_GUARD;
+        // SAFETY: anonymous private reservation; checked against MAP_FAILED
+        // before the middle span is made writable.
+        let mapping = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                mapping_len,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(mapping, libc::MAP_FAILED, "reserve VM cage");
+        // SAFETY: CAGE_GUARD lies inside the reservation and both sizes are
+        // page-aligned constants.
+        let ram = unsafe { mapping.cast::<u8>().add(CAGE_GUARD) };
+        let result =
+            unsafe { libc::mprotect(ram.cast(), RAM_SIZE, libc::PROT_READ | libc::PROT_WRITE) };
+        assert_eq!(result, 0, "map cage payload");
+        Self {
+            mapping,
+            mapping_len,
+            ram,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Cage {
+    fn drop(&mut self) {
+        // SAFETY: exact mapping returned by mmap, still owned by self.
+        unsafe {
+            libc::munmap(self.mapping, self.mapping_len);
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // ELF text access
@@ -588,21 +637,45 @@ fn host_isa() -> isa::OwnedTargetIsa {
 /// Run the compiled function; returns (retired, final a0, wall_ms). Guest
 /// memory is a flat buffer with loadable segments copied in at their vaddrs
 /// (so .rodata/.data/.bss work), and the stack pointer near the top.
-fn run(f: extern "C" fn(*mut i64, *mut u8) -> i64, img: &Image) -> (i64, i64, f64) {
-    let mut ram = vec![0u8; RAM_SIZE];
+fn run(
+    f: extern "C" fn(*mut i64, *mut u8) -> i64,
+    img: &Image,
+    cage_memory: bool,
+) -> (i64, i64, f64) {
+    let mut vec_ram = (!cage_memory).then(|| vec![0u8; RAM_SIZE]);
+    #[cfg(target_os = "linux")]
+    let cage = cage_memory.then(Cage::new);
+    #[cfg(not(target_os = "linux"))]
+    assert!(!cage_memory, "--cage requires Linux mmap");
+    #[cfg(target_os = "linux")]
+    let ram_ptr = cage
+        .as_ref()
+        .map_or_else(|| vec_ram.as_mut().unwrap().as_mut_ptr(), |cage| cage.ram);
+    #[cfg(not(target_os = "linux"))]
+    let ram_ptr = vec_ram.as_mut().unwrap().as_mut_ptr();
     for (base, data) in &img.segs {
         let b = *base as usize;
-        ram[b..b + data.len()].copy_from_slice(data);
+        assert!(b + data.len() <= RAM_SIZE);
+        // SAFETY: the segment range was checked against RAM_SIZE and both
+        // backing modes expose RAM_SIZE writable bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ram_ptr.add(b), data.len());
+        }
     }
     let mut regs = [0i64; 32];
     regs[2] = (RAM_SIZE as i64) - 64; // sp near top of RAM, 16-aligned-ish
     let t0 = Instant::now();
-    let retired = f(regs.as_mut_ptr(), ram.as_mut_ptr());
+    let retired = f(regs.as_mut_ptr(), ram_ptr);
     let wall = t0.elapsed().as_secs_f64() * 1e3;
     (retired, regs[10], wall)
 }
 
-fn run_jit(img: &Image, blocks: &BTreeMap<u64, GBlock>, guard_memory: bool) {
+fn run_jit(
+    img: &Image,
+    blocks: &BTreeMap<u64, GBlock>,
+    guard_memory: bool,
+    cage_memory: bool,
+) {
     let isa = host_isa();
     let ptr = isa.pointer_type();
     let builder = JITBuilder::with_isa(isa, default_libcall_names());
@@ -623,11 +696,17 @@ fn run_jit(img: &Image, blocks: &BTreeMap<u64, GBlock>, guard_memory: bool) {
     let code_len = ctx_code_len(&module, id); // best-effort; see note
 
     let f: extern "C" fn(*mut i64, *mut u8) -> i64 = unsafe { std::mem::transmute(code) };
-    let (retired, a0, wall) = run(f, img);
+    let (retired, a0, wall) = run(f, img, cage_memory);
     let mips = (retired as f64 / (wall / 1e3)) / 1e6;
     println!(
         "RESULT backend={} blocks={} compile_ms={:.2} code_bytes={} run_ms={:.1} retired={} mips={:.1} a0={}",
-        if guard_memory { "jit-guarded" } else { "jit" },
+        if cage_memory {
+            "jit-cage"
+        } else if guard_memory {
+            "jit-guarded"
+        } else {
+            "jit"
+        },
         blocks.len(), compile_ms, code_len, wall, retired, mips, a0
     );
 }
@@ -638,7 +717,12 @@ fn ctx_code_len(_m: &JITModule, _id: cranelift_module::FuncId) -> usize {
     0
 }
 
-fn run_object(img: &Image, blocks: &BTreeMap<u64, GBlock>, guard_memory: bool) {
+fn run_object(
+    img: &Image,
+    blocks: &BTreeMap<u64, GBlock>,
+    guard_memory: bool,
+    cage_memory: bool,
+) {
     let isa = host_isa();
     let ptr = isa.pointer_type();
     let obj = ObjectBuilder::new(isa, "guest", default_libcall_names()).unwrap();
@@ -678,7 +762,7 @@ fn run_object(img: &Image, blocks: &BTreeMap<u64, GBlock>, guard_memory: bool) {
         let f: libloading::Symbol<extern "C" fn(*mut i64, *mut u8) -> i64> =
             lib.get(b"guest_main").unwrap();
         let raw: extern "C" fn(*mut i64, *mut u8) -> i64 = *f;
-        run(raw, img)
+        run(raw, img, cage_memory)
     };
     let mips = (retired as f64 / (wall / 1e3)) / 1e6;
     println!(
@@ -690,16 +774,56 @@ fn run_object(img: &Image, blocks: &BTreeMap<u64, GBlock>, guard_memory: bool) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: aot <kernel.elf> [--object] [--guarded]");
+        eprintln!("usage: aot <kernel.elf> [--object] [--guarded|--cage]");
         std::process::exit(2);
     }
     let bytes = std::fs::read(&args[1]).expect("read elf");
     let img = Image::load(&bytes);
     let blocks = discover(&img);
     let guarded = args.iter().any(|a| a == "--guarded");
+    let cage = args.iter().any(|a| a == "--cage");
+    assert!(!(guarded && cage), "choose software guard or VM cage");
     if args.iter().any(|a| a == "--object") {
-        run_object(&img, &blocks, guarded);
+        run_object(&img, &blocks, guarded, cage);
     } else {
-        run_jit(&img, &blocks, guarded);
+        run_jit(&img, &blocks, guarded, cage);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod cage_tests {
+    use super::*;
+
+    #[test]
+    fn cage_payload_is_writable() {
+        let cage = Cage::new();
+        // SAFETY: both bytes are inside the RW payload.
+        unsafe {
+            cage.ram.write_volatile(0x5a);
+            cage.ram.add(RAM_SIZE - 1).write_volatile(0xa5);
+            assert_eq!(cage.ram.read_volatile(), 0x5a);
+            assert_eq!(cage.ram.add(RAM_SIZE - 1).read_volatile(), 0xa5);
+        }
+    }
+
+    #[test]
+    fn cage_guard_page_delivers_sigsegv() {
+        let cage = Cage::new();
+        // SAFETY: fork is used before any threads are created by this test.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork");
+        if child == 0 {
+            // SAFETY: deliberately touch the first PROT_NONE byte after the
+            // payload. The child must die before returning.
+            unsafe {
+                cage.ram.add(RAM_SIZE).write_volatile(1);
+                libc::_exit(0);
+            }
+        }
+        let mut status = 0;
+        // SAFETY: child is the live pid returned above; status is writable.
+        assert_eq!(unsafe { libc::waitpid(child, &raw mut status, 0) }, child);
+        assert!(libc::WIFSIGNALED(status), "status={status:#x}");
+        assert_eq!(libc::WTERMSIG(status), libc::SIGSEGV);
     }
 }

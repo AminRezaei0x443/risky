@@ -1819,9 +1819,10 @@ mod tracejit {
     use risky_jit::ir::Cond;
     use risky_jit::trace::{
         RecordedRegion, RecordedTrace, RegionBlock, RegionTerm, TRACE_EXIT_BRANCH,
-        TRACE_EXIT_INDIRECT, TraceBlock, TraceTerm, body_supported, compile_region, compile_trace,
-        note_background_queued, note_background_ready, note_compiled, note_deoptimized, note_entry,
-        note_installed, note_persistent_hit, note_persistent_write, note_record_and_compile_ns,
+        TRACE_EXIT_INDIRECT, TraceBlock, TraceTerm, body_supported,
+        compile_region_with_memory_hoist, compile_trace, note_background_queued,
+        note_background_ready, note_compiled, note_deoptimized, note_entry, note_installed,
+        note_persistent_hit, note_persistent_write, note_record_and_compile_ns,
         note_record_attempt, note_record_failure,
     };
     use risky_memory::ContigArena;
@@ -1841,6 +1842,7 @@ mod tracejit {
     struct PreparedRegion {
         region: RecordedRegion,
         instrs_per_iteration: u64,
+        memory_hoist: bool,
         cache_key: [u8; 32],
     }
 
@@ -1865,6 +1867,12 @@ mod tracejit {
         Background { cpu: Option<usize> },
     }
 
+    #[derive(Clone, Copy)]
+    enum RegionMemoryMode {
+        Checked,
+        Hoisted,
+    }
+
     const REGION_SAMPLE_SLOTS: usize = 256;
 
     #[derive(Clone, Copy)]
@@ -1881,6 +1889,7 @@ mod tracejit {
         region_min_instrs: u64,
         region_compile_mode: RegionCompileMode,
         region_cache_dir: Option<PathBuf>,
+        region_memory_mode: RegionMemoryMode,
         threshold: u32,
         max_blocks: usize,
         max_record_instrs: u64,
@@ -1924,6 +1933,11 @@ mod tracejit {
                 RegionCompileMode::Synchronous
             };
             let region_cache_dir = std::env::var_os("RISKY_REGION_CACHE_DIR").map(PathBuf::from);
+            let region_memory_mode = if std::env::var_os("RISKY_REGION_MEM_HOIST").is_some() {
+                RegionMemoryMode::Hoisted
+            } else {
+                RegionMemoryMode::Checked
+            };
             let threshold = std::env::var("RISKY_TRACE_THRESHOLD")
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -1958,6 +1972,7 @@ mod tracejit {
                 region_min_instrs,
                 region_compile_mode,
                 region_cache_dir,
+                region_memory_mode,
                 threshold,
                 max_blocks,
                 max_record_instrs,
@@ -2149,6 +2164,10 @@ mod tracejit {
                         max_record_instrs: record_budget,
                         record_iters: self.region_record_iters,
                         min_region_instrs: self.region_min_instrs,
+                        memory_hoist: matches!(
+                            self.region_memory_mode,
+                            RegionMemoryMode::Hoisted
+                        ),
                     },
                 );
                 let formation = prepared.map_or(RegionFormation::Rejected, |prepared| {
@@ -2387,10 +2406,11 @@ mod tracejit {
         max_record_instrs: u64,
         record_iters: usize,
         min_region_instrs: u64,
+        memory_hoist: bool,
     }
 
     const REGION_CACHE_MAGIC: &[u8; 8] = b"RCLIF001";
-    const REGION_CACHE_ABI: &[u8] = b"risky-region-x86_64-v1-cranelift-0.116";
+    const REGION_CACHE_ABI: &[u8] = b"risky-region-x86_64-v2-memhoist-cranelift-0.116";
     const MAX_PERSISTED_REGION_BYTES: usize = 16 * 1024 * 1024;
 
     #[cfg(target_os = "linux")]
@@ -2409,10 +2429,15 @@ mod tracejit {
     #[cfg(not(target_os = "linux"))]
     fn pin_background_thread(_cpu: usize) {}
 
-    fn region_cache_key(region: &RecordedRegion, instrs_per_iteration: u64) -> [u8; 32] {
+    fn region_cache_key(
+        region: &RecordedRegion,
+        instrs_per_iteration: u64,
+        memory_hoist: bool,
+    ) -> [u8; 32] {
         let mut hash = Sha256::new();
         hash.update(REGION_CACHE_ABI);
         hash.update(instrs_per_iteration.to_le_bytes());
+        hash.update([u8::from(memory_hoist)]);
         hash.update(format!("{region:?}").as_bytes());
         hash.finalize().into()
     }
@@ -2486,7 +2511,7 @@ mod tracejit {
     ) -> Option<CompiledRegion> {
         let blocks = prepared.region.blocks.len() as u64;
         let compile_started = Instant::now();
-        let compiled = compile_region(&prepared.region)?;
+        let compiled = compile_region_with_memory_hoist(&prepared.region, prepared.memory_hoist)?;
         note_compiled(
             u64::try_from(compile_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
             blocks,
@@ -2560,10 +2585,11 @@ mod tracejit {
         if max_region_instrs < config.min_region_instrs {
             return None;
         }
-        let cache_key = region_cache_key(&region, max_region_instrs);
+        let cache_key = region_cache_key(&region, max_region_instrs, config.memory_hoist);
         Some(PreparedRegion {
             region,
             instrs_per_iteration: max_region_instrs,
+            memory_hoist: config.memory_hoist,
             cache_key,
         })
     }

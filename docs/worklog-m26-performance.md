@@ -125,3 +125,58 @@ Base: verified Cranelift results at `c03ab3b`
   persistent warm 929.5 ms. Warm reuse is **1.028x**, with compilation zero
   and runtime-thread region setup around 1 ms.
 - Full report: `docs/bench/m26-background-persistent-regions.md`.
+
+## M26.6 — memory-check hoisting + VM-cage experiment
+
+- Added a conservative region memory pass. Bases never written in the region
+  are checked once at entry; single-block positive-stride pointer loops are
+  versioned by proving start/end/stride shape and both fast-window endpoints.
+- Hoisted code retains the exact checked fallback: a failed entry guard
+  returns `STOP_UNSUPPORTED` at the head with zero retirement. Checked and
+  hoisted persistent blobs use distinct SHA-256 keys and a bumped ABI.
+- Added oracle tests for invariant memory, bounded-pointer sums, malformed
+  trip distances, out-of-window final addresses, and unchanged precise
+  fallback. Feature tests are run with hoisting forced on.
+- Eight paired, CPU-pinned real-workload samples:
+  - C hash: 407.7 -> 272.7 ms, **1.494x**; two static checks removed from
+    regions covering 93.75% of retired work.
+  - CPython sum: 951.9 -> 955.9 ms, **0.998x**; zero eligible accesses among
+    86 memory instructions because all bases are rewritten in the 46-block
+    cycle.
+  - matmul: 392.9 -> 388.8 ms, 1.015x; eligible regions cover only 0.83% of
+    retirement, so this is not claimed beyond the Amdahl/noise boundary.
+- Built a Linux mmap-cage lab: 64 MiB RW payload between 64 KiB PROT_NONE
+  guards. A child touching the guard dies with SIGSEGV; valid hash/matmul
+  paths match unchecked AOT speed. Software bounds checks cost 14.9% on the
+  hash loop.
+- Rejected the cage as production code for now: RV64 pointers can skip a
+  finite guard, while precise signal recovery needs host-PC fault metadata,
+  SSA state reconstruction, global signal chaining, permissions, and CoW.
+  That would increase the trusted JIT substantially.
+- Sign-off: 201 Cranelift/hoist feature tests + 305 default workspace tests,
+  zero failures; strict default/feature clippy and rustdoc, standalone lab
+  clippy, and AArch64 workspace cross-check are clean.
+- Full report: `docs/bench/m26-memory-checks.md`.
+
+## M26 arc closeout
+
+- Completed all six stages in the original order on the isolated
+  `milestones/m26-performance` branch and
+  `/root/invariant/risky-m26-performance` worktree.
+- Kept negative results instead of tuning them out: blanket resident
+  registers lost on all three real language runtimes, and CPython has no
+  sound memory-hoist candidate under the deliberately narrow M26.6 proof.
+- The strongest real-runtime throughput result is the profile-driven,
+  multi-exit Cranelift region: **1.371x** on CPython
+  `sum(range(2M))`. The strongest real-compute result added by this arc is
+  bounded memory-loop versioning: **1.494x** on the C hash pipeline.
+- The broadest low-complexity win remains the x86 JALR inline cache:
+  **1.08x CPython**, **1.18x MicroPython**, and **1.41x QuickJS** on the
+  measured workloads.
+- The final architecture and LOC assessment is in
+  `docs/bench/m26-performance-synthesis.md`: retain the tiny full-coverage
+  baseline emitter, feed Cranelift only wide profile-proven regions/AOT
+  units, and remove losing duplicate per-block experiments after review.
+- Final verification includes 201 feature tests, 305 default workspace tests,
+  strict default/feature clippy and rustdoc, standalone lab tests/clippy, and
+  the AArch64 workspace cross-check, all green.

@@ -62,6 +62,8 @@ static BACKGROUND_QUEUED: AtomicU64 = AtomicU64::new(0);
 static BACKGROUND_READY: AtomicU64 = AtomicU64::new(0);
 static PERSISTENT_HITS: AtomicU64 = AtomicU64::new(0);
 static PERSISTENT_WRITES: AtomicU64 = AtomicU64::new(0);
+static HOISTED_MEMORY_BASES: AtomicU64 = AtomicU64::new(0);
+static HOISTED_MEMORY_ACCESSES: AtomicU64 = AtomicU64::new(0);
 
 /// Process-wide counters for the experimental trace tier.
 ///
@@ -110,6 +112,10 @@ pub struct TraceStats {
     pub persistent_hits: u64,
     /// Native-region cache files written successfully.
     pub persistent_writes: u64,
+    /// Invariant load/store base registers guarded once at region entry.
+    pub hoisted_memory_bases: u64,
+    /// Static memory instructions whose repeated checks were hoisted.
+    pub hoisted_memory_accesses: u64,
 }
 
 /// Reset the process-wide experimental trace counters.
@@ -135,6 +141,8 @@ pub fn reset_stats() {
         &BACKGROUND_READY,
         &PERSISTENT_HITS,
         &PERSISTENT_WRITES,
+        &HOISTED_MEMORY_BASES,
+        &HOISTED_MEMORY_ACCESSES,
     ] {
         counter.store(0, Ordering::Relaxed);
     }
@@ -164,6 +172,8 @@ pub fn stats() -> TraceStats {
         background_ready: BACKGROUND_READY.load(Ordering::Relaxed),
         persistent_hits: PERSISTENT_HITS.load(Ordering::Relaxed),
         persistent_writes: PERSISTENT_WRITES.load(Ordering::Relaxed),
+        hoisted_memory_bases: HOISTED_MEMORY_BASES.load(Ordering::Relaxed),
+        hoisted_memory_accesses: HOISTED_MEMORY_ACCESSES.load(Ordering::Relaxed),
     }
 }
 
@@ -236,6 +246,11 @@ pub fn note_persistent_hit() {
 #[doc(hidden)]
 pub fn note_persistent_write() {
     PERSISTENT_WRITES.fetch_add(1, Ordering::Relaxed);
+}
+
+fn note_memory_hoist(bases: u64, accesses: u64) {
+    HOISTED_MEMORY_BASES.fetch_add(bases, Ordering::Relaxed);
+    HOISTED_MEMORY_ACCESSES.fetch_add(accesses, Ordering::Relaxed);
 }
 
 /// The resume pc for a side exit: a compile-time constant (guard / budget /
@@ -368,6 +383,259 @@ pub fn body_supported(i: &Instr) -> bool {
     cb::direct_supported(i)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MemoryKind {
+    Load,
+    Store,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct InvariantAccess {
+    kind: MemoryKind,
+    rs1: u8,
+    imm: i64,
+    width: u8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct InductionAccess {
+    kind: MemoryKind,
+    base: u8,
+    bound: u8,
+    delta: u64,
+    imm: i64,
+    width: u8,
+}
+
+#[derive(Default)]
+struct MemoryHoistPlan {
+    load_bases: u32,
+    store_bases: u32,
+    accesses: Vec<InvariantAccess>,
+    induction_accesses: Vec<InductionAccess>,
+}
+
+/// Return the integer destination register for every instruction accepted by
+/// `direct_supported`. `None` means no xreg write; an unsupported instruction
+/// is rejected before this helper is called.
+fn body_write(instr: &Instr) -> Option<u8> {
+    use Instr as I;
+    match *instr {
+        I::Lui { rd, .. }
+        | I::Auipc { rd, .. }
+        | I::Addi { rd, .. }
+        | I::Addiw { rd, .. }
+        | I::Andi { rd, .. }
+        | I::Ori { rd, .. }
+        | I::Xori { rd, .. }
+        | I::Slti { rd, .. }
+        | I::Sltiu { rd, .. }
+        | I::Slli { rd, .. }
+        | I::Srli { rd, .. }
+        | I::Srai { rd, .. }
+        | I::Slliw { rd, .. }
+        | I::Srliw { rd, .. }
+        | I::Sraiw { rd, .. }
+        | I::Add { rd, .. }
+        | I::Sub { rd, .. }
+        | I::And { rd, .. }
+        | I::Or { rd, .. }
+        | I::Xor { rd, .. }
+        | I::Sll { rd, .. }
+        | I::Srl { rd, .. }
+        | I::Sra { rd, .. }
+        | I::Slt { rd, .. }
+        | I::Sltu { rd, .. }
+        | I::Addw { rd, .. }
+        | I::Subw { rd, .. }
+        | I::Sllw { rd, .. }
+        | I::Srlw { rd, .. }
+        | I::Sraw { rd, .. }
+        | I::Mul { rd, .. }
+        | I::Mulw { rd, .. }
+        | I::Mulh { rd, .. }
+        | I::Mulhu { rd, .. }
+        | I::Mulhsu { rd, .. }
+        | I::Div { rd, .. }
+        | I::Divu { rd, .. }
+        | I::Rem { rd, .. }
+        | I::Remu { rd, .. }
+        | I::Divw { rd, .. }
+        | I::Divuw { rd, .. }
+        | I::Remw { rd, .. }
+        | I::Remuw { rd, .. }
+        | I::Lb { rd, .. }
+        | I::Lbu { rd, .. }
+        | I::Lh { rd, .. }
+        | I::Lhu { rd, .. }
+        | I::Lw { rd, .. }
+        | I::Lwu { rd, .. }
+        | I::Ld { rd, .. }
+        | I::FusedAuipcAddi { rd, .. }
+        | I::FusedLuiAddi { rd, .. }
+        | I::FusedZext32 { rd, .. }
+        | I::FusedSext32 { rd, .. } => Some(rd),
+        I::Sb { .. } | I::Sh { .. } | I::Sw { .. } | I::Sd { .. } | I::Fence | I::FenceI => None,
+        _ => unreachable!("body_supported pre-validated: {instr:?}"),
+    }
+}
+
+fn memory_access(instr: &Instr) -> Option<InvariantAccess> {
+    use Instr as I;
+    let (kind, rs1, imm, width) = match *instr {
+        I::Lb { rs1, imm, .. } | I::Lbu { rs1, imm, .. } => (MemoryKind::Load, rs1, imm, 1),
+        I::Lh { rs1, imm, .. } | I::Lhu { rs1, imm, .. } => (MemoryKind::Load, rs1, imm, 2),
+        I::Lw { rs1, imm, .. } | I::Lwu { rs1, imm, .. } => (MemoryKind::Load, rs1, imm, 4),
+        I::Ld { rs1, imm, .. } => (MemoryKind::Load, rs1, imm, 8),
+        I::Sb { rs1, imm, .. } => (MemoryKind::Store, rs1, imm, 1),
+        I::Sh { rs1, imm, .. } => (MemoryKind::Store, rs1, imm, 2),
+        I::Sw { rs1, imm, .. } => (MemoryKind::Store, rs1, imm, 4),
+        I::Sd { rs1, imm, .. } => (MemoryKind::Store, rs1, imm, 8),
+        _ => return None,
+    };
+    Some(InvariantAccess {
+        kind,
+        rs1,
+        imm,
+        width,
+    })
+}
+
+fn memory_hoist_plan(region: &RecordedRegion) -> MemoryHoistPlan {
+    let mut written = 0u32;
+    let mut write_counts = [0u16; 32];
+    let mut self_add_delta = [None; 32];
+    for block in &region.blocks {
+        for (_, instr, _) in &block.body {
+            if let Some(reg) = body_write(instr)
+                && reg != 0
+            {
+                written |= 1u32 << reg;
+                write_counts[reg as usize] += 1;
+                if let Instr::Addi { rd, rs1, imm } = *instr
+                    && rd == rs1
+                    && imm > 0
+                {
+                    self_add_delta[reg as usize] = Some(imm as u64);
+                }
+            }
+        }
+        let link_reg = match block.term {
+            RegionTerm::Jump { link_reg, .. } | RegionTerm::Indirect { link_reg, .. } => link_reg,
+            RegionTerm::Branch { .. } => 0,
+        };
+        if link_reg != 0 {
+            written |= 1u32 << link_reg;
+            write_counts[link_reg as usize] += 1;
+        }
+    }
+
+    let mut plan = MemoryHoistPlan::default();
+    for block in &region.blocks {
+        for (_, instr, _) in &block.body {
+            let Some(access) = memory_access(instr) else {
+                continue;
+            };
+            if written & (1u32 << access.rs1) != 0 {
+                continue;
+            }
+            let mask = 1u32 << access.rs1;
+            match access.kind {
+                MemoryKind::Load => plan.load_bases |= mask,
+                MemoryKind::Store => plan.store_bases |= mask,
+            }
+            if !plan.accesses.contains(&access) {
+                plan.accesses.push(access);
+            }
+        }
+    }
+
+    // Single-block counted pointer loops are common in compiled C:
+    //   load/store [p + k]; p += stride; if p != end { backedge }
+    // Guard the first and last effective addresses once at entry. Because the
+    // fast window is contiguous, all intermediate addresses are covered.
+    if let [block] = region.blocks.as_slice()
+        && let RegionTerm::Branch {
+            cond: Cond::NE,
+            rs1,
+            rs2,
+            taken_pc,
+            ..
+        } = block.term
+        && taken_pc == region.head_pc
+    {
+        for (base, bound) in [(rs1, rs2), (rs2, rs1)] {
+            let Some(delta) = self_add_delta[base as usize] else {
+                continue;
+            };
+            if write_counts[base as usize] != 1 || write_counts[bound as usize] != 0 {
+                continue;
+            }
+            let Some(update_index) = block.body.iter().position(|(_, instr, _)| {
+                matches!(
+                    instr,
+                    Instr::Addi {
+                        rd,
+                        rs1,
+                        imm
+                    } if *rd == base && *rs1 == base && *imm == delta as i64
+                )
+            }) else {
+                continue;
+            };
+            let accesses: Vec<_> = block
+                .body
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (_, instr, _))| {
+                    memory_access(instr)
+                        .filter(|access| access.rs1 == base)
+                        .map(|access| (index, access))
+                })
+                .collect();
+            if accesses.is_empty() || accesses.iter().any(|(index, _)| *index >= update_index) {
+                continue;
+            }
+            for (_, access) in accesses {
+                let induction = InductionAccess {
+                    kind: access.kind,
+                    base,
+                    bound,
+                    delta,
+                    imm: access.imm,
+                    width: access.width,
+                };
+                if !plan.induction_accesses.contains(&induction) {
+                    plan.induction_accesses.push(induction);
+                }
+                let mask = 1u32 << base;
+                match access.kind {
+                    MemoryKind::Load => plan.load_bases |= mask,
+                    MemoryKind::Store => plan.store_bases |= mask,
+                }
+            }
+        }
+    }
+
+    if std::env::var_os("RISKY_TRACE_DEBUG").is_some() {
+        let mut memory_instructions = 0usize;
+        let mut memory_bases = 0u32;
+        for (_, instr, _) in region.blocks.iter().flat_map(|block| &block.body) {
+            if let Some(access) = memory_access(instr) {
+                memory_instructions += 1;
+                memory_bases |= 1u32 << access.rs1;
+            }
+        }
+        eprintln!(
+            "region memory-hoist: memory_instrs={memory_instructions} memory_bases={memory_bases:#010x} written_xregs={written:#010x} hoisted_bases={} invariant_accesses={} induction_accesses={}",
+            (plan.load_bases | plan.store_bases).count_ones(),
+            plan.accesses.len(),
+            plan.induction_accesses.len()
+        );
+    }
+    plan
+}
+
 struct T<'a> {
     b: FunctionBuilder<'a>,
     cpu: Value,
@@ -376,6 +644,8 @@ struct T<'a> {
     iters: Variable,
     load_win: Option<(Value, Value, Value)>,
     store_win: Option<(Value, Value, Value)>,
+    hoisted_load_bases: u32,
+    hoisted_store_bases: u32,
 }
 
 impl T<'_> {
@@ -446,11 +716,19 @@ impl T<'_> {
         win: (Value, Value, Value),
         pc: u64,
         partial: u32,
+        kind: MemoryKind,
     ) -> Value {
         let (wbase, wsize, whost) = win;
         let base = self.rd(rs1);
         let addr = self.b.ins().iadd_imm(base, imm);
         let off = self.b.ins().isub(addr, wbase);
+        let mask = match kind {
+            MemoryKind::Load => self.hoisted_load_bases,
+            MemoryKind::Store => self.hoisted_store_bases,
+        };
+        if mask & (1u32 << rs1) != 0 {
+            return self.b.ins().iadd(whost, off);
+        }
         let mut ok = self.b.ins().icmp(IntCC::UnsignedLessThan, off, wsize);
         if width > 1 {
             let end = self.b.ins().iadd_imm(off, i64::from(width - 1));
@@ -466,6 +744,84 @@ impl T<'_> {
         self.side_exit(miss, ExitPc::Const(pc), partial, STOP_UNSUPPORTED);
         self.b.switch_to_block(cont);
         self.b.ins().iadd(whost, off)
+    }
+
+    /// Validate each exact invariant-base access once before the region's
+    /// first iteration. This deliberately repeats the normal fast-window
+    /// predicate (rather than compressing accesses into a range), preserving
+    /// wrapping-address semantics exactly. A failure resumes at the head
+    /// before any guest instruction has retired.
+    fn guard_invariant_accesses(
+        &mut self,
+        head_pc: u64,
+        accesses: &[InvariantAccess],
+        induction_accesses: &[InductionAccess],
+        success: ClifBlock,
+    ) {
+        let mut all_ok = None;
+        for access in accesses {
+            let win = match access.kind {
+                MemoryKind::Load => self.load_win.expect("scanned"),
+                MemoryKind::Store => self.store_win.expect("scanned"),
+            };
+            let base = self.rd(access.rs1);
+            let addr = self.b.ins().iadd_imm(base, access.imm);
+            let ok = self.window_contains(win, addr, access.width);
+            all_ok = Some(match all_ok {
+                Some(previous) => self.b.ins().band(previous, ok),
+                None => ok,
+            });
+        }
+        for access in induction_accesses {
+            let win = match access.kind {
+                MemoryKind::Load => self.load_win.expect("scanned"),
+                MemoryKind::Store => self.store_win.expect("scanned"),
+            };
+            let base = self.rd(access.base);
+            let bound = self.rd(access.bound);
+            let forward = self.b.ins().icmp(IntCC::UnsignedGreaterThan, bound, base);
+            let distance = self.b.ins().isub(bound, base);
+            let delta = self.b.ins().iconst(types::I64, access.delta as i64);
+            let remainder = self.b.ins().urem(distance, delta);
+            let aligned = self.b.ins().icmp_imm(IntCC::Equal, remainder, 0);
+            let shape_ok = self.b.ins().band(forward, aligned);
+
+            let first = self.b.ins().iadd_imm(base, access.imm);
+            let last_base = self.b.ins().iadd_imm(bound, -(access.delta as i64));
+            let last = self.b.ins().iadd_imm(last_base, access.imm);
+            let monotonic = self
+                .b
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, last, first);
+            let first_ok = self.window_contains(win, first, access.width);
+            let last_ok = self.window_contains(win, last, access.width);
+            let endpoints_ok = self.b.ins().band(first_ok, last_ok);
+            let range_ok = self.b.ins().band(monotonic, endpoints_ok);
+            let ok = self.b.ins().band(shape_ok, range_ok);
+            all_ok = Some(match all_ok {
+                Some(previous) => self.b.ins().band(previous, ok),
+                None => ok,
+            });
+        }
+        if let Some(ok) = all_ok {
+            let miss = self.b.create_block();
+            self.b.ins().brif(ok, success, &[], miss, &[]);
+            self.side_exit(miss, ExitPc::Const(head_pc), 0, STOP_UNSUPPORTED);
+        } else {
+            self.b.ins().jump(success, &[]);
+        }
+    }
+
+    fn window_contains(&mut self, win: (Value, Value, Value), addr: Value, width: u8) -> Value {
+        let (wbase, wsize, _) = win;
+        let off = self.b.ins().isub(addr, wbase);
+        let mut ok = self.b.ins().icmp(IntCC::UnsignedLessThan, off, wsize);
+        if width > 1 {
+            let end = self.b.ins().iadd_imm(off, i64::from(width - 1));
+            let end_ok = self.b.ins().icmp(IntCC::UnsignedLessThan, end, wsize);
+            ok = self.b.ins().band(ok, end_ok);
+        }
+        ok
     }
 }
 
@@ -598,6 +954,8 @@ pub fn compile_trace(tr: &RecordedTrace) -> Option<CompiledBlock> {
             iters,
             load_win,
             store_win,
+            hoisted_load_bases: 0,
+            hoisted_store_bases: 0,
         };
 
         // Loop header: budget check, then fall into the first trace block.
@@ -732,6 +1090,19 @@ pub fn compile_trace(tr: &RecordedTrace) -> Option<CompiledBlock> {
 /// and return to Runtime.
 #[must_use]
 pub fn compile_region(region: &RecordedRegion) -> Option<CompiledBlock> {
+    compile_region_with_memory_hoist(region, false)
+}
+
+/// Compile a region, optionally checking every invariant-base memory access
+/// once at entry and omitting its repeated per-iteration check.
+#[must_use]
+pub fn compile_region_with_memory_hoist(
+    region: &RecordedRegion,
+    memory_hoist: bool,
+) -> Option<CompiledBlock> {
+    if std::env::var_os("RISKY_REGION_DUMP").is_some() {
+        eprintln!("recorded region: {region:#?}");
+    }
     if region.blocks.is_empty()
         || !region
             .blocks
@@ -761,6 +1132,11 @@ pub fn compile_region(region: &RecordedRegion) -> Option<CompiledBlock> {
         .blocks
         .iter()
         .any(|block| block.body.iter().any(|(_, instr, _)| is_store(instr)));
+    let hoist = if memory_hoist {
+        memory_hoist_plan(region)
+    } else {
+        MemoryHoistPlan::default()
+    };
 
     let isa = cb::host_isa();
     let ptr = isa.pointer_type();
@@ -862,8 +1238,6 @@ pub fn compile_region(region: &RecordedRegion) -> Option<CompiledBlock> {
                 ),
             )
         });
-        builder.ins().jump(header, &[]);
-
         let mut translator = T {
             b: builder,
             cpu,
@@ -872,7 +1246,15 @@ pub fn compile_region(region: &RecordedRegion) -> Option<CompiledBlock> {
             iters,
             load_win,
             store_win,
+            hoisted_load_bases: hoist.load_bases,
+            hoisted_store_bases: hoist.store_bases,
         };
+        translator.guard_invariant_accesses(
+            region.head_pc,
+            &hoist.accesses,
+            &hoist.induction_accesses,
+            header,
+        );
 
         translator.b.switch_to_block(header);
         let remaining = translator.b.use_var(translator.iters);
@@ -1061,14 +1443,22 @@ pub fn compile_region(region: &RecordedRegion) -> Option<CompiledBlock> {
     if !compiled.buffer.relocs().is_empty() {
         return None;
     }
-    Some(CompiledBlock {
+    let result = CompiledBlock {
         start_pc: region.head_pc,
         end_pc: region.head_pc,
         bytes: compiled.code_buffer().to_vec(),
         instr_count: 0,
         link_sites: Vec::new(),
         linked_entry_offset: None,
-    })
+    };
+    let hoisted_accesses = hoist.accesses.len() + hoist.induction_accesses.len();
+    if memory_hoist && hoisted_accesses != 0 {
+        note_memory_hoist(
+            u64::from((hoist.load_bases | hoist.store_bases).count_ones()),
+            hoisted_accesses as u64,
+        );
+    }
+    Some(result)
 }
 
 fn is_load(i: &Instr) -> bool {
@@ -1383,76 +1773,76 @@ fn emit_body_instr(t: &mut T, i: Instr, pc: u64, partial: u32) {
         }
         I::Lb { rd, rs1, imm } => {
             let w = t.load_win.expect("scanned");
-            let p = t.checked_addr(rs1, imm, 1, w, pc, partial);
+            let p = t.checked_addr(rs1, imm, 1, w, pc, partial, MemoryKind::Load);
             let x = t.b.ins().load(types::I8, MemFlags::trusted(), p, 0);
             let v = t.b.ins().sextend(types::I64, x);
             t.wr(rd, v);
         }
         I::Lbu { rd, rs1, imm } => {
             let w = t.load_win.expect("scanned");
-            let p = t.checked_addr(rs1, imm, 1, w, pc, partial);
+            let p = t.checked_addr(rs1, imm, 1, w, pc, partial, MemoryKind::Load);
             let x = t.b.ins().load(types::I8, MemFlags::trusted(), p, 0);
             let v = t.b.ins().uextend(types::I64, x);
             t.wr(rd, v);
         }
         I::Lh { rd, rs1, imm } => {
             let w = t.load_win.expect("scanned");
-            let p = t.checked_addr(rs1, imm, 2, w, pc, partial);
+            let p = t.checked_addr(rs1, imm, 2, w, pc, partial, MemoryKind::Load);
             let x = t.b.ins().load(types::I16, MemFlags::trusted(), p, 0);
             let v = t.b.ins().sextend(types::I64, x);
             t.wr(rd, v);
         }
         I::Lhu { rd, rs1, imm } => {
             let w = t.load_win.expect("scanned");
-            let p = t.checked_addr(rs1, imm, 2, w, pc, partial);
+            let p = t.checked_addr(rs1, imm, 2, w, pc, partial, MemoryKind::Load);
             let x = t.b.ins().load(types::I16, MemFlags::trusted(), p, 0);
             let v = t.b.ins().uextend(types::I64, x);
             t.wr(rd, v);
         }
         I::Lw { rd, rs1, imm } => {
             let w = t.load_win.expect("scanned");
-            let p = t.checked_addr(rs1, imm, 4, w, pc, partial);
+            let p = t.checked_addr(rs1, imm, 4, w, pc, partial, MemoryKind::Load);
             let x = t.b.ins().load(types::I32, MemFlags::trusted(), p, 0);
             let v = t.b.ins().sextend(types::I64, x);
             t.wr(rd, v);
         }
         I::Lwu { rd, rs1, imm } => {
             let w = t.load_win.expect("scanned");
-            let p = t.checked_addr(rs1, imm, 4, w, pc, partial);
+            let p = t.checked_addr(rs1, imm, 4, w, pc, partial, MemoryKind::Load);
             let x = t.b.ins().load(types::I32, MemFlags::trusted(), p, 0);
             let v = t.b.ins().uextend(types::I64, x);
             t.wr(rd, v);
         }
         I::Ld { rd, rs1, imm } => {
             let w = t.load_win.expect("scanned");
-            let p = t.checked_addr(rs1, imm, 8, w, pc, partial);
+            let p = t.checked_addr(rs1, imm, 8, w, pc, partial, MemoryKind::Load);
             let v = t.b.ins().load(types::I64, MemFlags::trusted(), p, 0);
             t.wr(rd, v);
         }
         I::Sb { rs1, rs2, imm } => {
             let w = t.store_win.expect("scanned");
-            let p = t.checked_addr(rs1, imm, 1, w, pc, partial);
+            let p = t.checked_addr(rs1, imm, 1, w, pc, partial, MemoryKind::Store);
             let x = t.rd(rs2);
             let x8 = t.b.ins().ireduce(types::I8, x);
             t.b.ins().store(MemFlags::trusted(), x8, p, 0);
         }
         I::Sh { rs1, rs2, imm } => {
             let w = t.store_win.expect("scanned");
-            let p = t.checked_addr(rs1, imm, 2, w, pc, partial);
+            let p = t.checked_addr(rs1, imm, 2, w, pc, partial, MemoryKind::Store);
             let x = t.rd(rs2);
             let x16 = t.b.ins().ireduce(types::I16, x);
             t.b.ins().store(MemFlags::trusted(), x16, p, 0);
         }
         I::Sw { rs1, rs2, imm } => {
             let w = t.store_win.expect("scanned");
-            let p = t.checked_addr(rs1, imm, 4, w, pc, partial);
+            let p = t.checked_addr(rs1, imm, 4, w, pc, partial, MemoryKind::Store);
             let x = t.rd(rs2);
             let x32 = t.b.ins().ireduce(types::I32, x);
             t.b.ins().store(MemFlags::trusted(), x32, p, 0);
         }
         I::Sd { rs1, rs2, imm } => {
             let w = t.store_win.expect("scanned");
-            let p = t.checked_addr(rs1, imm, 8, w, pc, partial);
+            let p = t.checked_addr(rs1, imm, 8, w, pc, partial, MemoryKind::Store);
             let x = t.rd(rs2);
             t.b.ins().store(MemFlags::trusted(), x, p, 0);
         }

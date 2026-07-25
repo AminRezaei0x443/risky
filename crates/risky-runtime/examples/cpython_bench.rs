@@ -119,7 +119,7 @@ fn main() {
             0.0
         };
         format!(
-            " clif_blocks={hit}/{seen} ({pct:.1}%) trace_attempts={} trace_failures={} trace_installed={} trace_entries={} trace_budget={} trace_branch={} trace_indirect={} trace_memory={} trace_low_value={} trace_deopt={} trace_retired={} trace_total_ms={:.1} trace_compile_ms={:.1} trace_blocks={} trace_instrs={} trace_bytes={} trace_bg_queued={} trace_bg_ready={} trace_cache_hits={} trace_cache_writes={}",
+            " clif_blocks={hit}/{seen} ({pct:.1}%) trace_attempts={} trace_failures={} trace_installed={} trace_entries={} trace_budget={} trace_branch={} trace_indirect={} trace_memory={} trace_low_value={} trace_deopt={} trace_retired={} trace_total_ms={:.1} trace_compile_ms={:.1} trace_blocks={} trace_instrs={} trace_bytes={} trace_bg_queued={} trace_bg_ready={} trace_cache_hits={} trace_cache_writes={} trace_hoisted_bases={} trace_hoisted_accesses={}",
             trace.record_attempts,
             trace.record_failures,
             trace.installed,
@@ -140,6 +140,8 @@ fn main() {
             trace.background_ready,
             trace.persistent_hits,
             trace.persistent_writes,
+            trace.hoisted_memory_bases,
+            trace.hoisted_memory_accesses,
         )
     };
     #[cfg(not(feature = "cranelift"))]
