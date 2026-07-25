@@ -28,13 +28,15 @@
 
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{AbiParam, Block as ClifBlock, InstBuilder, MemFlags, Value, types};
+use cranelift_codegen::ir::{
+    AbiParam, Block as ClifBlock, InstBuilder, MemFlags, Value, types,
+};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cranelift_backend as cb;
 use crate::ir::Cond;
-use crate::x86_64::{CompiledBlock, STOP_NEXT_BLOCK, STOP_UNSUPPORTED};
+use crate::x86_64::{CompiledBlock, STOP_FUEL, STOP_NEXT_BLOCK, STOP_UNSUPPORTED};
 use risky_core::Instr;
 
 /// Trace returned because a recorded conditional branch changed direction.
@@ -374,6 +376,65 @@ pub struct RegionBlock {
 pub struct RecordedRegion {
     pub head_pc: u64,
     pub blocks: Vec<RegionBlock>,
+}
+
+/// How a symbol-guided AOT basic block leaves.
+#[derive(Clone, Debug)]
+pub enum AotTerm {
+    /// Conditional branch with both architectural successors.
+    Branch {
+        cond: Cond,
+        rs1: u8,
+        rs2: u8,
+        taken_pc: u64,
+        fall_pc: u64,
+    },
+    /// Direct jump or call.
+    Jump {
+        target_pc: u64,
+        link_reg: u8,
+        link_pc: u64,
+    },
+    /// Indirect jump, call, or return. A target matching another block in the
+    /// function stays native; every other target side-exits precisely.
+    Indirect {
+        rs1: u8,
+        imm: i64,
+        link_reg: u8,
+        link_pc: u64,
+    },
+    /// An instruction intentionally executed by Runtime/interpreter, such as
+    /// `ecall` or `ebreak`. It has not retired when the AOT unit exits.
+    RuntimeExit {
+        pc: u64,
+    },
+    /// Sequential control reaches the declared function boundary.
+    Fallthrough {
+        next_pc: u64,
+    },
+}
+
+/// One multi-entry basic block in a symbol-guided AOT function.
+#[derive(Clone, Debug)]
+pub struct AotBlock {
+    pub start_pc: u64,
+    pub body: Vec<(u64, Instr, u64)>,
+    /// Instructions retired if the complete body and native terminator run.
+    /// Runtime-exit terminators are excluded.
+    pub instr_count: u32,
+    pub term: AotTerm,
+}
+
+/// One independently compiled hybrid-AOT function.
+///
+/// Runtime may enter at any `blocks[*].start_pc`, which is required when an
+/// external call returns into the middle of its caller. Unknown PCs and
+/// targets leave through the baseline dispatcher.
+#[derive(Clone, Debug)]
+pub struct AotFunction {
+    pub start_pc: u64,
+    pub end_pc: u64,
+    pub blocks: Vec<AotBlock>,
 }
 
 /// Only these instructions can appear in a trace body (RV64IM + mem + the
@@ -822,6 +883,412 @@ impl T<'_> {
             ok = self.b.ins().band(ok, end_ok);
         }
         ok
+    }
+}
+
+/// Compile one symbol-guided function into a multi-entry Cranelift unit.
+///
+/// The generated ABI is the trace/region ABI:
+/// `fn(cpu, ContigArena, fuel) -> STOP_*`. It checks exact fuel before every
+/// guest block, uses the existing permission-aware fast memory windows, and
+/// flushes precise architectural state on every external edge.
+#[must_use]
+pub fn compile_aot_function(function: &AotFunction) -> Option<CompiledBlock> {
+    if function.blocks.is_empty()
+        || function.start_pc >= function.end_pc
+        || !function
+            .blocks
+            .iter()
+            .any(|block| block.start_pc == function.start_pc)
+    {
+        return None;
+    }
+    for block in &function.blocks {
+        if block
+            .body
+            .iter()
+            .any(|(_, instruction, _)| !cb::direct_supported(instruction))
+        {
+            return None;
+        }
+        if let AotTerm::Branch { cond, .. } = block.term {
+            cb::cond_cc(cond)?;
+        }
+    }
+
+    let needs_load = function
+        .blocks
+        .iter()
+        .any(|block| block.body.iter().any(|(_, instruction, _)| is_load(instruction)));
+    let needs_store = function
+        .blocks
+        .iter()
+        .any(|block| block.body.iter().any(|(_, instruction, _)| is_store(instruction)));
+    let isa = cb::host_isa();
+    let ptr = isa.pointer_type();
+    let mut ctx = Context::new();
+    ctx.func.signature.params.push(AbiParam::new(ptr));
+    ctx.func.signature.params.push(AbiParam::new(ptr));
+    ctx.func.signature.params.push(AbiParam::new(types::I64));
+    ctx.func.signature.returns.push(AbiParam::new(types::I64));
+
+    let mut fbctx = FunctionBuilderContext::new();
+    {
+        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        let dispatch = builder.create_block();
+        let unknown = builder.create_block();
+        let body_blocks: Vec<_> = function
+            .blocks
+            .iter()
+            .map(|_| builder.create_block())
+            .collect();
+        let by_pc: std::collections::HashMap<_, _> = function
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(index, block)| (block.start_pc, body_blocks[index]))
+            .collect();
+        let xr: [Variable; 32] =
+            std::array::from_fn(|index| Variable::from_u32(index as u32));
+        let retired = Variable::from_u32(32);
+        let fuel = Variable::from_u32(33);
+        let dynamic_pc = Variable::from_u32(34);
+        for &variable in &xr {
+            builder.declare_var(variable, types::I64);
+        }
+        builder.declare_var(retired, types::I64);
+        builder.declare_var(fuel, types::I64);
+        builder.declare_var(dynamic_pc, types::I64);
+
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        let cpu = builder.block_params(entry)[0];
+        let mem = builder.block_params(entry)[1];
+        let initial_fuel = builder.block_params(entry)[2];
+        for register in 1..32u8 {
+            let value = builder.ins().load(
+                types::I64,
+                MemFlags::trusted(),
+                cpu,
+                cb::xreg_off(register),
+            );
+            builder.def_var(xr[register as usize], value);
+        }
+        let zero = builder.ins().iconst(types::I64, 0);
+        builder.def_var(retired, zero);
+        builder.def_var(fuel, initial_fuel);
+        let initial_pc =
+            builder
+                .ins()
+                .load(types::I64, MemFlags::trusted(), cpu, cb::pc_off());
+        builder.def_var(dynamic_pc, initial_pc);
+        let load_win = needs_load.then(|| {
+            (
+                builder.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    mem,
+                    cb::arena_load_base_off(),
+                ),
+                builder.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    mem,
+                    cb::arena_load_size_off(),
+                ),
+                builder.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    mem,
+                    cb::arena_load_host_off(),
+                ),
+            )
+        });
+        let store_win = needs_store.then(|| {
+            (
+                builder.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    mem,
+                    cb::arena_store_base_off(),
+                ),
+                builder.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    mem,
+                    cb::arena_store_size_off(),
+                ),
+                builder.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    mem,
+                    cb::arena_store_host_off(),
+                ),
+            )
+        });
+        builder.ins().jump(dispatch, &[]);
+
+        let mut translator = T {
+            b: builder,
+            cpu,
+            xr,
+            retired,
+            iters: fuel,
+            load_win,
+            store_win,
+            hoisted_load_bases: 0,
+            hoisted_store_bases: 0,
+        };
+
+        // Multi-entry and indirect-target dispatch. FunctionBuilder's SSA
+        // construction cannot retroactively add guest-register arguments to
+        // `br_table` entries, so use a balanced direct-branch tree. This
+        // stays O(log blocks) for large functions and compact for sparse PCs.
+        translator.b.switch_to_block(dispatch);
+        let pc = translator.b.use_var(dynamic_pc);
+        let mut targets: Vec<_> = by_pc
+            .iter()
+            .map(|(&target_pc, &block)| (target_pc, block))
+            .collect();
+        targets.sort_unstable_by_key(|&(target_pc, _)| target_pc);
+        aot_dispatch_tree(&mut translator, pc, &targets, unknown);
+        translator.side_exit(unknown, ExitPc::Val(pc), 0, STOP_NEXT_BLOCK);
+
+        for (block_index, block) in function.blocks.iter().enumerate() {
+            translator.b.switch_to_block(body_blocks[block_index]);
+
+            // Exact fuel admission at every multi-entry block. A function may
+            // contain loops that do not pass through its ELF symbol start.
+            let remaining = translator.b.use_var(translator.iters);
+            let enough = translator.b.ins().icmp_imm(
+                IntCC::UnsignedGreaterThanOrEqual,
+                remaining,
+                i64::from(block.instr_count),
+            );
+            let execute = translator.b.create_block();
+            let exhausted = translator.b.create_block();
+            translator
+                .b
+                .ins()
+                .brif(enough, execute, &[], exhausted, &[]);
+            translator.b.seal_block(execute);
+            translator.side_exit(
+                exhausted,
+                ExitPc::Const(block.start_pc),
+                0,
+                STOP_FUEL,
+            );
+            translator.b.switch_to_block(execute);
+            let after = translator
+                .b
+                .ins()
+                .iadd_imm(remaining, -i64::from(block.instr_count));
+            translator.b.def_var(translator.iters, after);
+
+            let mut partial = 0u32;
+            for &(instruction_pc, instruction, length) in &block.body {
+                emit_body_instr(&mut translator, instruction, instruction_pc, partial);
+                partial += if length == 8 { 2 } else { 1 };
+            }
+            let current = translator.b.use_var(translator.retired);
+            let bumped = translator
+                .b
+                .ins()
+                .iadd_imm(current, i64::from(block.instr_count));
+            translator.b.def_var(translator.retired, bumped);
+
+            match block.term {
+                AotTerm::Branch {
+                    cond,
+                    rs1,
+                    rs2,
+                    taken_pc,
+                    fall_pc,
+                } => {
+                    let left = translator.rd(rs1);
+                    let right = translator.rd(rs2);
+                    let condition =
+                        translator
+                            .b
+                            .ins()
+                            .icmp(cb::cond_cc(cond).expect("validated"), left, right);
+                    aot_branch_target(
+                        &mut translator,
+                        condition,
+                        taken_pc,
+                        fall_pc,
+                        &by_pc,
+                    );
+                }
+                AotTerm::Jump {
+                    target_pc,
+                    link_reg,
+                    link_pc,
+                } => {
+                    if link_reg != 0 {
+                        let link = translator.b.ins().iconst(types::I64, link_pc as i64);
+                        translator.wr(link_reg, link);
+                    }
+                    aot_static_target(&mut translator, target_pc, &by_pc);
+                }
+                AotTerm::Indirect {
+                    rs1,
+                    imm,
+                    link_reg,
+                    link_pc,
+                } => {
+                    let base = translator.rd(rs1);
+                    let raw = translator.b.ins().iadd_imm(base, imm);
+                    let target = translator.b.ins().band_imm(raw, -2);
+                    if link_reg != 0 {
+                        let link = translator.b.ins().iconst(types::I64, link_pc as i64);
+                        translator.wr(link_reg, link);
+                    }
+                    translator.b.def_var(dynamic_pc, target);
+                    translator.b.ins().jump(dispatch, &[]);
+                }
+                AotTerm::RuntimeExit { pc } => {
+                    let exit = translator.b.create_block();
+                    translator.b.ins().jump(exit, &[]);
+                    translator.side_exit(exit, ExitPc::Const(pc), 0, STOP_UNSUPPORTED);
+                }
+                AotTerm::Fallthrough { next_pc } => {
+                    aot_static_target(&mut translator, next_pc, &by_pc);
+                }
+            }
+        }
+
+        translator.b.seal_block(dispatch);
+        for &block in &body_blocks {
+            translator.b.seal_block(block);
+        }
+        translator.b.finalize();
+    }
+
+    let mut control = cranelift_codegen::control::ControlPlane::default();
+    let compiled = match ctx.compile(&*isa, &mut control) {
+        Ok(compiled) => compiled,
+        Err(error) => {
+            if std::env::var_os("RISKY_AOT_DEBUG").is_some() {
+                eprintln!(
+                    "AOT function {:#x}..{:#x} compile error: {error:?}",
+                    function.start_pc, function.end_pc
+                );
+            }
+            return None;
+        }
+    };
+    if !compiled.buffer.relocs().is_empty() {
+        return None;
+    }
+    Some(CompiledBlock {
+        start_pc: function.start_pc,
+        end_pc: function.end_pc,
+        bytes: compiled.code_buffer().to_vec(),
+        instr_count: 0,
+        link_sites: Vec::new(),
+        linked_entry_offset: None,
+    })
+}
+
+fn aot_dispatch_tree(
+    translator: &mut T<'_>,
+    pc: Value,
+    targets: &[(u64, ClifBlock)],
+    unknown: ClifBlock,
+) {
+    match targets {
+        [] => {
+            translator.b.ins().jump(unknown, &[]);
+        }
+        [(target_pc, target)] => {
+            let matches =
+                translator
+                    .b
+                    .ins()
+                    .icmp_imm(IntCC::Equal, pc, *target_pc as i64);
+            translator
+                .b
+                .ins()
+                .brif(matches, *target, &[], unknown, &[]);
+        }
+        _ => {
+            let middle = targets.len() / 2;
+            let left = translator.b.create_block();
+            let right = translator.b.create_block();
+            let choose_right = translator.b.ins().icmp_imm(
+                IntCC::UnsignedGreaterThanOrEqual,
+                pc,
+                targets[middle].0 as i64,
+            );
+            translator
+                .b
+                .ins()
+                .brif(choose_right, right, &[], left, &[]);
+            translator.b.seal_block(left);
+            translator.b.switch_to_block(left);
+            aot_dispatch_tree(translator, pc, &targets[..middle], unknown);
+            translator.b.seal_block(right);
+            translator.b.switch_to_block(right);
+            aot_dispatch_tree(translator, pc, &targets[middle..], unknown);
+        }
+    }
+}
+
+fn aot_static_target(
+    translator: &mut T<'_>,
+    target_pc: u64,
+    by_pc: &std::collections::HashMap<u64, ClifBlock>,
+) {
+    if let Some(&target) = by_pc.get(&target_pc) {
+        translator.b.ins().jump(target, &[]);
+    } else {
+        let exit = translator.b.create_block();
+        translator.b.ins().jump(exit, &[]);
+        translator.side_exit(exit, ExitPc::Const(target_pc), 0, STOP_NEXT_BLOCK);
+    }
+}
+
+fn aot_branch_target(
+    translator: &mut T<'_>,
+    condition: Value,
+    taken_pc: u64,
+    fall_pc: u64,
+    by_pc: &std::collections::HashMap<u64, ClifBlock>,
+) {
+    let taken = by_pc.get(&taken_pc).copied();
+    let fall = by_pc.get(&fall_pc).copied();
+    match (taken, fall) {
+        (Some(taken), Some(fall)) => {
+            translator.b.ins().brif(condition, taken, &[], fall, &[]);
+        }
+        (Some(taken), None) => {
+            let exit = translator.b.create_block();
+            translator.b.ins().brif(condition, taken, &[], exit, &[]);
+            translator.side_exit(exit, ExitPc::Const(fall_pc), 0, STOP_NEXT_BLOCK);
+        }
+        (None, Some(fall)) => {
+            let exit = translator.b.create_block();
+            translator.b.ins().brif(condition, exit, &[], fall, &[]);
+            translator.side_exit(exit, ExitPc::Const(taken_pc), 0, STOP_NEXT_BLOCK);
+        }
+        (None, None) => {
+            let taken_exit = translator.b.create_block();
+            let fall_exit = translator.b.create_block();
+            translator
+                .b
+                .ins()
+                .brif(condition, taken_exit, &[], fall_exit, &[]);
+            translator.side_exit(
+                taken_exit,
+                ExitPc::Const(taken_pc),
+                0,
+                STOP_NEXT_BLOCK,
+            );
+            translator.side_exit(fall_exit, ExitPc::Const(fall_pc), 0, STOP_NEXT_BLOCK);
+        }
     }
 }
 

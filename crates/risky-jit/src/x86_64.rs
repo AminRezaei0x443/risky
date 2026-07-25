@@ -16,6 +16,9 @@ pub const STOP_NEXT_BLOCK: u64 = 0;
 pub const STOP_UNSUPPORTED: u64 = 1;
 /// JIT memory/helper fault. `cpu.pending_trap` carries the precise trap.
 pub const STOP_FAULT: u64 = 2;
+/// A fuel-exact multi-block tier cannot admit the next complete guest
+/// block. No instruction from that block retired; `cpu.pc` points at it.
+pub const STOP_FUEL: u64 = 4;
 
 /// Recorded location of a block-linking literal-pool entry.
 #[derive(Debug, Clone, Copy)]

@@ -10,8 +10,9 @@ use risky_core::Cpu64;
 use risky_jit::ExecMem;
 use risky_jit::ir::Cond;
 use risky_jit::trace::{
-    RecordedRegion, RecordedTrace, RegionBlock, RegionTerm, TraceBlock, TraceTerm, compile_region,
-    compile_region_with_memory_hoist, compile_trace,
+    AotBlock, AotFunction, AotTerm, RecordedRegion, RecordedTrace, RegionBlock, RegionTerm,
+    TraceBlock, TraceTerm, compile_aot_function, compile_region, compile_region_with_memory_hoist,
+    compile_trace,
 };
 use risky_memory::{ContigArena, Perm};
 
@@ -119,6 +120,95 @@ fn run_region_hoisted(
     let function: extern "C" fn(*mut Cpu64, *mut ContigArena, u64) -> u64 =
         unsafe { std::mem::transmute::<*const u8, _>(exec.as_ptr()) };
     function(&raw mut *cpu, &raw mut *arena, iterations)
+}
+
+fn run_aot(
+    function: &AotFunction,
+    arena: &mut ContigArena,
+    cpu: &mut Cpu64,
+    fuel: u64,
+) -> u64 {
+    let compiled = compile_aot_function(function).expect("AOT function compiles");
+    let mut executable = ExecMem::alloc(compiled.bytes.len()).unwrap();
+    executable.write(&compiled.bytes);
+    executable.finalize();
+    let entry: extern "C" fn(*mut Cpu64, *mut ContigArena, u64) -> u64 =
+        unsafe { executable.as_fn() };
+    entry(&raw mut *cpu, &raw mut *arena, fuel)
+}
+
+fn counted_aot_function() -> AotFunction {
+    use risky_core::Instr::Addi;
+    AotFunction {
+        start_pc: 0x1000,
+        end_pc: 0x1020,
+        blocks: vec![
+            AotBlock {
+                start_pc: 0x1000,
+                body: vec![(
+                    0x1000,
+                    Addi {
+                        rd: 10,
+                        rs1: 10,
+                        imm: 1,
+                    },
+                    4,
+                )],
+                instr_count: 2,
+                term: AotTerm::Branch {
+                    cond: Cond::LT,
+                    rs1: 10,
+                    rs2: 12,
+                    taken_pc: 0x1000,
+                    fall_pc: 0x1010,
+                },
+            },
+            AotBlock {
+                start_pc: 0x1010,
+                body: vec![(
+                    0x1010,
+                    Addi {
+                        rd: 11,
+                        rs1: 11,
+                        imm: 7,
+                    },
+                    4,
+                )],
+                instr_count: 1,
+                term: AotTerm::Fallthrough { next_pc: 0x2000 },
+            },
+        ],
+    }
+}
+
+#[test]
+fn aot_multi_entry_and_exact_fuel_fall_back_cleanly() {
+    let function = counted_aot_function();
+    let mut arena = ContigArena::new(0, 0x4000);
+    let mut cpu = Cpu64::new();
+    cpu.pc = 0x1000;
+    cpu.xregs[12] = 3;
+
+    let code = run_aot(&function, &mut arena, &mut cpu, 5);
+    assert_eq!(code, risky_jit::STOP_FUEL);
+    assert_eq!(cpu.xregs[10], 2, "only two complete blocks fit");
+    assert_eq!(cpu.instret, 4, "fuel never overshoots");
+    assert_eq!(cpu.pc, 0x1000, "resume at the uncharged block");
+
+    let code = run_aot(&function, &mut arena, &mut cpu, 10);
+    assert_eq!(code, risky_jit::STOP_NEXT_BLOCK);
+    assert_eq!(cpu.xregs[10], 3);
+    assert_eq!(cpu.xregs[11], 7);
+    assert_eq!(cpu.instret, 7);
+    assert_eq!(cpu.pc, 0x2000, "external target returns to dispatcher");
+
+    let mut direct_entry = Cpu64::new();
+    direct_entry.pc = 0x1010;
+    let code = run_aot(&function, &mut arena, &mut direct_entry, 1);
+    assert_eq!(code, risky_jit::STOP_NEXT_BLOCK);
+    assert_eq!(direct_entry.xregs[11], 7, "secondary PC is a valid entry");
+    assert_eq!(direct_entry.instret, 1);
+    assert_eq!(direct_entry.pc, 0x2000);
 }
 
 #[test]
