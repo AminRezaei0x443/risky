@@ -84,7 +84,7 @@ fn alternating_loop_forms_region_and_stops_on_exact_fuel() {
         instruction_limit: LIMIT,
         ..Limits::default()
     };
-    let mut runtime = Runtime::instantiate(&module, config).unwrap();
+    let mut runtime = Runtime::instantiate(&module, config.clone()).unwrap();
     // Seed the same sampled-edge signal the baseline JIT publishes at its
     // native safepoint. This isolates region formation/execution from the
     // profiler's deliberately coarse 4,096-edge sampling interval.
@@ -107,4 +107,89 @@ fn alternating_loop_forms_region_and_stops_on_exact_fuel() {
         stats.branch_exits, 0,
         "both alternating arms should remain in-region: {stats:?}"
     );
+
+    let cache_dir =
+        std::env::temp_dir().join(format!("risky-region-cache-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    unsafe {
+        std::env::set_var("RISKY_REGION_CACHE_DIR", &cache_dir);
+        std::env::remove_var("RISKY_REGION_BACKGROUND");
+    }
+    risky_jit::trace::reset_stats();
+    let mut cold = Runtime::instantiate(&module, config.clone()).unwrap();
+    cold.cpu_mut().jit_edge_to = cold.cpu().pc;
+    cold.cpu_mut().jit_edge_seq = 1;
+    assert!(matches!(
+        cold.run_jit(),
+        RunOutcome::LimitReached("instruction_limit")
+    ));
+    assert_eq!(cold.cpu().instret, LIMIT);
+    let cold_stats = risky_jit::trace::stats();
+    assert_eq!(cold_stats.persistent_writes, 1, "{cold_stats:?}");
+
+    risky_jit::trace::reset_stats();
+    let mut warm = Runtime::instantiate(&module, config.clone()).unwrap();
+    warm.cpu_mut().jit_edge_to = warm.cpu().pc;
+    warm.cpu_mut().jit_edge_seq = 1;
+    assert!(matches!(
+        warm.run_jit(),
+        RunOutcome::LimitReached("instruction_limit")
+    ));
+    assert_eq!(warm.cpu().instret, LIMIT);
+    let warm_stats = risky_jit::trace::stats();
+    assert_eq!(warm_stats.persistent_hits, 1, "{warm_stats:?}");
+    assert_eq!(warm_stats.compile_ns, 0, "{warm_stats:?}");
+
+    let cache_file = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut corrupt = std::fs::read(&cache_file).unwrap();
+    *corrupt.last_mut().unwrap() ^= 0x5a;
+    std::fs::write(&cache_file, corrupt).unwrap();
+    risky_jit::trace::reset_stats();
+    let mut recovered = Runtime::instantiate(&module, config.clone()).unwrap();
+    recovered.cpu_mut().jit_edge_to = recovered.cpu().pc;
+    recovered.cpu_mut().jit_edge_seq = 1;
+    assert!(matches!(
+        recovered.run_jit(),
+        RunOutcome::LimitReached("instruction_limit")
+    ));
+    let recovered_stats = risky_jit::trace::stats();
+    assert_eq!(recovered_stats.persistent_hits, 0, "{recovered_stats:?}");
+    assert_eq!(recovered_stats.persistent_writes, 1, "{recovered_stats:?}");
+
+    let background_dir =
+        std::env::temp_dir().join(format!("risky-region-bg-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&background_dir);
+    unsafe {
+        std::env::set_var("RISKY_REGION_CACHE_DIR", &background_dir);
+        std::env::set_var("RISKY_REGION_BACKGROUND", "1");
+    }
+    risky_jit::trace::reset_stats();
+    let mut background_config = config;
+    background_config.limits.instruction_limit = 5_000_003;
+    let mut background = Runtime::instantiate(&module, background_config).unwrap();
+    background.cpu_mut().jit_edge_to = background.cpu().pc;
+    background.cpu_mut().jit_edge_seq = 1;
+    assert!(matches!(
+        background.run_jit(),
+        RunOutcome::LimitReached("instruction_limit")
+    ));
+    assert_eq!(background.cpu().instret, 5_000_003);
+    let background_stats = risky_jit::trace::stats();
+    assert_eq!(
+        background_stats.background_queued, 1,
+        "{background_stats:?}"
+    );
+    assert_eq!(background_stats.background_ready, 1, "{background_stats:?}");
+    assert_eq!(
+        background_stats.persistent_writes, 1,
+        "{background_stats:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(cache_dir);
+    let _ = std::fs::remove_dir_all(background_dir);
 }

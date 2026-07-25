@@ -33,8 +33,9 @@ The host embedder is trusted to:
   default is `Caps::empty()`, deny-everything.
 - Choose an appropriate `SyscallHandler` (the default `LinuxLike`
   passes-through stdio; `Deny` denies everything).
-- Point the OnDisk JIT cache (if enabled) at a directory only trusted
-  code can write (see below).
+- Point native-code caches (OnDisk JIT or experimental
+  `RISKY_REGION_CACHE_DIR`) at directories only trusted code can write
+  (see below).
 - Not pass adversarial values through the embedding API.
 
 ## What risky v0.1 protects against
@@ -53,16 +54,18 @@ The host embedder is trusted to:
 | Syscall escape | `LinuxLike` allowlist is small; unknown numbers return `-ENOSYS`. No host filesystem passthrough by default (VFS-routed `openat`). No network. No ambient host fd inheritance. The `SyscallAudit` tracer / `risky run --audit` enumerate exactly what a plugin touches. |
 | Malformed ELF / `.risky` input | `risky-elf` validates magic, class, endian, machine, type, and all header offsets/sizes with typed errors (fuzzed in M3). `.risky` images are magic- and version-checked; any mismatch or truncation is a typed `RiskyFormat` error, not a panic. |
 | Engine drift | Differential runner covers the upstream conformance corpus + local fixtures across ref/fast/JIT — same `RunOutcome`, same final CPU state. |
-| Stale/foreign JIT cache blocks | OnDisk cache entries are keyed by module SHA-256 + JIT version + host arch + host OS + cache ABI + memory backend; any mismatch is a miss. Helper addresses are re-materialized for the current process on load (cache reuse is same-process in v0.1). |
+| Stale/foreign JIT cache blocks | OnDisk cache entries are keyed by module SHA-256 + JIT version + host arch + host OS + cache ABI + memory backend; any mismatch is a miss. Experimental Cranelift-region blobs are keyed by native ABI + complete region graph and include a payload SHA-256. Helper addresses are re-materialized for the current process on load (baseline cache reuse is same-process in v0.1). |
 
 ## What risky v0.1 does **not** protect against
 
-- **A writable OnDisk cache directory.** The cache is keyed and
-  version-checked but **not signed**. Anything that can write the cache
-  directory can inject native code that risky will map executable.
+- **A writable native-code cache directory.** The baseline OnDisk and
+  experimental Cranelift-region caches are keyed and corruption-checked but
+  **not signed**. Anything that can write either cache directory can inject
+  native code that risky will map executable.
   Treat the cache dir with the same trust as the risky binary itself
-  (it is opt-in via `ModuleConfig::with_ondisk_cache_dir`; don't point
-  it at guest- or tenant-writable storage).
+  (they are opt-in via `ModuleConfig::with_ondisk_cache_dir` or
+  `RISKY_REGION_CACHE_DIR`; don't point either at guest- or tenant-writable
+  storage).
 - **Side channels.** Timing, cache, branch-predictor side channels
   between the guest and the host process (or co-tenant guests in the
   same process). `Cap::Time { resolution }` exists to coarsen guest
@@ -126,7 +129,7 @@ To deploy risky against untrusted code, audit:
 - [ ] `syscalls` is `Deny` or a minimal custom handler if your guest
       shouldn't print to host stdio; `LinuxLike` passes writes through
       to host stdout/stderr by default.
-- [ ] OnDisk cache dir (if enabled) writable only by trusted code.
+- [ ] Native-code cache dirs (if enabled) writable only by trusted code.
 - [ ] argv/envp you pass become guest-visible — no secrets.
 
 ## Reporting issues

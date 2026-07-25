@@ -788,6 +788,7 @@ version = "0.1.0"
 dependencies = [
  "ckb-vm",
  "criterion",
+ "libc",
  "libriscv",
  "postcard",
  "risky-core",

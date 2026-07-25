@@ -114,13 +114,17 @@ fn run_risky(engine: &str, elf: &[u8], prog: &str, mem: usize, guest_args: &[&st
     let trace = {
         let stats = risky_jit::trace::stats();
         format!(
-            " trace_attempts={} trace_failures={} trace_installed={} trace_entries={} trace_retired={} trace_total_ms={:.1}",
+            " trace_attempts={} trace_failures={} trace_installed={} trace_entries={} trace_retired={} trace_total_ms={:.1} trace_bg_queued={} trace_bg_ready={} trace_cache_hits={} trace_cache_writes={}",
             stats.record_attempts,
             stats.record_failures,
             stats.installed,
             stats.entries,
             stats.retired_in_traces,
             stats.record_and_compile_ns as f64 / 1e6,
+            stats.background_queued,
+            stats.background_ready,
+            stats.persistent_hits,
+            stats.persistent_writes,
         )
     };
     #[cfg(not(feature = "cranelift"))]

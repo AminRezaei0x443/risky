@@ -58,6 +58,10 @@ static COMPILE_NS: AtomicU64 = AtomicU64::new(0);
 static COMPILED_BLOCKS: AtomicU64 = AtomicU64::new(0);
 static COMPILED_INSTRS: AtomicU64 = AtomicU64::new(0);
 static COMPILED_BYTES: AtomicU64 = AtomicU64::new(0);
+static BACKGROUND_QUEUED: AtomicU64 = AtomicU64::new(0);
+static BACKGROUND_READY: AtomicU64 = AtomicU64::new(0);
+static PERSISTENT_HITS: AtomicU64 = AtomicU64::new(0);
+static PERSISTENT_WRITES: AtomicU64 = AtomicU64::new(0);
 
 /// Process-wide counters for the experimental trace tier.
 ///
@@ -98,6 +102,14 @@ pub struct TraceStats {
     pub compiled_instrs: u64,
     /// Sum of native bytes emitted across installed traces.
     pub compiled_bytes: u64,
+    /// Regions queued for off-thread Cranelift compilation.
+    pub background_queued: u64,
+    /// Off-thread compilations installed by the execution thread.
+    pub background_ready: u64,
+    /// Valid native-region cache files reused.
+    pub persistent_hits: u64,
+    /// Native-region cache files written successfully.
+    pub persistent_writes: u64,
 }
 
 /// Reset the process-wide experimental trace counters.
@@ -119,6 +131,10 @@ pub fn reset_stats() {
         &COMPILED_BLOCKS,
         &COMPILED_INSTRS,
         &COMPILED_BYTES,
+        &BACKGROUND_QUEUED,
+        &BACKGROUND_READY,
+        &PERSISTENT_HITS,
+        &PERSISTENT_WRITES,
     ] {
         counter.store(0, Ordering::Relaxed);
     }
@@ -144,6 +160,10 @@ pub fn stats() -> TraceStats {
         compiled_blocks: COMPILED_BLOCKS.load(Ordering::Relaxed),
         compiled_instrs: COMPILED_INSTRS.load(Ordering::Relaxed),
         compiled_bytes: COMPILED_BYTES.load(Ordering::Relaxed),
+        background_queued: BACKGROUND_QUEUED.load(Ordering::Relaxed),
+        background_ready: BACKGROUND_READY.load(Ordering::Relaxed),
+        persistent_hits: PERSISTENT_HITS.load(Ordering::Relaxed),
+        persistent_writes: PERSISTENT_WRITES.load(Ordering::Relaxed),
     }
 }
 
@@ -196,6 +216,26 @@ pub fn note_compiled(ns: u64, blocks: u64, instrs: u64, bytes: u64) {
     COMPILED_BLOCKS.fetch_add(blocks, Ordering::Relaxed);
     COMPILED_INSTRS.fetch_add(instrs, Ordering::Relaxed);
     COMPILED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+}
+
+#[doc(hidden)]
+pub fn note_background_queued() {
+    BACKGROUND_QUEUED.fetch_add(1, Ordering::Relaxed);
+}
+
+#[doc(hidden)]
+pub fn note_background_ready() {
+    BACKGROUND_READY.fetch_add(1, Ordering::Relaxed);
+}
+
+#[doc(hidden)]
+pub fn note_persistent_hit() {
+    PERSISTENT_HITS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[doc(hidden)]
+pub fn note_persistent_write() {
+    PERSISTENT_WRITES.fetch_add(1, Ordering::Relaxed);
 }
 
 /// The resume pc for a side exit: a compile-time constant (guard / budget /
@@ -306,7 +346,7 @@ pub enum RegionTerm {
 }
 
 /// One block in a multi-exit hot region.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct RegionBlock {
     pub start_pc: u64,
     pub body: Vec<(u64, Instr, u64)>,
@@ -315,7 +355,7 @@ pub struct RegionBlock {
 }
 
 /// A cyclic hot subgraph compiled as one Cranelift function.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct RecordedRegion {
     pub head_pc: u64,
     pub blocks: Vec<RegionBlock>,

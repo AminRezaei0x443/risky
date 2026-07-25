@@ -105,3 +105,23 @@ Base: verified Cranelift results at `c03ab3b`
   `gcc-aarch64-linux-gnu`, required by `sha2-asm`; installed it and reran the
   unchanged gate successfully.
 - Full report: `docs/bench/m26-multi-exit-regions.md`.
+
+## M26.5 — background + persistent Cranelift regions
+
+- Split immutable region preparation from Cranelift compilation and W^X
+  installation. Background workers return relocation-free bytes; executable
+  memory remains owned/finalized by the Runtime thread.
+- Added a precise baseline-to-region handoff after background completion. A
+  native chain may return at any block, so Runtime single-steps to the compiled
+  head once rather than waiting for a coincidental safepoint.
+- Added optional Linux compiler-thread affinity. The first unpinned matrix was
+  1.2% slower from contention; CPU2 execution + CPU3 compilation produced a
+  **1.012x** paired cold improvement.
+- Added a 66,821-byte persistent format: ABI/graph SHA-256 key, instruction
+  cost, length, native-payload SHA-256, 16 MiB limit, atomic write/rename.
+  Corruption is a tested cache miss; the directory remains trusted executable
+  state, not authenticated input.
+- Eight CPython sum pairs: synchronous 957.7 ms, background 946.8 ms,
+  persistent warm 929.5 ms. Warm reuse is **1.028x**, with compilation zero
+  and runtime-thread region setup around 1 ms.
+- Full report: `docs/bench/m26-background-persistent-regions.md`.

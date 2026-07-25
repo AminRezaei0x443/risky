@@ -11,8 +11,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use risky_runtime::{
-    Caps, Engine, JitEdgeProfiler, Module, ModuleConfig, RunOutcome, Runtime,
-    RuntimeConfig,
+    Caps, Engine, JitEdgeProfiler, Module, ModuleConfig, RunOutcome, Runtime, RuntimeConfig,
 };
 use risky_syscall::LinuxLike;
 use risky_syscall::vfs_v2::{HostDirFs, MountTable};
@@ -85,8 +84,8 @@ fn main() {
         .map(|s| s.as_bytes().to_vec())
         .collect();
     cfg.envp = envp;
-    let edge_profiler = std::env::var_os("RISKY_JIT_EDGE_PROFILE")
-        .map(|_| Arc::new(JitEdgeProfiler::default()));
+    let edge_profiler =
+        std::env::var_os("RISKY_JIT_EDGE_PROFILE").map(|_| Arc::new(JitEdgeProfiler::default()));
     if let Some(profiler) = &edge_profiler {
         cfg.tracer = Some(profiler.clone());
     }
@@ -120,7 +119,7 @@ fn main() {
             0.0
         };
         format!(
-            " clif_blocks={hit}/{seen} ({pct:.1}%) trace_attempts={} trace_failures={} trace_installed={} trace_entries={} trace_budget={} trace_branch={} trace_indirect={} trace_memory={} trace_low_value={} trace_deopt={} trace_retired={} trace_total_ms={:.1} trace_compile_ms={:.1} trace_blocks={} trace_instrs={} trace_bytes={}",
+            " clif_blocks={hit}/{seen} ({pct:.1}%) trace_attempts={} trace_failures={} trace_installed={} trace_entries={} trace_budget={} trace_branch={} trace_indirect={} trace_memory={} trace_low_value={} trace_deopt={} trace_retired={} trace_total_ms={:.1} trace_compile_ms={:.1} trace_blocks={} trace_instrs={} trace_bytes={} trace_bg_queued={} trace_bg_ready={} trace_cache_hits={} trace_cache_writes={}",
             trace.record_attempts,
             trace.record_failures,
             trace.installed,
@@ -137,6 +136,10 @@ fn main() {
             trace.compiled_blocks,
             trace.compiled_instrs,
             trace.compiled_bytes,
+            trace.background_queued,
+            trace.background_ready,
+            trace.persistent_hits,
+            trace.persistent_writes,
         )
     };
     #[cfg(not(feature = "cranelift"))]

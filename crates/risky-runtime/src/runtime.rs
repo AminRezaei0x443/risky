@@ -1820,11 +1820,15 @@ mod tracejit {
     use risky_jit::trace::{
         RecordedRegion, RecordedTrace, RegionBlock, RegionTerm, TRACE_EXIT_BRANCH,
         TRACE_EXIT_INDIRECT, TraceBlock, TraceTerm, body_supported, compile_region, compile_trace,
-        note_compiled, note_deoptimized, note_entry, note_installed, note_record_and_compile_ns,
+        note_background_queued, note_background_ready, note_compiled, note_deoptimized, note_entry,
+        note_installed, note_persistent_hit, note_persistent_write, note_record_and_compile_ns,
         note_record_attempt, note_record_failure,
     };
     use risky_memory::ContigArena;
+    use sha2::{Digest, Sha256};
     use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc::{self, Receiver, TryRecvError};
     use std::time::Instant;
 
     struct Installed {
@@ -1832,6 +1836,33 @@ mod tracejit {
         instrs_per_iteration: u64,
         low_value_streak: u32,
         _mem: ExecMem,
+    }
+
+    struct PreparedRegion {
+        region: RecordedRegion,
+        instrs_per_iteration: u64,
+        cache_key: [u8; 32],
+    }
+
+    struct CompiledRegion {
+        bytes: Vec<u8>,
+        instrs_per_iteration: u64,
+    }
+
+    struct PendingCompile {
+        receiver: Receiver<Option<CompiledRegion>>,
+    }
+
+    enum RegionFormation {
+        Installed(Installed),
+        Pending(PendingCompile),
+        Rejected,
+    }
+
+    #[derive(Clone, Copy)]
+    enum RegionCompileMode {
+        Synchronous,
+        Background { cpu: Option<usize> },
     }
 
     const REGION_SAMPLE_SLOTS: usize = 256;
@@ -1848,6 +1879,8 @@ mod tracejit {
         region_record_iters: usize,
         region_sample_threshold: u32,
         region_min_instrs: u64,
+        region_compile_mode: RegionCompileMode,
+        region_cache_dir: Option<PathBuf>,
         threshold: u32,
         max_blocks: usize,
         max_record_instrs: u64,
@@ -1859,6 +1892,8 @@ mod tracejit {
         last_edge_sequence: u64,
         installed_count: usize,
         cache: HashMap<u64, Option<Installed>>,
+        pending: Option<(u64, PendingCompile)>,
+        handoff_head: Option<u64>,
     }
 
     impl TraceEngine {
@@ -1877,6 +1912,18 @@ mod tracejit {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(128);
+            let region_background = std::env::var_os("RISKY_REGION_BACKGROUND").is_some();
+            let region_background_cpu = std::env::var("RISKY_REGION_BACKGROUND_CPU")
+                .ok()
+                .and_then(|value| value.parse().ok());
+            let region_compile_mode = if region_background {
+                RegionCompileMode::Background {
+                    cpu: region_background_cpu,
+                }
+            } else {
+                RegionCompileMode::Synchronous
+            };
+            let region_cache_dir = std::env::var_os("RISKY_REGION_CACHE_DIR").map(PathBuf::from);
             let threshold = std::env::var("RISKY_TRACE_THRESHOLD")
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -1909,6 +1956,8 @@ mod tracejit {
                 region_record_iters,
                 region_sample_threshold,
                 region_min_instrs,
+                region_compile_mode,
+                region_cache_dir,
                 threshold,
                 max_blocks,
                 max_record_instrs,
@@ -1920,6 +1969,8 @@ mod tracejit {
                 last_edge_sequence: 0,
                 installed_count: 0,
                 cache: HashMap::new(),
+                pending: None,
+                handoff_head: None,
             }
         }
 
@@ -1933,6 +1984,7 @@ mod tracejit {
             self.enabled
                 && (!self.region_enabled
                     || self.installed_count != 0
+                    || self.pending.is_some()
                     || cpu.jit_edge_seq != self.last_edge_sequence)
         }
 
@@ -1978,6 +2030,36 @@ mod tracejit {
             }
             if self.exact_fuel_tail {
                 return Some(risky_jit::STOP_UNSUPPORTED);
+            }
+            if let Some((head, pending)) = self.pending.take() {
+                match pending.receiver.try_recv() {
+                    Ok(Some(compiled)) => {
+                        let installed = install_compiled(compiled)?;
+                        self.installed_count += 1;
+                        note_background_ready();
+                        note_installed();
+                        self.cache.insert(head, Some(installed));
+                        self.handoff_head = Some(head);
+                    }
+                    Ok(None) | Err(TryRecvError::Disconnected) => {
+                        note_record_failure();
+                        self.cache.insert(head, None);
+                    }
+                    Err(TryRecvError::Empty) => {
+                        self.pending = Some((head, pending));
+                        return None;
+                    }
+                }
+            }
+            if let Some(head) = self.handoff_head {
+                if pc != head {
+                    // A baseline linked chain may have returned at an
+                    // arbitrary block while compilation ran. Single-step to
+                    // the region head once, then hand off to the installed
+                    // wide unit.
+                    return Some(risky_jit::STOP_UNSUPPORTED);
+                }
+                self.handoff_head = None;
             }
             // With no installed region and no newly sampled edge, the common
             // baseline-only path is two integer comparisons—no HashMap
@@ -2056,8 +2138,8 @@ mod tracejit {
             note_record_attempt();
             let record_budget = remaining_fuel.min(self.max_record_instrs);
             let attempt_started = Instant::now();
-            let installed = if self.region_enabled {
-                record_region_and_compile(
+            if self.region_enabled {
+                let prepared = record_region(
                     cpu,
                     mem,
                     pre,
@@ -2068,30 +2150,73 @@ mod tracejit {
                         record_iters: self.region_record_iters,
                         min_region_instrs: self.region_min_instrs,
                     },
-                )
-            } else {
-                record_and_compile(cpu, mem, pre, pc, self.max_blocks, record_budget)
-            };
-            note_record_and_compile_ns(
-                u64::try_from(attempt_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            );
-            if installed.is_some() {
-                self.installed_count += 1;
-                note_installed();
-            } else {
-                if std::env::var_os("RISKY_TRACE_DEBUG").is_some() {
-                    eprintln!(
-                        "{} formation failed at pc={pc:#x}",
-                        if self.region_enabled {
-                            "region"
-                        } else {
-                            "trace"
-                        }
-                    );
+                );
+                let formation = prepared.map_or(RegionFormation::Rejected, |prepared| {
+                    if let Some(dir) = &self.region_cache_dir
+                        && let Some(compiled) = load_persistent(dir, &prepared)
+                        && let Some(installed) = install_compiled(compiled)
+                    {
+                        note_persistent_hit();
+                        return RegionFormation::Installed(installed);
+                    }
+                    if let RegionCompileMode::Background {
+                        cpu: background_cpu,
+                    } = self.region_compile_mode
+                    {
+                        let (sender, receiver) = mpsc::sync_channel(1);
+                        let cache_dir = self.region_cache_dir.clone();
+                        std::thread::Builder::new()
+                            .name(format!("risky-clif-{pc:x}"))
+                            .spawn(move || {
+                                if let Some(cpu) = background_cpu {
+                                    pin_background_thread(cpu);
+                                }
+                                let _ =
+                                    sender.send(compile_prepared(prepared, cache_dir.as_deref()));
+                            })
+                            .ok()
+                            .map_or(RegionFormation::Rejected, |_| {
+                                note_background_queued();
+                                RegionFormation::Pending(PendingCompile { receiver })
+                            })
+                    } else {
+                        let cache_dir = self.region_cache_dir.clone();
+                        compile_prepared(prepared, cache_dir.as_deref())
+                            .and_then(install_compiled)
+                            .map_or(RegionFormation::Rejected, RegionFormation::Installed)
+                    }
+                });
+                note_record_and_compile_ns(
+                    u64::try_from(attempt_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
+                match formation {
+                    RegionFormation::Installed(installed) => {
+                        self.installed_count += 1;
+                        note_installed();
+                        self.cache.insert(pc, Some(installed));
+                    }
+                    RegionFormation::Pending(pending) => {
+                        self.pending = Some((pc, pending));
+                    }
+                    RegionFormation::Rejected => {
+                        note_record_failure();
+                        self.cache.insert(pc, None);
+                    }
                 }
-                note_record_failure();
+            } else {
+                let installed =
+                    record_and_compile(cpu, mem, pre, pc, self.max_blocks, record_budget);
+                note_record_and_compile_ns(
+                    u64::try_from(attempt_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
+                if installed.is_some() {
+                    self.installed_count += 1;
+                    note_installed();
+                } else {
+                    note_record_failure();
+                }
+                self.cache.insert(pc, installed);
             }
-            self.cache.insert(pc, installed);
             // Recording executed guest work (advanced cpu.pc/instret), so the
             // run loop must NOT re-dispatch the (now stale) `pc`.
             Some(risky_jit::STOP_NEXT_BLOCK)
@@ -2264,13 +2389,142 @@ mod tracejit {
         min_region_instrs: u64,
     }
 
-    fn record_region_and_compile(
+    const REGION_CACHE_MAGIC: &[u8; 8] = b"RCLIF001";
+    const REGION_CACHE_ABI: &[u8] = b"risky-region-x86_64-v1-cranelift-0.116";
+    const MAX_PERSISTED_REGION_BYTES: usize = 16 * 1024 * 1024;
+
+    #[cfg(target_os = "linux")]
+    fn pin_background_thread(cpu: usize) {
+        // SAFETY: `set` is initialized before use; libc validates the CPU
+        // index against the fixed-size set and the kernel validates the final
+        // affinity mask. Failure is deliberately best-effort.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_ZERO(&mut set);
+            libc::CPU_SET(cpu, &mut set);
+            let _ = libc::sched_setaffinity(0, std::mem::size_of_val(&set), &raw const set);
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn pin_background_thread(_cpu: usize) {}
+
+    fn region_cache_key(region: &RecordedRegion, instrs_per_iteration: u64) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(REGION_CACHE_ABI);
+        hash.update(instrs_per_iteration.to_le_bytes());
+        hash.update(format!("{region:?}").as_bytes());
+        hash.finalize().into()
+    }
+
+    fn region_cache_path(dir: &Path, key: &[u8; 32]) -> PathBuf {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut name = String::with_capacity(64 + 6);
+        for &byte in key {
+            name.push(HEX[(byte >> 4) as usize] as char);
+            name.push(HEX[(byte & 0xf) as usize] as char);
+        }
+        name.push_str(".rclif");
+        dir.join(name)
+    }
+
+    fn load_persistent(dir: &Path, prepared: &PreparedRegion) -> Option<CompiledRegion> {
+        let bytes = std::fs::read(region_cache_path(dir, &prepared.cache_key)).ok()?;
+        if bytes.len() < 88
+            || &bytes[..8] != REGION_CACHE_MAGIC
+            || bytes[8..40] != prepared.cache_key
+        {
+            return None;
+        }
+        let instrs = u64::from_le_bytes(bytes[40..48].try_into().ok()?);
+        let code_len = usize::try_from(u64::from_le_bytes(bytes[48..56].try_into().ok()?)).ok()?;
+        if instrs != prepared.instrs_per_iteration
+            || code_len > MAX_PERSISTED_REGION_BYTES
+            || bytes.len() != 88 + code_len
+        {
+            return None;
+        }
+        let code = &bytes[88..];
+        let code_hash: [u8; 32] = Sha256::digest(code).into();
+        if bytes[56..88] != code_hash {
+            return None;
+        }
+        Some(CompiledRegion {
+            bytes: code.to_vec(),
+            instrs_per_iteration: instrs,
+        })
+    }
+
+    fn write_persistent(dir: &Path, key: &[u8; 32], compiled: &CompiledRegion) -> bool {
+        if compiled.bytes.len() > MAX_PERSISTED_REGION_BYTES
+            || std::fs::create_dir_all(dir).is_err()
+        {
+            return false;
+        }
+        let path = region_cache_path(dir, key);
+        let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+        let mut bytes = Vec::with_capacity(88 + compiled.bytes.len());
+        bytes.extend_from_slice(REGION_CACHE_MAGIC);
+        bytes.extend_from_slice(key);
+        bytes.extend_from_slice(&compiled.instrs_per_iteration.to_le_bytes());
+        bytes.extend_from_slice(&(compiled.bytes.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&Sha256::digest(&compiled.bytes));
+        bytes.extend_from_slice(&compiled.bytes);
+        if std::fs::write(&temp, bytes).is_err() {
+            return false;
+        }
+        if std::fs::rename(&temp, path).is_err() {
+            let _ = std::fs::remove_file(temp);
+            return false;
+        }
+        true
+    }
+
+    fn compile_prepared(
+        prepared: PreparedRegion,
+        cache_dir: Option<&Path>,
+    ) -> Option<CompiledRegion> {
+        let blocks = prepared.region.blocks.len() as u64;
+        let compile_started = Instant::now();
+        let compiled = compile_region(&prepared.region)?;
+        note_compiled(
+            u64::try_from(compile_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            blocks,
+            prepared.instrs_per_iteration,
+            compiled.bytes.len() as u64,
+        );
+        let compiled = CompiledRegion {
+            bytes: compiled.bytes,
+            instrs_per_iteration: prepared.instrs_per_iteration,
+        };
+        if let Some(dir) = cache_dir
+            && write_persistent(dir, &prepared.cache_key, &compiled)
+        {
+            note_persistent_write();
+        }
+        Some(compiled)
+    }
+
+    fn install_compiled(compiled: CompiledRegion) -> Option<Installed> {
+        let mut exec = ExecMem::alloc(compiled.bytes.len()).ok()?;
+        exec.write(&compiled.bytes);
+        exec.finalize();
+        let fnptr = exec.as_ptr() as usize;
+        Some(Installed {
+            fnptr,
+            instrs_per_iteration: compiled.instrs_per_iteration,
+            low_value_streak: 0,
+            _mem: exec,
+        })
+    }
+
+    fn record_region(
         cpu: &mut Cpu64,
         mem: &mut ContigArena,
         pre: &Predecoded,
         head: u64,
         config: RegionRecordConfig,
-    ) -> Option<Installed> {
+    ) -> Option<PreparedRegion> {
         use std::collections::BTreeMap;
 
         let mut merged: BTreeMap<u64, RegionBlock> = BTreeMap::new();
@@ -2306,25 +2560,11 @@ mod tracejit {
         if max_region_instrs < config.min_region_instrs {
             return None;
         }
-        let compile_started = Instant::now();
-        let compiled = compile_region(&region)?;
-        note_compiled(
-            u64::try_from(compile_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            region.blocks.len() as u64,
-            max_region_instrs,
-            compiled.bytes.len() as u64,
-        );
-        let mut exec = ExecMem::alloc(compiled.bytes.len()).ok()?;
-        exec.write(&compiled.bytes);
-        exec.finalize();
-        let fnptr = exec.as_ptr() as usize;
-        Some(Installed {
-            fnptr,
-            // Fuel uses the maximum complete path observed during formation,
-            // so every admitted region iteration fits the remaining budget.
+        let cache_key = region_cache_key(&region, max_region_instrs);
+        Some(PreparedRegion {
+            region,
             instrs_per_iteration: max_region_instrs,
-            low_value_streak: 0,
-            _mem: exec,
+            cache_key,
         })
     }
 
