@@ -1,0 +1,17 @@
+# M28.1 QuickJS solidity matrix — risky-jit vs qemu-riscv64 (same qjs binary)
+# host: x86_64, pinned core 2; qjs = quickjs-ng static RV64 (RVC, double-float)
+# match = risky-jit stdout identical to qemu stdout (independent RV64 emulator)
+workload     match         instr    wall_ms     MIPS  result
+---------------------------------------------------------------------------
+json         yes     13611497977    57999.8      235  OK  1346073716
+regex        yes      5602065631    21612.3      259  OK  99799860
+string       yes      1502464337     6155.5      244  OK  1406670
+typedarray   yes      5434732231     8943.4      608  OK  1421662.6365
+sort         yes       962426319     1682.6      572  OK  0 999808 48609401
+closures     yes       423081273      819.8      516  OK  1122738520
+exceptions   yes      1554006923     7051.0      220  OK  862960
+mapset       yes      4652938561    11129.7      418  OK  50000 1000 200000
+bigint       yes       196110336      620.6      316  OK  341406877 199506014
+mathfp       yes      3852242467    10438.6      369  OK  942813816.485
+---------------------------------------------------------------------------
+PASS=10 FAIL=0
