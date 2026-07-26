@@ -111,3 +111,12 @@ the guest); host-binding checked; `filter_response_fields` allowlist. 5/5 tests
 (handle carries no secret, egress outside caps denied, within-caps allowed,
 secret-not-bound-to-host denied, response filter). Closes the "valid token,
 wrong endpoint" gap. 0 clippy.
+
+## M33 — SDK authoring surface (rc-0.6, done)
+
+Python `@tool` decorator (`sdk/python/risky_capsule.py`) → authoring JSON;
+Rust `authoring::ToolManifest` parses it → `ManifestSpec`; `capsule build`
+verb → signed capsule. E2E: Python @tool → manifest.json → build → verify, and
+the 6 embedded caps are exactly what the decorator declared (declared ==
+embedded == enforced). 21/21 capsule tests; 0 clippy. Full CPython-freeze build
++ secret-handle runtime wiring are follow-ons. `docs/bench/m33-sdk.md`.

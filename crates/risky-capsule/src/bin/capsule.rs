@@ -11,7 +11,7 @@ use std::process::ExitCode;
 
 use risky_capsule::{
     Capsule, CapSpec, Envelope, ExecutionProfile, ManifestSpec, PayloadKind, Provenance,
-    SignedCapsule, signing_key_from_seed,
+    SignedCapsule, authoring::ToolManifest, signing_key_from_seed,
 };
 
 fn to_hex(b: &[u8]) -> String {
@@ -39,11 +39,12 @@ fn main() -> ExitCode {
     let r = match cmd {
         "keygen" => keygen(&args),
         "sign" => sign(&args),
+        "build" => build(&args),
         "verify" => verify(&args),
         "inspect" => inspect(&args),
         _ => {
             eprintln!(
-                "usage:\n  capsule keygen  <key-file>\n  capsule sign    <payload-elf> <key-file> <out.capsule> [name] [fuel]\n  capsule verify  <capsule> [signer-pubkey-hex]\n  capsule inspect <capsule>"
+                "usage:\n  capsule keygen  <key-file>\n  capsule sign    <payload-elf> <key-file> <out.capsule> [name] [fuel]\n  capsule build   <payload-elf> <tool-manifest.json> <key-file> <out.capsule>\n  capsule verify  <capsule> [signer-pubkey-hex]\n  capsule inspect <capsule>"
             );
             return ExitCode::FAILURE;
         }
@@ -106,6 +107,49 @@ fn sign(args: &[String]) -> Result<(), String> {
     println!("signed capsule: {out}");
     println!("content hash: {}", to_hex(&signed.content_hash()));
     println!("signer: {}", to_hex(&signed.signer()));
+    Ok(())
+}
+
+fn load_key(path: &str) -> Result<[u8; 32], String> {
+    let seed_hex = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let b = from_hex(&seed_hex).ok_or("bad key file")?;
+    let mut seed = [0u8; 32];
+    if b.len() != 32 {
+        return Err("key must be 32 bytes".into());
+    }
+    seed.copy_from_slice(&b);
+    Ok(seed)
+}
+
+fn build(args: &[String]) -> Result<(), String> {
+    let payload_path = args.get(2).ok_or("build <payload> <manifest.json> <key> <out>")?;
+    let manifest_path = args.get(3).ok_or("build <payload> <manifest.json> <key> <out>")?;
+    let key_path = args.get(4).ok_or("build <payload> <manifest.json> <key> <out>")?;
+    let out = args.get(5).ok_or("build <payload> <manifest.json> <key> <out>")?;
+
+    let payload = std::fs::read(payload_path).map_err(|e| e.to_string())?;
+    let json = std::fs::read_to_string(manifest_path).map_err(|e| e.to_string())?;
+    let tool = ToolManifest::from_json(&json)?;
+    let manifest = tool.to_manifest().map_err(|e| e.to_string())?;
+    let mem = if tool.mem_bytes == 0 { 1 << 26 } else { tool.mem_bytes };
+    let seed = load_key(key_path)?;
+    let sk = signing_key_from_seed(&seed);
+
+    let cap = Capsule::new(
+        &tool.name,
+        ExecutionProfile::Mcp,
+        PayloadKind::Elf,
+        payload,
+        manifest,
+        Envelope { fuel: tool.fuel, mem_bytes: mem, wall_ms: 0 },
+        Provenance { builder: "capsule build".into(), ..Default::default() },
+    )
+    .map_err(|e| e.to_string())?;
+    let signed = cap.sign(&sk);
+    std::fs::write(out, signed.to_bytes()).map_err(|e| e.to_string())?;
+    println!("built + signed capsule: {out}");
+    println!("name: {}  caps: {}", tool.name, tool.caps.len());
+    println!("content hash: {}", to_hex(&signed.content_hash()));
     Ok(())
 }
 

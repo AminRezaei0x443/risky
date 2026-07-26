@@ -848,6 +848,7 @@ dependencies = [
  "ed25519-dalek",
  "postcard",
  "serde",
+ "serde_json",
  "sha2",
  "thiserror",
 ]
