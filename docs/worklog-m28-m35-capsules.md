@@ -1,0 +1,53 @@
+# Worklog — M28–M35 (JS guests + capsule product arc)
+
+Running log for the product-pivot arc. Branch model: `main` (v0.1) →
+`rc-0.2` → `rc-0.3` → `rc-0.4` → … each rc stacked on the prior.
+
+## Session 2026-07-26 — repo re-baseline + M28.1
+
+### Foundation (deterministic, one-time)
+
+- **Backup.** Complete git-history bundle (`--all`, verified "records a
+  complete history") + project zip (with `.git`) in the outer dir
+  `/root/invariant/`: `risky-history-backup-*.bundle` (5.5 M),
+  `risky-project-backup-*.zip` (108 M, 9 510 files).
+- **History rewrite.** All 146 commits reauthored to
+  `Amin Rezaei <AminRezaei0x443@gmail.com>` (author + committer), messages
+  reduced to the subject line only — dropping every long description and every
+  `Co-Authored-By` trailer in one `git filter-branch` pass over all branches.
+  Verified: unique author set = {Amin}, co-author lines = 0, non-empty body
+  lines = 0. `.git` compacted 103 M → 5.8 M after gc.
+- **rc scaffold.** Clutter branches pruned; the six scratch worktrees detached.
+  Kept a strictly-stacked ladder anchored on the existing linear history:
+  - `main` (101 commits) — v0.1.0 foundation.
+  - `rc-0.2` (+16) — v0.2.0: M18–M23 + M22 assurance + gas (cranelift tier
+    present but off by default).
+  - `rc-0.3` (+27) — v0.3.0: M24.2–7 + M25.1 CPython + M26 perf + M27 AOT.
+  - `rc-0.4` (+3) — v0.4.0 base: M28 roadmap docs + M28.1.
+  Ancestry checked: `main ⊂ rc-0.2 ⊂ rc-0.3 ⊂ rc-0.4`.
+- Future-commit identity set to Amin; commit style is now single-line subject,
+  no body, no co-author.
+
+### M28.1 — QuickJS solidity matrix (done)
+
+- Restored the qjs / micropython RV64 guests from the cached build tree; qjs =
+  quickjs-ng static RV64 (RVC, double-float, 1.2 MiB).
+- New harness `elfs/runtimes/js-matrix.sh`: 10 real-world JS workloads (JSON,
+  regex, strings, typed arrays, sort, closures, exceptions, Map/Set, BigInt,
+  Math/FP) run under risky-jit and validated **bit-exact against qemu-riscv64**
+  (same binary, independent emulator).
+- **Result: 10/10 bit-exact.** 220–608 MIPS; deep runs (json alone = 13.6 B
+  retired instructions). No guest-compat bugs surfaced. MIPS profile mirrors the
+  CPython finding — tight numeric loops fastest (typedarray 608, sort 572),
+  allocation/helper-heavy slowest (exceptions 220, json 235).
+- Report: `docs/bench/m28-js-guests.md`; data:
+  `docs/bench/data/m28-js-matrix-2026-07-26.txt`.
+
+### Remaining
+
+- M28.1 tail: exercise the M18–M21 surface from JS (files via `HostDirFs`,
+  timers, async/event-loop).
+- M28.2: Ant (antjs.org) MIR interpreter-mode bring-up (riscv64-musl,
+  bit-exact). GitHub reachable; musl cross toolchain cached at `/root/rvbuild`.
+- M28.3 (reach): Ant + MIR JIT (benign write-once guest codegen).
+- Then M29 → M35 on `rc-0.5` … per `docs/roadmap-m28-m35-capsules.md`.
