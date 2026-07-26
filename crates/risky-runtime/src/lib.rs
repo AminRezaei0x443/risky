@@ -70,6 +70,7 @@ mod async_run;
 #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
 pub mod aot;
 mod audit;
+pub mod audit_chain;
 mod caps;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 mod jit;
@@ -97,6 +98,7 @@ pub use runtime::{
 };
 pub use risky_syscall::AllocError;
 pub use audit::{syscall_name, SyscallAudit, SyscallRecord};
+pub use audit_chain::{AuditEvent, AuditLog, AuditRecord, CapVerdict, verify_chain};
 pub use tracer::{JitEdgeCount, JitEdgeProfiler, Tracer};
 pub use typed::{HostArg, HostArgs, HostInt, StagedArgs, TypedCallError, TypedCallResult};
 

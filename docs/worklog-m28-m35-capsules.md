@@ -74,3 +74,13 @@ verify|inspect` CLI. 8/8 unit tests; CLI E2E on a real 24 MiB CPython ELF:
 sign→verify OK, wrong-key→untrusted-signer, 1-byte-tamper→payload-hash-mismatch;
 container overhead ~220 B. `docs/bench/m29-capsule-format.md`. Fixed a real bug:
 keygen read /dev/urandom to EOF (infinite hang) → `read_exact(32)`.
+
+## M31.1 — tamper-evident audit chain (rc-0.5, done)
+
+`risky_runtime::audit_chain::AuditLog` — a `Tracer` recording syscalls, cap
+decisions (Allow/Deny/Halt + reason), and limits as a SHA-256 hash chain; head
+hash commits to the whole log (sign with risky-capsule for a non-repudiable
+receipt). `verify_chain` localizes any insert/delete/edit to the exact record.
+4/4 tests (build/verify, tamper-localized Err(1), deletion detected, head
+changes on 1-bit edit); 0 warnings; no new runtime deps. M31.2 record + M31.3
+replay are the follow-on. `docs/bench/m31-audit-chain.md`.
