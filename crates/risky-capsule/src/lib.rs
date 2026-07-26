@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
+pub mod broker;
 pub mod policy;
 
 /// Magic prefix of a `.capsule` file.

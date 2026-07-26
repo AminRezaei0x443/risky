@@ -101,3 +101,13 @@ policy-covered (`*`/`0` wildcards); Cycles min; Time coarser-wins; Rng
 seed-forces; Spawn set-∩; unmatched kinds dropped. `manifest_diff` = capability
 drift. 5/5 tests incl. the invariant that every effective cap is subsumed by
 both manifest and policy; 0 clippy. `docs/bench/m30-policy-engine.md`.
+
+## M32 — credential broker (rc-0.6, done)
+
+`risky_capsule::broker`: `SecretHandle` (opaque u64, carries no secret bytes) +
+`Broker` that authorizes egress against effective Net caps (M30) and injects the
+credential host-side (`Bearer …` only in the host HTTP client, never returned to
+the guest); host-binding checked; `filter_response_fields` allowlist. 5/5 tests
+(handle carries no secret, egress outside caps denied, within-caps allowed,
+secret-not-bound-to-host denied, response filter). Closes the "valid token,
+wrong endpoint" gap. 0 clippy.
