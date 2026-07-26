@@ -1,0 +1,20 @@
+[package]
+name = "risky-gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "MCP gateway: run a signed capsule per tool call (M34)."
+
+[lints]
+workspace = true
+
+[dependencies]
+risky-capsule = { path = "../risky-capsule" }
+risky-runtime = { path = "../risky-runtime" }
+serde_json = "1"
+
+[[bin]]
+name = "risky-gateway"
+path = "src/bin/gateway.rs"

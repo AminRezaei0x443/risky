@@ -1,0 +1,345 @@
+//! M34 — the MCP gateway: run a signed capsule per tool call.
+//!
+//! Three pieces:
+//! - [`caps_from_manifest`] bridges the capsule's effective [`ManifestSpec`]
+//!   (M29/M30) to the runtime's [`Caps`].
+//! - [`run_capsule`] instantiates a fresh [`Runtime`] with those caps and an
+//!   attached [`AuditLog`], runs the guest, and returns its output plus the
+//!   tamper-evident audit head (M31).
+//! - [`mcp`] speaks JSON-RPC: `initialize`, `tools/list`, `tools/call`. Each
+//!   `tools/call` gets a fresh instance — per-call reset by construction.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use risky_capsule::{CapSpec, ManifestSpec, PathSpec, RngSpec, VerifiedCapsule};
+use risky_runtime::{
+    AuditEvent, AuditLog, Cap, Caps, Engine, FileOps, Module, ModuleConfig, NetTarget, PathPattern,
+    RngSource, RunOutcome, Runtime, RuntimeConfig,
+};
+
+/// Bridge an effective capsule manifest to the runtime's granted [`Caps`].
+/// `Spawn` mapping is a follow-on; every other kind maps directly.
+#[must_use]
+pub fn caps_from_manifest(m: &ManifestSpec) -> Caps {
+    let mut caps = Caps::empty();
+    for c in &m.required {
+        let cap = match c {
+            CapSpec::Cycles { max } => Some(Cap::Cycles { max: *max }),
+            CapSpec::Time { resolution_ns } => {
+                Some(Cap::Time { resolution: Duration::from_nanos(*resolution_ns) })
+            }
+            CapSpec::Rng { source } => Some(Cap::Rng {
+                source: match source {
+                    RngSpec::HostEntropy => RngSource::HostEntropy,
+                    RngSpec::Seed(s) => RngSource::Deterministic { seed: *s },
+                },
+            }),
+            CapSpec::Mem { read, write } => Some(Cap::Mem {
+                read: read.start..read.end,
+                write: write.start..write.end,
+            }),
+            CapSpec::File { paths, ops } => Some(Cap::File {
+                paths: paths.iter().map(convert_path).collect(),
+                ops: FileOps { read: ops.read, write: ops.write, stat: ops.stat },
+            }),
+            CapSpec::Net { dial, listen } => Some(Cap::Net {
+                dial: dial.iter().map(|n| NetTarget::Host(n.host.clone(), n.port)).collect(),
+                listen: listen.clone(),
+            }),
+            CapSpec::Spawn { .. } => None,
+        };
+        if let Some(cap) = cap {
+            caps = caps.grant(cap);
+        }
+    }
+    caps
+}
+
+fn convert_path(p: &PathSpec) -> PathPattern {
+    match p {
+        PathSpec::Exact(s) => PathPattern::Exact(s.clone()),
+        PathSpec::Prefix(s) => PathPattern::Prefix(s.clone()),
+        PathSpec::Glob(s) => PathPattern::Glob(s.clone()),
+    }
+}
+
+fn fuel_of(m: &ManifestSpec) -> u64 {
+    m.required
+        .iter()
+        .find_map(|c| if let CapSpec::Cycles { max } = c { Some(*max) } else { None })
+        .unwrap_or(0)
+}
+
+/// The result of running a capsule.
+#[derive(Clone, Debug)]
+pub struct RunReport {
+    /// Guest stdout.
+    pub output: String,
+    /// The audit-chain head hash — a tamper-evident receipt of the run.
+    pub audit_head: [u8; 32],
+    /// Number of audit records.
+    pub audit_records: usize,
+    /// Retired instructions.
+    pub instret: u64,
+    /// Outcome code (exit code, or a negative sentinel).
+    pub code: i64,
+}
+
+fn outcome_code(o: &RunOutcome) -> i64 {
+    match o {
+        RunOutcome::Exited(c) => i64::from(*c),
+        RunOutcome::Halted(_) => -3,
+        RunOutcome::LimitReached(_) => -2,
+        _ => -1,
+    }
+}
+
+/// Instantiate a fresh runtime for `payload` with `effective` caps and an
+/// attached audit chain, run it with `argv`, and return the output + audit head.
+pub fn run_capsule(
+    name: &str,
+    payload: &[u8],
+    effective: &ManifestSpec,
+    argv: &[String],
+    mem_bytes: usize,
+) -> Result<RunReport, String> {
+    let module =
+        Module::from_elf(payload.to_vec(), &ModuleConfig::new()).map_err(|e| e.to_string())?;
+
+    let audit = Arc::new(AuditLog::new());
+    audit.record(AuditEvent::Invocation {
+        name: name.to_string(),
+        granted_caps: effective.required.len() as u32,
+    });
+
+    let mut cfg = RuntimeConfig::default();
+    cfg.mem_size = mem_bytes;
+    cfg.stack_top = mem_bytes as u64;
+    cfg.caps = caps_from_manifest(effective);
+    cfg.engine = Engine::Jit;
+    cfg.limits.instruction_limit = fuel_of(effective);
+    cfg.tracer = Some(audit.clone());
+    cfg.argv = argv.iter().map(|s| s.as_bytes().to_vec()).collect();
+
+    let mut rt = Runtime::instantiate(&module, cfg).map_err(|e| e.to_string())?;
+    rt.syscalls.passthrough_io = false;
+    let outcome = rt.run_engine();
+    let output = String::from_utf8_lossy(&rt.syscalls.captured_stdout).to_string();
+    let instret = rt.cpu().instret;
+
+    audit.record(AuditEvent::Outcome { code: outcome_code(&outcome), instret });
+
+    Ok(RunReport {
+        output,
+        audit_head: audit.head(),
+        audit_records: audit.len(),
+        instret,
+        code: outcome_code(&outcome),
+    })
+}
+
+/// MCP JSON-RPC surface.
+pub mod mcp {
+    use super::{VerifiedCapsule, run_capsule};
+    use serde_json::{Value, json};
+
+    /// A registered tool: a verified capsule + how to invoke its guest.
+    pub struct ToolEntry {
+        /// Tool name (from the capsule body).
+        pub name: String,
+        /// One-line description.
+        pub description: String,
+        /// The verified capsule.
+        pub capsule: VerifiedCapsule,
+        /// Guest memory bytes.
+        pub mem_bytes: usize,
+        /// Argv prefix before the script argument (e.g. `["qjs", "-e"]`).
+        pub argv_prefix: Vec<String>,
+    }
+
+    /// The gateway's tool registry.
+    #[derive(Default)]
+    pub struct Registry {
+        /// Registered tools.
+        pub tools: Vec<ToolEntry>,
+    }
+
+    impl Registry {
+        /// Empty registry.
+        #[must_use]
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// Register a tool.
+        pub fn add(&mut self, tool: ToolEntry) {
+            self.tools.push(tool);
+        }
+
+        fn find(&self, name: &str) -> Option<&ToolEntry> {
+            self.tools.iter().find(|t| t.name == name)
+        }
+    }
+
+    fn ok(id: &Value, result: Value) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "result": result})
+    }
+    fn err(id: &Value, code: i64, msg: &str) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": msg}})
+    }
+
+    /// Handle one JSON-RPC request against `reg`, returning the response value.
+    /// Each `tools/call` spawns a fresh capsule instance (per-call reset).
+    #[must_use]
+    pub fn handle(req: &Value, reg: &Registry) -> Value {
+        let id = req.get("id").cloned().unwrap_or(Value::Null);
+        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+        match method {
+            "initialize" => ok(
+                &id,
+                json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "risky-gateway", "version": "0.7.0"}
+                }),
+            ),
+            "tools/list" => {
+                let tools: Vec<Value> = reg
+                    .tools
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "name": t.name,
+                            "description": t.description,
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {"script": {"type": "string"}},
+                                "required": ["script"]
+                            }
+                        })
+                    })
+                    .collect();
+                ok(&id, json!({"tools": tools}))
+            }
+            "tools/call" => {
+                let params = req.get("params").cloned().unwrap_or(Value::Null);
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let script = params
+                    .get("arguments")
+                    .and_then(|a| a.get("script"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let Some(tool) = reg.find(name) else {
+                    return err(&id, -32602, "unknown tool");
+                };
+                let mut argv = tool.argv_prefix.clone();
+                argv.push(script.to_string());
+                match run_capsule(
+                    &tool.name,
+                    tool.capsule.payload(),
+                    tool.capsule.manifest(),
+                    &argv,
+                    tool.mem_bytes,
+                ) {
+                    Ok(r) => ok(
+                        &id,
+                        json!({
+                            "content": [{"type": "text", "text": r.output}],
+                            "isError": r.code != 0,
+                            "_meta": {
+                                "audit_head": hex32(&r.audit_head),
+                                "audit_records": r.audit_records,
+                                "instret": r.instret,
+                                "code": r.code
+                            }
+                        }),
+                    ),
+                    Err(e) => err(&id, -32000, &e),
+                }
+            }
+            _ => err(&id, -32601, "method not found"),
+        }
+    }
+
+    fn hex32(b: &[u8; 32]) -> String {
+        use std::fmt::Write;
+        let mut s = String::with_capacity(64);
+        for x in b {
+            let _ = write!(s, "{x:02x}");
+        }
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use risky_capsule::{
+        Capsule, Envelope, ExecutionProfile, NetSpec, PayloadKind, Provenance, signing_key_from_seed,
+    };
+
+    fn manifest() -> ManifestSpec {
+        ManifestSpec::new(vec![
+            CapSpec::Cycles { max: 1_000_000 },
+            CapSpec::Rng { source: RngSpec::Seed(7) },
+            CapSpec::Net { dial: vec![NetSpec { host: "api.github.com".into(), port: 443 }], listen: vec![] },
+        ])
+    }
+
+    #[test]
+    fn bridge_maps_all_kinds() {
+        let caps = caps_from_manifest(&manifest());
+        // Cycles, Rng (deterministic), and Net should all be present.
+        assert!(caps.iter().any(|c| matches!(c, Cap::Cycles { max: 1_000_000 })));
+        assert!(caps.iter().any(|c| matches!(c, Cap::Rng { source: RngSource::Deterministic { seed: 7 } })));
+        assert!(caps.iter().any(|c| matches!(c, Cap::Net { .. })));
+    }
+
+    fn verified_capsule(payload: Vec<u8>) -> VerifiedCapsule {
+        let sk = signing_key_from_seed(&[3u8; 32]);
+        Capsule::new(
+            "tool",
+            ExecutionProfile::Mcp,
+            PayloadKind::Elf,
+            payload,
+            manifest(),
+            Envelope::default(),
+            Provenance::default(),
+        )
+        .unwrap()
+        .sign(&sk)
+        .verify(&[])
+        .unwrap()
+    }
+
+    #[test]
+    fn mcp_initialize_and_tools_list() {
+        let mut reg = mcp::Registry::new();
+        reg.add(mcp::ToolEntry {
+            name: "echo".into(),
+            description: "a tool".into(),
+            capsule: verified_capsule(b"\x7fELF".to_vec()),
+            mem_bytes: 1 << 20,
+            argv_prefix: vec!["qjs".into(), "-e".into()],
+        });
+
+        let init = mcp::handle(&json_req(1, "initialize", serde_json::Value::Null), &reg);
+        assert_eq!(init["result"]["serverInfo"]["name"], "risky-gateway");
+
+        let list = mcp::handle(&json_req(2, "tools/list", serde_json::Value::Null), &reg);
+        assert_eq!(list["result"]["tools"][0]["name"], "echo");
+    }
+
+    #[test]
+    fn mcp_unknown_tool_errors() {
+        let reg = mcp::Registry::new();
+        let params = serde_json::json!({"name": "nope", "arguments": {"script": "x"}});
+        let resp = mcp::handle(&json_req(3, "tools/call", params), &reg);
+        assert_eq!(resp["error"]["code"], -32602);
+    }
+
+    fn json_req(id: i64, method: &str, params: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+    }
+}

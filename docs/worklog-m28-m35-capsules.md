@@ -129,3 +129,12 @@ Capsule format v2: `CapsuleBody.entry` frozen argv template (signature-covered);
 a json-doubler into a 24 MB CPython capsule; verify OK; inspect shows the entry;
 tampering the frozen source → BadSignature. 22/22; 0 clippy. Gateway (rc-0.7)
 consumes body.entry. `docs/bench/m33-freeze-python.md`.
+## M34 — MCP gateway (rc-0.7, done)
+
+`risky-gateway` crate: `caps_from_manifest` (capsule manifest → runtime Caps),
+`run_capsule` (fresh Runtime + AuditLog per call → output + audit head),
+`mcp::handle` (initialize/tools/list/tools/call). Stdio bin verifies + serves
+signed capsules. E2E: built a qjs capsule, drove it over JSON-RPC, tools/call ran
+`console.log(6*7,...)` → "42 [1,2,3]" with 152 audit records + head hash;
+per-call reset by construction. 3/3 tests; 0 clippy. Auth/policy/code-mode +
+Content-Length framing are follow-ons. `docs/bench/m34-mcp-gateway.md`.

@@ -883,6 +883,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "risky-gateway"
+version = "0.1.0"
+dependencies = [
+ "risky-capsule",
+ "risky-runtime",
+ "serde_json",
+]
+
+[[package]]
 name = "risky-jit"
 version = "0.1.0"
 dependencies = [
