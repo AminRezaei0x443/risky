@@ -203,6 +203,18 @@ impl Policy {
         Self { allowed }
     }
 
+    /// The first manifest cap **not** fully within this policy (some allowed
+    /// cap must `subsumes` it), or `None` if the whole manifest is admitted.
+    /// Used by the registry's pull-time gate to refuse over-privileged capsules.
+    #[must_use]
+    pub fn admits(&self, manifest: &ManifestSpec) -> Option<CapSpec> {
+        manifest
+            .required
+            .iter()
+            .find(|req| !self.allowed.iter().any(|p| subsumes(p, req)))
+            .cloned()
+    }
+
     /// Compute the effective grant `manifest ∩ policy`. Each manifest cap is
     /// intersected with the best-covering same-kind policy cap; caps with no
     /// policy coverage are dropped. The result is canonicalized and is a subset

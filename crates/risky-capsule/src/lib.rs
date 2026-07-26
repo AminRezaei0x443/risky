@@ -30,6 +30,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 pub mod authoring;
 pub mod broker;
 pub mod policy;
+pub mod registry;
 
 /// Magic prefix of a `.capsule` file.
 pub const CAPSULE_MAGIC: &[u8; 8] = b"RISKYCAP";
@@ -592,6 +593,24 @@ mod tests {
         let mut tampered = SignedCapsule::from_bytes(&bytes).unwrap();
         tampered.body.entry[3] = "__import__('os').system('rm -rf /')".into();
         assert!(matches!(tampered.verify(&[]), Err(CapsuleError::BadSignature)));
+    }
+
+    #[test]
+    fn from_bytes_never_panics_on_garbage() {
+        // M35.3 hardening: the container parser is adversarial-input surface.
+        // It must reject, never panic, on arbitrary bytes.
+        for n in 0..512usize {
+            let mut bytes: Vec<u8> = CAPSULE_MAGIC.to_vec();
+            for i in 0..n {
+                bytes.push(((n * 131 + i * 17) & 0xff) as u8);
+            }
+            let _ = SignedCapsule::from_bytes(&bytes); // must not panic
+        }
+        // Also pure garbage without the magic.
+        for seed in 0..64u8 {
+            let g: Vec<u8> = (0..seed as usize).map(|i| (i as u8) ^ seed).collect();
+            let _ = SignedCapsule::from_bytes(&g);
+        }
     }
 
     #[test]

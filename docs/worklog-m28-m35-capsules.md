@@ -147,3 +147,10 @@ manifest ∩ policy, granted_caps in _meta); auth (with_auth bearer token, -3200
 code-mode (inline hex capsule verified vs trusted signers, -32003 if untrusted);
 `capsule build-js` verb. E2E: frozen JS capsule over framed transport → "42
 {ok:true}". 5/5 gateway tests; 0 clippy. `docs/bench/m34-gateway-followups.md`.
+## M35 — signed registry + hardening (rc-0.8, done)
+
+`risky_capsule::registry`: push (verify-before-store), list, pull with a
+pull-time gate = signer-trust + `Policy::admits` (refuse over-privileged). Added
+`Policy::admits` (first cap not subsumed by policy). M35.3 seed: parser never
+panics on garbage. 4 new tests (25/25 capsule); 0 clippy. Behavioral
+certification + full fuzz corpus are follow-ons. `docs/bench/m35-registry.md`.
