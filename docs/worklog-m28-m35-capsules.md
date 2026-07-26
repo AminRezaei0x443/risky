@@ -61,3 +61,16 @@ GCC 11.2.1 (no C23). Blocked on four fronts → multi-day port. **Decision:
 QuickJS is the product JS guest** (M28.1: 10/10 bit-exact); Ant deferred as the
 guest-JIT reach with prerequisites listed. `docs/bench/m28-ant-scoping.md`.
 M28 is product-complete; the capsule arc (M29+) proceeds on rc-0.5.
+
+## M29 — capsule format + signing (rc-0.5, done)
+
+New crate `risky-capsule`: versioned permission grammar (`CapSpec`/`ManifestSpec`,
+grammar_version, MAX_CAPS=256), `.capsule` container (`magic + postcard`,
+signed `CapsuleBody` binding payload SHA-256 + manifest + envelope + provenance),
+ed25519 signing with an inert-until-verified two-stage load
+(`SignedCapsule` → `verify` → `VerifiedCapsule`), order-independent content hash
+(on-chain-committable; `Consensus` profile arm), and a `capsule keygen|sign|
+verify|inspect` CLI. 8/8 unit tests; CLI E2E on a real 24 MiB CPython ELF:
+sign→verify OK, wrong-key→untrusted-signer, 1-byte-tamper→payload-hash-mismatch;
+container overhead ~220 B. `docs/bench/m29-capsule-format.md`. Fixed a real bug:
+keygen read /dev/urandom to EOF (infinite hang) → `read_exact(32)`.
