@@ -51,3 +51,13 @@ Running log for the product-pivot arc. Branch model: `main` (v0.1) →
   bit-exact). GitHub reachable; musl cross toolchain cached at `/root/rvbuild`.
 - M28.3 (reach): Ant + MIR JIT (benign write-once guest codegen).
 - Then M29 → M35 on `rc-0.5` … per `docs/roadmap-m28-m35-capsules.md`.
+
+### M28.2/M28.3 — Ant bring-up scoped, deferred (reach)
+
+Cloned Ant; it is a full Node-class runtime (~20 vendored deps: BoringSSL,
+libuv, nghttp2, PCRE2, MIR, WAMR…), needs C23 (GCC≥14/Clang≥18), Meson, Zig,
+Node≥22, and riscv64 is not a supported target. Cached riscv64-musl toolchain is
+GCC 11.2.1 (no C23). Blocked on four fronts → multi-day port. **Decision:
+QuickJS is the product JS guest** (M28.1: 10/10 bit-exact); Ant deferred as the
+guest-JIT reach with prerequisites listed. `docs/bench/m28-ant-scoping.md`.
+M28 is product-complete; the capsule arc (M29+) proceeds on rc-0.5.
