@@ -92,3 +92,12 @@ code) + replay (re-run → Match | Diverged(field)); deterministic under seeded 
 = the validator re-execution primitive. 3/3 hermetic tests (looping ELF, ref
 engine, exact 5000 instret): reproduction, divergence detection, different-config
 divergence. 0 clippy. Audit head (M31.1) is the reproduction checksum.
+## M30 — host policy engine (rc-0.6, done)
+
+`risky_capsule::policy`: `Policy::restrict` = `manifest ∩ policy` on the
+capability-subsumption relation `subsumes` (sound not complete). Host can only
+narrow: File paths must be policy-covered + ops intersected; Net dials
+policy-covered (`*`/`0` wildcards); Cycles min; Time coarser-wins; Rng
+seed-forces; Spawn set-∩; unmatched kinds dropped. `manifest_diff` = capability
+drift. 5/5 tests incl. the invariant that every effective cap is subsumed by
+both manifest and policy; 0 clippy. `docs/bench/m30-policy-engine.md`.

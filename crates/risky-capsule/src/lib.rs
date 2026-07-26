@@ -27,6 +27,8 @@ use sha2::{Digest, Sha256};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
+pub mod policy;
+
 /// Magic prefix of a `.capsule` file.
 pub const CAPSULE_MAGIC: &[u8; 8] = b"RISKYCAP";
 /// On-disk container format version.
