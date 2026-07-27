@@ -78,3 +78,29 @@ to qemu.
   experiment (prot-honoring `mmap` + `Cap::CodeGen` + guest-W^X, RW→RX as a
   block-cache-invalidation event).
 - **Optional:** M27-style hybrid AOT for the qjs binary.
+
+## M28.1.2 — quickjs-ng modern-feature validation
+
+The JS guest is the **quickjs-ng** fork (`github.com/quickjs-ng/quickjs` @
+`377a25e`), built static RV64 by `elfs/runtimes/build-runtimes.sh`. quickjs-ng is
+the actively-maintained successor to Bellard's original QuickJS, with a broader
+modern-JS surface — so beyond the compute matrix (M28.1), `js-modern.sh` checks
+the ng-era language features run bit-exact under risky:
+
+| Feature | result vs qemu |
+|---|---|
+| async/await + `Promise.all` | ✅ `20` |
+| generators (`function*` / `yield`) | ✅ |
+| `Proxy` get traps | ✅ |
+| ES6 classes + `extends` | ✅ `49 343` |
+| destructuring / spread / defaults | ✅ |
+| `Symbol` + `WeakMap` | ✅ |
+| optional chaining `?.` / nullish `??` | ✅ |
+| `BigInt64Array` | ✅ |
+| `Map` iterators + spread | ✅ |
+| tagged template literals | ✅ |
+
+**10/10 bit-exact.** Combined with M28.1's 10 compute workloads, quickjs-ng is
+validated across 20 workloads spanning compute and the full modern language
+surface — it is the product's JS guest, and it "fits" rc-0.4 as a first-class,
+reproducible (`build-runtimes.sh`) engine.

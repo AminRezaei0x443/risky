@@ -1,0 +1,16 @@
+# M28.1.2 quickjs-ng modern-feature matrix — risky-jit vs qemu-riscv64
+# guest: quickjs-ng (github.com/quickjs-ng/quickjs @ 377a25e), static RV64
+workload         match       instr  result
+-------------------------------------------------------------------
+async            yes       2587511  OK  20
+generators       yes       4622913  OK  2664667000
+proxy            yes       2315347  OK  6
+classes          yes       2460341  OK  49 343
+destructure      yes       2416168  OK  1 4 14 10 5
+symbol_weakmap   yes       2329527  OK  42 7 symbol
+optional         yes       2335520  OK  0 def -1
+bigint64         yes       2372797  OK  10000000000000
+iterators        yes       2477864  OK  a1,b2,c3 3
+tagged_template  yes       2401448  OK  a|b|c#5
+-------------------------------------------------------------------
+PASS=10 FAIL=0
