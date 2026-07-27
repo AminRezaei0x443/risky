@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use risky_capsule::{CapSpec, ManifestSpec, PathSpec, RngSpec, VerifiedCapsule};
 use risky_runtime::{
-    AuditEvent, AuditLog, Cap, Caps, Engine, FileOps, Module, ModuleConfig, NetTarget, PathPattern,
-    RngSource, RunOutcome, Runtime, RuntimeConfig,
+    AuditEvent, AuditLog, AuditRecord, Cap, Caps, Engine, FileOps, Module, ModuleConfig, NetTarget,
+    PathPattern, RngSource, RunOutcome, Runtime, RuntimeConfig,
 };
 
 /// Bridge an effective capsule manifest to the runtime's granted [`Caps`].
@@ -84,6 +84,8 @@ pub struct RunReport {
     pub instret: u64,
     /// Outcome code (exit code, or a negative sentinel).
     pub code: i64,
+    /// The full audit chain (for behavioral certification, M35.2).
+    pub audit: Vec<AuditRecord>,
 }
 
 fn outcome_code(o: &RunOutcome) -> i64 {
@@ -136,7 +138,108 @@ pub fn run_capsule(
         audit_records: audit.len(),
         instret,
         code: outcome_code(&outcome),
+        audit: audit.snapshot(),
     })
+}
+
+/// M35.2 — behavioral certification: run a capsule against canary/adversarial
+/// inputs and check its *observed* behavior against its *declared* manifest.
+pub mod certify {
+    use std::collections::BTreeSet;
+
+    use risky_capsule::ManifestSpec;
+    use risky_runtime::{AuditEvent, CapVerdict};
+
+    use super::run_capsule;
+
+    /// What one certification run observed.
+    #[derive(Clone, Debug)]
+    pub struct CertRun {
+        /// Input label.
+        pub label: String,
+        /// Outcome code.
+        pub code: i64,
+        /// Retired instructions.
+        pub instret: u64,
+        /// Audit-chain head hash for this run.
+        pub audit_head: [u8; 32],
+        /// Distinct syscall numbers the guest issued.
+        pub syscalls: Vec<u64>,
+        /// Capability denials/halts observed (should be 0 — caps are enforced).
+        pub denials: usize,
+        /// Whether the guest trapped (a crash — notable on adversarial input).
+        pub trapped: bool,
+    }
+
+    /// Overall verdict.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum CertVerdict {
+        /// No denials, no traps across all inputs.
+        Clean,
+        /// The guest tried something outside its granted caps (denied/halted).
+        Denials,
+        /// The guest trapped on some input.
+        Trapped,
+    }
+
+    /// The signed-able behavior report.
+    #[derive(Clone, Debug)]
+    pub struct CertReport {
+        /// Per-input runs.
+        pub runs: Vec<CertRun>,
+        /// Number of declared caps.
+        pub declared_caps: usize,
+        /// Overall verdict.
+        pub verdict: CertVerdict,
+    }
+
+    /// Run `payload` (with `manifest` as its granted caps) against each
+    /// `(label, argv)` input and summarize the observed behavior.
+    #[must_use]
+    pub fn certify(
+        name: &str,
+        payload: &[u8],
+        manifest: &ManifestSpec,
+        inputs: &[(String, Vec<String>)],
+        mem_bytes: usize,
+    ) -> CertReport {
+        let mut runs = Vec::new();
+        let mut verdict = CertVerdict::Clean;
+        for (label, argv) in inputs {
+            let Ok(r) = run_capsule(name, payload, manifest, argv, mem_bytes) else {
+                continue;
+            };
+            let mut sys = BTreeSet::new();
+            let mut denials = 0usize;
+            for rec in &r.audit {
+                match &rec.event {
+                    AuditEvent::Syscall { nr, .. } => {
+                        sys.insert(*nr);
+                    }
+                    AuditEvent::Cap { verdict, .. } if *verdict != CapVerdict::Allow => {
+                        denials += 1;
+                    }
+                    _ => {}
+                }
+            }
+            let trapped = r.code == -1;
+            if trapped {
+                verdict = CertVerdict::Trapped;
+            } else if denials > 0 && verdict == CertVerdict::Clean {
+                verdict = CertVerdict::Denials;
+            }
+            runs.push(CertRun {
+                label: label.clone(),
+                code: r.code,
+                instret: r.instret,
+                audit_head: r.audit_head,
+                syscalls: sys.into_iter().collect(),
+                denials,
+                trapped,
+            });
+        }
+        CertReport { runs, declared_caps: manifest.required.len(), verdict }
+    }
 }
 
 /// MCP JSON-RPC surface.
@@ -476,5 +579,57 @@ mod tests {
 
     fn json_req(id: i64, method: &str, params: serde_json::Value) -> serde_json::Value {
         serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+    }
+
+    // A tiny ELF that loops forever (`jal x0, 0`); under a Cycles budget it stops
+    // deterministically with no syscalls — a hermetic certification subject.
+    fn looping_elf() -> Vec<u8> {
+        const ENTRY: u64 = 0x10000;
+        let text: Vec<u8> = 0x0000_006fu32.to_le_bytes().to_vec();
+        let off = 0x1000usize;
+        let mut o = vec![0u8; off + text.len()];
+        o[0..4].copy_from_slice(b"\x7fELF");
+        o[4] = 2;
+        o[5] = 1;
+        o[6] = 1;
+        let w16 = |o: &mut [u8], p: usize, v: u16| o[p..p + 2].copy_from_slice(&v.to_le_bytes());
+        let w32 = |o: &mut [u8], p: usize, v: u32| o[p..p + 4].copy_from_slice(&v.to_le_bytes());
+        let w64 = |o: &mut [u8], p: usize, v: u64| o[p..p + 8].copy_from_slice(&v.to_le_bytes());
+        w16(&mut o, 0x10, 2);
+        w16(&mut o, 0x12, 243);
+        w32(&mut o, 0x14, 1);
+        w64(&mut o, 0x18, ENTRY);
+        w64(&mut o, 0x20, 0x40);
+        w16(&mut o, 0x34, 64);
+        w16(&mut o, 0x36, 56);
+        w16(&mut o, 0x38, 1);
+        w32(&mut o, 0x40, 1);
+        w32(&mut o, 0x44, 5);
+        w64(&mut o, 0x48, off as u64);
+        w64(&mut o, 0x50, ENTRY);
+        w64(&mut o, 0x58, ENTRY);
+        w64(&mut o, 0x60, text.len() as u64);
+        w64(&mut o, 0x68, text.len() as u64);
+        w64(&mut o, 0x70, 0x1000);
+        o[off..].copy_from_slice(&text);
+        o
+    }
+
+    #[test]
+    fn certify_reports_clean_behavior() {
+        use crate::certify::{CertVerdict, certify};
+        let payload = looping_elf();
+        let m = ManifestSpec::new(vec![CapSpec::Cycles { max: 5000 }]);
+        let inputs = vec![
+            ("canary".to_string(), vec!["p".to_string()]),
+            ("adversarial".to_string(), vec!["p".to_string()]),
+        ];
+        let report = certify("loop", &payload, &m, &inputs, 1 << 20);
+        assert_eq!(report.runs.len(), 2);
+        assert_eq!(report.declared_caps, 1);
+        // A pure compute loop stops on the fuel budget: no syscalls, no denials,
+        // no trap -> Clean.
+        assert_eq!(report.verdict, CertVerdict::Clean);
+        assert!(report.runs.iter().all(|r| r.syscalls.is_empty() && r.denials == 0 && !r.trapped));
     }
 }

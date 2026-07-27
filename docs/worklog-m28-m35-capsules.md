@@ -154,3 +154,13 @@ pull-time gate = signer-trust + `Policy::admits` (refuse over-privileged). Added
 `Policy::admits` (first cap not subsumed by policy). M35.3 seed: parser never
 panics on garbage. 4 new tests (25/25 capsule); 0 clippy. Behavioral
 certification + full fuzz corpus are follow-ons. `docs/bench/m35-registry.md`.
+
+## M35.2 — behavioral certification (rc-0.8, done)
+
+`risky_gateway::certify`: RunReport now carries the full audit chain; certify()
+runs a capsule against canary/adversarial inputs → CertReport (per-input
+syscalls/denials/traps + verdict Clean/Denials/Trapped). Dynamic complement to
+M30's static gate: a denial = capsule tried beyond its grant; a trap = crash.
+1 hermetic test (looping ELF, 2 inputs → Clean, no syscalls/denials/traps). 6/6
+gateway tests; 0 clippy. Canary-secret injection + embedding the signed report
+in provenance are follow-ons. `docs/bench/m35-certification.md`.
