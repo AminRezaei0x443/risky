@@ -61,3 +61,21 @@ altered the record" property no VM/container audit offers.
   `ConsensusConfig` determinism, and assert identical retired-instruction count,
   outputs, and audit-chain head — deterministic re-execution, which is also the
   blockchain validator primitive.
+
+## M31.2/3 — deterministic record & replay (done)
+
+`risky_runtime::replay`: `record(module, make_cfg, name)` runs a guest once and
+captures a `Recording` (output, retired instret, audit-chain head, outcome
+code); `replay(...)` re-runs and returns `ReplayVerdict::Match` on an exact
+reproduction, else `Diverged(field)`. For a deterministic config (seeded
+`RngSource`, no wall-clock reads) the reproduction is bit-exact — the same
+re-execution a blockchain validator performs.
+
+**3/3 tests** (hermetic, on a hand-built looping ELF under the reference engine,
+which stops at exactly 5000 retired instructions): `replay_reproduces_recording`
+(output + instret + code + audit head all match), `replay_detects_divergence`
+(perturbing the recorded instret or audit head → `Diverged`), and
+`different_config_diverges` (a different instruction budget → `Diverged`). The
+audit head from M31.1 doubles as the reproduction checksum. The gateway's
+`run_capsule` (M34) already attaches an `AuditLog`, so capsule-level replay of a
+real guest reuses this exact mechanism.

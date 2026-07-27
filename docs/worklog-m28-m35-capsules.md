@@ -84,3 +84,11 @@ receipt). `verify_chain` localizes any insert/delete/edit to the exact record.
 4/4 tests (build/verify, tamper-localized Err(1), deletion detected, head
 changes on 1-bit edit); 0 warnings; no new runtime deps. M31.2 record + M31.3
 replay are the follow-on. `docs/bench/m31-audit-chain.md`.
+
+## M31.2/3 — record & replay (rc-0.5, done)
+
+`risky_runtime::replay`: record (run once → Recording: output/instret/audit_head/
+code) + replay (re-run → Match | Diverged(field)); deterministic under seeded RNG
+= the validator re-execution primitive. 3/3 hermetic tests (looping ELF, ref
+engine, exact 5000 instret): reproduction, divergence detection, different-config
+divergence. 0 clippy. Audit head (M31.1) is the reproduction checksum.
