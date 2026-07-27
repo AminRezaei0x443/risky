@@ -33,8 +33,8 @@ pub mod policy;
 
 /// Magic prefix of a `.capsule` file.
 pub const CAPSULE_MAGIC: &[u8; 8] = b"RISKYCAP";
-/// On-disk container format version.
-pub const FORMAT_VERSION: u16 = 1;
+/// On-disk container format version. v2 adds the frozen `entry` argv template.
+pub const FORMAT_VERSION: u16 = 2;
 /// Permission-grammar version (the wire schema of [`ManifestSpec`]).
 pub const GRAMMAR_VERSION: u16 = 1;
 /// Upper bound on the number of caps in a manifest (adversarial-input guard).
@@ -289,6 +289,11 @@ pub struct CapsuleBody {
     pub envelope: Envelope,
     /// Provenance.
     pub provenance: Provenance,
+    /// Frozen entrypoint argv template (v2). Empty means "the host supplies the
+    /// argv" (e.g. a qjs `-e` script at call time); a Python tool freezes its
+    /// interpreter + source here, e.g.
+    /// `["python3", "-S", "-c", "<source>"]`, so `tools/call` passes only input.
+    pub entry: Vec<String>,
 }
 
 /// An unsigned, in-memory capsule ready to be signed.
@@ -324,6 +329,7 @@ impl Capsule {
                 manifest,
                 envelope,
                 provenance,
+                entry: Vec::new(),
             },
             payload,
         })
@@ -333,6 +339,13 @@ impl Capsule {
     #[must_use]
     pub fn body(&self) -> &CapsuleBody {
         &self.body
+    }
+
+    /// Freeze an entrypoint argv template into the (still-unsigned) capsule.
+    #[must_use]
+    pub fn with_entry(mut self, entry: Vec<String>) -> Self {
+        self.body.entry = entry;
+        self
     }
 
     /// Sign the capsule with `sk`, producing a serializable [`SignedCapsule`].
@@ -451,6 +464,12 @@ impl VerifiedCapsule {
         &self.inner.payload
     }
 
+    /// The frozen entrypoint argv template (empty if the host supplies argv).
+    #[must_use]
+    pub fn entry(&self) -> &[String] {
+        &self.inner.body.entry
+    }
+
     /// The signer's public key.
     #[must_use]
     pub fn signer(&self) -> [u8; 32] {
@@ -554,6 +573,25 @@ mod tests {
             signed.verify(&[other]),
             Err(CapsuleError::UntrustedSigner)
         ));
+    }
+
+    #[test]
+    fn frozen_entry_round_trips() {
+        // A Python tool freezes its interpreter invocation; it survives
+        // sign → bytes → verify and is covered by the signature.
+        let (cap, sk) = sample();
+        let entry = vec!["python3".to_string(), "-S".into(), "-c".into(), "print(6*7)".into()];
+        let signed = cap.with_entry(entry.clone()).sign(&sk);
+        let bytes = signed.to_bytes();
+        let v = SignedCapsule::from_bytes(&bytes)
+            .unwrap()
+            .verify(&[sk.verifying_key().to_bytes()])
+            .unwrap();
+        assert_eq!(v.entry(), entry.as_slice());
+        // Tampering with the frozen entry breaks the signature.
+        let mut tampered = SignedCapsule::from_bytes(&bytes).unwrap();
+        tampered.body.entry[3] = "__import__('os').system('rm -rf /')".into();
+        assert!(matches!(tampered.verify(&[]), Err(CapsuleError::BadSignature)));
     }
 
     #[test]

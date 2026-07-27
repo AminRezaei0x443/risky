@@ -40,11 +40,12 @@ fn main() -> ExitCode {
         "keygen" => keygen(&args),
         "sign" => sign(&args),
         "build" => build(&args),
+        "build-python" => build_python(&args),
         "verify" => verify(&args),
         "inspect" => inspect(&args),
         _ => {
             eprintln!(
-                "usage:\n  capsule keygen  <key-file>\n  capsule sign    <payload-elf> <key-file> <out.capsule> [name] [fuel]\n  capsule build   <payload-elf> <tool-manifest.json> <key-file> <out.capsule>\n  capsule verify  <capsule> [signer-pubkey-hex]\n  capsule inspect <capsule>"
+                "usage:\n  capsule keygen  <key-file>\n  capsule sign    <payload-elf> <key-file> <out.capsule> [name] [fuel]\n  capsule build   <payload-elf> <tool-manifest.json> <key-file> <out.capsule>\n  capsule build-python <cpython-elf> <tool.py> <manifest.json> <key-file> <out.capsule>\n  capsule verify  <capsule> [signer-pubkey-hex]\n  capsule inspect <capsule>"
             );
             return ExitCode::FAILURE;
         }
@@ -153,6 +154,45 @@ fn build(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn build_python(args: &[String]) -> Result<(), String> {
+    // Freeze a CPython interpreter payload + a Python tool source into one
+    // signed capsule: the entry runs `python3 -S -c <source>`, so `tools/call`
+    // passes only JSON input, never code.
+    let cpython = args.get(2).ok_or("build-python <cpython-elf> <tool.py> <manifest.json> <key> <out>")?;
+    let src_path = args.get(3).ok_or("build-python <cpython-elf> <tool.py> <manifest.json> <key> <out>")?;
+    let manifest_path = args.get(4).ok_or("build-python <cpython-elf> <tool.py> <manifest.json> <key> <out>")?;
+    let key_path = args.get(5).ok_or("build-python <cpython-elf> <tool.py> <manifest.json> <key> <out>")?;
+    let out = args.get(6).ok_or("build-python <cpython-elf> <tool.py> <manifest.json> <key> <out>")?;
+
+    let payload = std::fs::read(cpython).map_err(|e| e.to_string())?;
+    let source = std::fs::read_to_string(src_path).map_err(|e| e.to_string())?;
+    let json = std::fs::read_to_string(manifest_path).map_err(|e| e.to_string())?;
+    let tool = ToolManifest::from_json(&json)?;
+    let manifest = tool.to_manifest().map_err(|e| e.to_string())?;
+    let mem = if tool.mem_bytes == 0 { 512 << 20 } else { tool.mem_bytes };
+    let seed = load_key(key_path)?;
+    let sk = signing_key_from_seed(&seed);
+
+    let entry = vec!["python3".into(), "-S".into(), "-c".into(), source];
+    let cap = Capsule::new(
+        &tool.name,
+        ExecutionProfile::Mcp,
+        PayloadKind::Elf,
+        payload,
+        manifest,
+        Envelope { fuel: tool.fuel, mem_bytes: mem, wall_ms: 0 },
+        Provenance { builder: "capsule build-python".into(), ..Default::default() },
+    )
+    .map_err(|e| e.to_string())?
+    .with_entry(entry);
+    let signed = cap.sign(&sk);
+    std::fs::write(out, signed.to_bytes()).map_err(|e| e.to_string())?;
+    println!("built + signed Python capsule: {out}");
+    println!("name: {}  frozen entry: python3 -S -c <{} bytes>", tool.name, signed.unverified_body().entry.last().map_or(0, String::len));
+    println!("content hash: {}", to_hex(&signed.content_hash()));
+    Ok(())
+}
+
 fn verify(args: &[String]) -> Result<(), String> {
     let path = args.get(2).ok_or("verify <capsule> [pubkey-hex]")?;
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
@@ -189,6 +229,12 @@ fn inspect(args: &[String]) -> Result<(), String> {
     println!("signer        {}", to_hex(&signed.signer()));
     println!("envelope      fuel={} mem={} wall_ms={}", b.envelope.fuel, b.envelope.mem_bytes, b.envelope.wall_ms);
     println!("grammar_ver   {}", b.manifest.grammar_version);
+    if b.entry.is_empty() {
+        println!("entry         (host-supplied argv)");
+    } else {
+        let shown: Vec<String> = b.entry.iter().map(|s| if s.len() > 40 { format!("<{} bytes>", s.len()) } else { s.clone() }).collect();
+        println!("entry         {}", shown.join(" "));
+    }
     println!("caps ({}):", b.manifest.required.len());
     for c in &b.manifest.required {
         println!("  - {c:?}");

@@ -120,3 +120,12 @@ verb → signed capsule. E2E: Python @tool → manifest.json → build → verif
 the 6 embedded caps are exactly what the decorator declared (declared ==
 embedded == enforced). 21/21 capsule tests; 0 clippy. Full CPython-freeze build
 + secret-handle runtime wiring are follow-ons. `docs/bench/m33-sdk.md`.
+
+## M33.2 — freeze-CPython capsule build (rc-0.6, done)
+
+Capsule format v2: `CapsuleBody.entry` frozen argv template (signature-covered);
+`with_entry`/`entry()`. `capsule build-python` bundles CPython + a Python source
+→ entry `python3 -S -c <source>`, so tools/call passes input not code. E2E: froze
+a json-doubler into a 24 MB CPython capsule; verify OK; inspect shows the entry;
+tampering the frozen source → BadSignature. 22/22; 0 clippy. Gateway (rc-0.7)
+consumes body.entry. `docs/bench/m33-freeze-python.md`.
