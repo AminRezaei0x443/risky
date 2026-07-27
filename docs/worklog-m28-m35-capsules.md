@@ -138,3 +138,12 @@ signed capsules. E2E: built a qjs capsule, drove it over JSON-RPC, tools/call ra
 `console.log(6*7,...)` → "42 [1,2,3]" with 152 audit records + head hash;
 per-call reset by construction. 3/3 tests; 0 clippy. Auth/policy/code-mode +
 Content-Length framing are follow-ons. `docs/bench/m34-mcp-gateway.md`.
+
+## M34.2/3 — gateway auth/policy/code-mode/entry/framing (rc-0.7, done)
+
+Content-Length (LSP) framing + line fallback; entry template (frozen capsules run
+body.entry, else host argv); policy-at-call (Registry.with_policy → effective =
+manifest ∩ policy, granted_caps in _meta); auth (with_auth bearer token, -32001);
+code-mode (inline hex capsule verified vs trusted signers, -32003 if untrusted);
+`capsule build-js` verb. E2E: frozen JS capsule over framed transport → "42
+{ok:true}". 5/5 gateway tests; 0 clippy. `docs/bench/m34-gateway-followups.md`.

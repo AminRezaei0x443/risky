@@ -142,6 +142,8 @@ pub fn run_capsule(
 /// MCP JSON-RPC surface.
 pub mod mcp {
     use super::{VerifiedCapsule, run_capsule};
+    use risky_capsule::policy::Policy;
+    use risky_capsule::{ManifestSpec, SignedCapsule};
     use serde_json::{Value, json};
 
     /// A registered tool: a verified capsule + how to invoke its guest.
@@ -158,18 +160,27 @@ pub mod mcp {
         pub argv_prefix: Vec<String>,
     }
 
-    /// The gateway's tool registry.
+    /// The gateway's tool registry + call-time policy.
     #[derive(Default)]
     pub struct Registry {
         /// Registered tools.
         pub tools: Vec<ToolEntry>,
+        /// Host policy intersected with each capsule's manifest at call time
+        /// (M30). `None` = grant the manifest as declared.
+        pub policy: Option<Policy>,
+        /// If set, `tools/call` requires a matching bearer token.
+        pub auth_token: Option<String>,
+        /// Trusted signer keys for code-mode (agent-supplied) capsules.
+        pub trusted_signers: Vec<[u8; 32]>,
+        /// Default memory for code-mode capsules whose envelope is unset.
+        pub codemode_mem: usize,
     }
 
     impl Registry {
         /// Empty registry.
         #[must_use]
         pub fn new() -> Self {
-            Self::default()
+            Self { codemode_mem: 805_306_368, ..Self::default() }
         }
 
         /// Register a tool.
@@ -177,8 +188,46 @@ pub mod mcp {
             self.tools.push(tool);
         }
 
+        /// Set the call-time host policy (M30).
+        #[must_use]
+        pub fn with_policy(mut self, policy: Policy) -> Self {
+            self.policy = Some(policy);
+            self
+        }
+
+        /// Require a bearer token on `tools/call`.
+        #[must_use]
+        pub fn with_auth(mut self, token: impl Into<String>) -> Self {
+            self.auth_token = Some(token.into());
+            self
+        }
+
+        /// Trust these signer keys for code-mode capsules.
+        #[must_use]
+        pub fn with_trusted(mut self, signers: Vec<[u8; 32]>) -> Self {
+            self.trusted_signers = signers;
+            self
+        }
+
         fn find(&self, name: &str) -> Option<&ToolEntry> {
             self.tools.iter().find(|t| t.name == name)
+        }
+
+        /// `manifest ∩ policy` if a policy is set, else the manifest as-is.
+        fn effective(&self, manifest: &ManifestSpec) -> ManifestSpec {
+            self.policy.as_ref().map_or_else(|| manifest.clone(), |p| p.restrict(manifest))
+        }
+    }
+
+    // Build the argv for a call: a frozen `entry` (Python/JS tool) runs as-is;
+    // otherwise the host supplies `argv_prefix + script`.
+    fn call_argv(capsule: &VerifiedCapsule, argv_prefix: &[String], script: &str) -> Vec<String> {
+        if capsule.entry().is_empty() {
+            let mut a = argv_prefix.to_vec();
+            a.push(script.to_string());
+            a
+        } else {
+            capsule.entry().to_vec()
         }
     }
 
@@ -224,42 +273,84 @@ pub mod mcp {
             }
             "tools/call" => {
                 let params = req.get("params").cloned().unwrap_or(Value::Null);
-                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                // Auth: if a token is configured, require a matching one.
+                if let Some(want) = &reg.auth_token {
+                    let got = params.get("token").and_then(Value::as_str).unwrap_or("");
+                    if got != want {
+                        return err(&id, -32001, "unauthorized");
+                    }
+                }
                 let script = params
                     .get("arguments")
                     .and_then(|a| a.get("script"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
+
+                // Code mode: an agent-supplied capsule (hex) verified against the
+                // trusted signer set, run under the same per-call sandbox.
+                if let Some(hexcap) = params.get("capsule").and_then(Value::as_str) {
+                    let Some(bytes) = from_hex(hexcap) else {
+                        return err(&id, -32602, "bad capsule hex");
+                    };
+                    let verified = match SignedCapsule::from_bytes(&bytes)
+                        .and_then(|c| c.verify(&reg.trusted_signers))
+                    {
+                        Ok(v) => v,
+                        Err(e) => return err(&id, -32003, &format!("capsule rejected: {e}")),
+                    };
+                    let effective = reg.effective(verified.manifest());
+                    let argv = call_argv(&verified, &["qjs".into(), "-e".into()], script);
+                    return run_result(&id, verified.body().name.clone(), verified.payload(), &effective, &argv, reg.codemode_mem);
+                }
+
+                // Registered tool.
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let Some(tool) = reg.find(name) else {
                     return err(&id, -32602, "unknown tool");
                 };
-                let mut argv = tool.argv_prefix.clone();
-                argv.push(script.to_string());
-                match run_capsule(
-                    &tool.name,
-                    tool.capsule.payload(),
-                    tool.capsule.manifest(),
-                    &argv,
-                    tool.mem_bytes,
-                ) {
-                    Ok(r) => ok(
-                        &id,
-                        json!({
-                            "content": [{"type": "text", "text": r.output}],
-                            "isError": r.code != 0,
-                            "_meta": {
-                                "audit_head": hex32(&r.audit_head),
-                                "audit_records": r.audit_records,
-                                "instret": r.instret,
-                                "code": r.code
-                            }
-                        }),
-                    ),
-                    Err(e) => err(&id, -32000, &e),
-                }
+                let effective = reg.effective(tool.capsule.manifest());
+                let argv = call_argv(&tool.capsule, &tool.argv_prefix, script);
+                run_result(&id, tool.name.clone(), tool.capsule.payload(), &effective, &argv, tool.mem_bytes)
             }
             _ => err(&id, -32601, "method not found"),
         }
+    }
+
+    fn run_result(
+        id: &Value,
+        name: String,
+        payload: &[u8],
+        effective: &ManifestSpec,
+        argv: &[String],
+        mem: usize,
+    ) -> Value {
+        match run_capsule(&name, payload, effective, argv, mem) {
+            Ok(r) => ok(
+                id,
+                json!({
+                    "content": [{"type": "text", "text": r.output}],
+                    "isError": r.code != 0,
+                    "_meta": {
+                        "audit_head": hex32(&r.audit_head),
+                        "audit_records": r.audit_records,
+                        "instret": r.instret,
+                        "code": r.code,
+                        "granted_caps": effective.required.len()
+                    }
+                }),
+            ),
+            Err(e) => err(id, -32000, &e),
+        }
+    }
+
+    fn from_hex(s: &str) -> Option<Vec<u8>> {
+        let s = s.trim();
+        if !s.len().is_multiple_of(2) {
+            return None;
+        }
+        (0..s.len() / 2)
+            .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok())
+            .collect()
     }
 
     fn hex32(b: &[u8; 32]) -> String {
@@ -337,6 +428,50 @@ mod tests {
         let params = serde_json::json!({"name": "nope", "arguments": {"script": "x"}});
         let resp = mcp::handle(&json_req(3, "tools/call", params), &reg);
         assert_eq!(resp["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn auth_rejects_missing_token() {
+        let reg = mcp::Registry::new().with_auth("s3cret");
+        let params = serde_json::json!({"name": "x", "arguments": {"script": "1"}});
+        let resp = mcp::handle(&json_req(4, "tools/call", params), &reg);
+        assert_eq!(resp["error"]["code"], -32001);
+        // Correct token gets past auth (then fails on unknown tool, not auth).
+        let ok_params = serde_json::json!({"name": "x", "token": "s3cret", "arguments": {"script": "1"}});
+        let resp2 = mcp::handle(&json_req(5, "tools/call", ok_params), &reg);
+        assert_eq!(resp2["error"]["code"], -32602);
+    }
+
+    fn hex(b: &[u8]) -> String {
+        use std::fmt::Write;
+        let mut s = String::new();
+        for x in b {
+            let _ = write!(s, "{x:02x}");
+        }
+        s
+    }
+
+    #[test]
+    fn codemode_rejects_untrusted_signer() {
+        use risky_capsule::Capsule;
+        let sk_a = signing_key_from_seed(&[1u8; 32]);
+        let bytes = Capsule::new(
+            "agent-tool",
+            ExecutionProfile::Mcp,
+            PayloadKind::Elf,
+            b"\x7fELF".to_vec(),
+            manifest(),
+            Envelope::default(),
+            Provenance::default(),
+        )
+        .unwrap()
+        .sign(&sk_a)
+        .to_bytes();
+        let b_pub = signing_key_from_seed(&[2u8; 32]).verifying_key().to_bytes();
+        let reg = mcp::Registry::new().with_trusted(vec![b_pub]);
+        let params = serde_json::json!({"capsule": hex(&bytes), "arguments": {"script": ""}});
+        let resp = mcp::handle(&json_req(6, "tools/call", params), &reg);
+        assert_eq!(resp["error"]["code"], -32003, "untrusted code-mode capsule must be rejected");
     }
 
     fn json_req(id: i64, method: &str, params: serde_json::Value) -> serde_json::Value {

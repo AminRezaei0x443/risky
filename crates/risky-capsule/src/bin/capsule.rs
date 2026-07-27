@@ -41,6 +41,7 @@ fn main() -> ExitCode {
         "sign" => sign(&args),
         "build" => build(&args),
         "build-python" => build_python(&args),
+        "build-js" => build_js(&args),
         "verify" => verify(&args),
         "inspect" => inspect(&args),
         _ => {
@@ -189,6 +190,43 @@ fn build_python(args: &[String]) -> Result<(), String> {
     std::fs::write(out, signed.to_bytes()).map_err(|e| e.to_string())?;
     println!("built + signed Python capsule: {out}");
     println!("name: {}  frozen entry: python3 -S -c <{} bytes>", tool.name, signed.unverified_body().entry.last().map_or(0, String::len));
+    println!("content hash: {}", to_hex(&signed.content_hash()));
+    Ok(())
+}
+
+fn build_js(args: &[String]) -> Result<(), String> {
+    // Freeze a qjs interpreter payload + a JS tool source into one signed
+    // capsule: entry runs `qjs -e <source>`. Self-contained (no stdlib mount).
+    let qjs = args.get(2).ok_or("build-js <qjs-elf> <tool.js> <manifest.json> <key> <out>")?;
+    let src_path = args.get(3).ok_or("build-js <qjs-elf> <tool.js> <manifest.json> <key> <out>")?;
+    let manifest_path = args.get(4).ok_or("build-js <qjs-elf> <tool.js> <manifest.json> <key> <out>")?;
+    let key_path = args.get(5).ok_or("build-js <qjs-elf> <tool.js> <manifest.json> <key> <out>")?;
+    let out = args.get(6).ok_or("build-js <qjs-elf> <tool.js> <manifest.json> <key> <out>")?;
+
+    let payload = std::fs::read(qjs).map_err(|e| e.to_string())?;
+    let source = std::fs::read_to_string(src_path).map_err(|e| e.to_string())?;
+    let json = std::fs::read_to_string(manifest_path).map_err(|e| e.to_string())?;
+    let tool = ToolManifest::from_json(&json)?;
+    let manifest = tool.to_manifest().map_err(|e| e.to_string())?;
+    let mem = if tool.mem_bytes == 0 { 805_306_368 } else { tool.mem_bytes };
+    let seed = load_key(key_path)?;
+    let sk = signing_key_from_seed(&seed);
+
+    let entry = vec![tool.name.clone(), "-e".into(), source];
+    let cap = Capsule::new(
+        &tool.name,
+        ExecutionProfile::Mcp,
+        PayloadKind::Elf,
+        payload,
+        manifest,
+        Envelope { fuel: tool.fuel, mem_bytes: mem, wall_ms: 0 },
+        Provenance { builder: "capsule build-js".into(), ..Default::default() },
+    )
+    .map_err(|e| e.to_string())?
+    .with_entry(entry);
+    let signed = cap.sign(&sk);
+    std::fs::write(out, signed.to_bytes()).map_err(|e| e.to_string())?;
+    println!("built + signed JS capsule: {out}");
     println!("content hash: {}", to_hex(&signed.content_hash()));
     Ok(())
 }

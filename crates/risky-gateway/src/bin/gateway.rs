@@ -26,21 +26,59 @@ fn main() -> ExitCode {
     }
 
     let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
     let mut out = std::io::stdout();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        let line = line.trim();
-        if line.is_empty() {
+    while let Some((msg, framed)) = read_message(&mut reader) {
+        if msg.trim().is_empty() {
             continue;
         }
-        let Ok(req) = serde_json::from_str::<serde_json::Value>(line) else {
+        let Ok(req) = serde_json::from_str::<serde_json::Value>(&msg) else {
             continue;
         };
         let resp = handle(&req, &reg);
-        let _ = writeln!(out, "{resp}");
+        let s = resp.to_string();
+        if framed {
+            // LSP-style Content-Length framing (real MCP stdio transport).
+            let _ = write!(out, "Content-Length: {}\r\n\r\n{s}", s.len());
+        } else {
+            let _ = writeln!(out, "{s}");
+        }
         let _ = out.flush();
     }
     ExitCode::SUCCESS
+}
+
+/// Read one JSON-RPC message. Supports both LSP-style `Content-Length` framing
+/// (real MCP stdio) and newline-delimited JSON (pipe-testable). Returns the
+/// message text and whether it was framed.
+fn read_message<R: BufRead>(r: &mut R) -> Option<(String, bool)> {
+    let mut first = String::new();
+    loop {
+        first.clear();
+        if r.read_line(&mut first).ok()? == 0 {
+            return None; // EOF
+        }
+        let line = first.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("Content-Length:") {
+            let len: usize = rest.trim().parse().ok()?;
+            // Consume remaining headers up to the blank separator line.
+            let mut hdr = String::new();
+            loop {
+                hdr.clear();
+                r.read_line(&mut hdr).ok()?;
+                if hdr.trim_end().is_empty() {
+                    break;
+                }
+            }
+            let mut buf = vec![0u8; len];
+            r.read_exact(&mut buf).ok()?;
+            return Some((String::from_utf8_lossy(&buf).into_owned(), true));
+        }
+        return Some((line.to_string(), false));
+    }
 }
 
 fn load_tool(path: &str) -> Result<ToolEntry, String> {
