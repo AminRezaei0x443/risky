@@ -5,3 +5,6 @@ Cargo.lock.bak
 .DS_Store
 .zig-cache
 .idea/
+
+# local secrets
+.env
