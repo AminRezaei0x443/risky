@@ -63,11 +63,17 @@ fn write_u64(buf: &mut [u8], off: usize, val: u64) {
 }
 
 fn temp_cache_dir() -> PathBuf {
+    // A per-call atomic counter makes the path unique even when two parallel
+    // tests hit the same clock tick — the clock resolution is coarser on some
+    // platforms (macOS), so `pid + nanos` alone can collide and let one test's
+    // `remove_dir_all` nuke another's cache dir.
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    std::env::temp_dir().join(format!("risky-jit-cache-{}-{nanos}", std::process::id()))
+    std::env::temp_dir().join(format!("risky-jit-cache-{}-{nanos}-{seq}", std::process::id()))
 }
 
 fn loop_elf() -> Vec<u8> {
