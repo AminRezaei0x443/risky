@@ -267,22 +267,31 @@ unsafe fn aarch64_icache_invalidate(ptr: *const u8, len: usize) {
     let mut p = ptr as usize;
     let end = p + len;
     let line: usize;
-    asm!("mrs {0}, ctr_el0", out(reg) line);
+    // SAFETY: reads the architectural cache-type register only.
+    unsafe { asm!("mrs {0}, ctr_el0", out(reg) line) };
     let dline = 4usize << ((line >> 16) & 0xf);
     let iline = 4usize << (line & 0xf);
     let mut q = p & !(dline - 1);
     while q < end {
-        asm!("dc cvau, {0}", in(reg) q);
+        // SAFETY: `q` is one data-cache line within the caller-provided
+        // executable allocation range.
+        unsafe { asm!("dc cvau, {0}", in(reg) q) };
         q += dline;
     }
-    asm!("dsb ish");
+    // SAFETY: architectural cache-maintenance ordering barrier.
+    unsafe { asm!("dsb ish") };
     p &= !(iline - 1);
     while p < end {
-        asm!("ic ivau, {0}", in(reg) p);
+        // SAFETY: `p` is one instruction-cache line within the
+        // caller-provided executable allocation range.
+        unsafe { asm!("ic ivau, {0}", in(reg) p) };
         p += iline;
     }
-    asm!("dsb ish");
-    asm!("isb");
+    // SAFETY: required architectural barriers after cache maintenance.
+    unsafe {
+        asm!("dsb ish");
+        asm!("isb");
+    }
 }
 
 #[cfg(test)]
