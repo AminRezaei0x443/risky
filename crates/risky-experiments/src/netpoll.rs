@@ -14,7 +14,7 @@
 //!   can't smuggle a name-scoped grant past), then routed through an
 //!   embedder-supplied `Dialer`. The default `DenyDialer` denies all.
 
-use crate::caps::Caps;
+use risky_runtime::Caps;
 
 // ---------------------------------------------------------------------
 // Mediated networking
@@ -240,7 +240,7 @@ impl Poller {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::caps::{Cap, Caps, NetTarget};
+    use risky_runtime::{Cap, Caps, NetTarget};
 
     // A dialer that records dials and echoes on recv.
     #[derive(Default)]
@@ -270,8 +270,14 @@ mod tests {
     fn connect_denied_without_cap_net() {
         let caps = Caps::empty();
         let mut d = MockDialer::default();
-        assert_eq!(connect(&caps, &mut d, "example.com", 443), Err(NetError::Denied));
-        assert!(d.dialed.is_empty(), "dialer must not be consulted when denied");
+        assert_eq!(
+            connect(&caps, &mut d, "example.com", 443),
+            Err(NetError::Denied)
+        );
+        assert!(
+            d.dialed.is_empty(),
+            "dialer must not be consulted when denied"
+        );
     }
 
     #[test]
@@ -284,15 +290,24 @@ mod tests {
         // Right host+port: allowed, dialer consulted.
         assert!(connect(&caps, &mut d, "api.example.com", 443).is_ok());
         // Wrong port: denied.
-        assert_eq!(connect(&caps, &mut d, "api.example.com", 80), Err(NetError::Denied));
+        assert_eq!(
+            connect(&caps, &mut d, "api.example.com", 80),
+            Err(NetError::Denied)
+        );
         // Wrong host: denied.
-        assert_eq!(connect(&caps, &mut d, "evil.example.com", 443), Err(NetError::Denied));
+        assert_eq!(
+            connect(&caps, &mut d, "evil.example.com", 443),
+            Err(NetError::Denied)
+        );
         assert_eq!(d.dialed, vec![("api.example.com".to_string(), 443)]);
     }
 
     #[test]
     fn net_any_allows_all() {
-        let caps = Caps::empty().grant(Cap::Net { dial: vec![NetTarget::Any], listen: vec![] });
+        let caps = Caps::empty().grant(Cap::Net {
+            dial: vec![NetTarget::Any],
+            listen: vec![],
+        });
         let mut d = MockDialer::default();
         assert!(connect(&caps, &mut d, "anything", 1234).is_ok());
     }
@@ -301,7 +316,10 @@ mod tests {
     fn deny_dialer_refuses_even_when_capped() {
         // Cap allows, but the default DenyDialer still refuses — traffic
         // needs both a grant AND a real dialer.
-        let caps = Caps::empty().grant(Cap::Net { dial: vec![NetTarget::Any], listen: vec![] });
+        let caps = Caps::empty().grant(Cap::Net {
+            dial: vec![NetTarget::Any],
+            listen: vec![],
+        });
         let mut d = DenyDialer;
         assert_eq!(connect(&caps, &mut d, "host", 80), Err(NetError::Refused));
     }
@@ -340,10 +358,25 @@ mod tests {
     #[test]
     fn poller_returns_ready_or_would_block() {
         let mut poll = Poller::new();
-        poll.register(4, Interest { readable: true, writable: false });
-        poll.register(5, Interest { readable: true, writable: true });
+        poll.register(
+            4,
+            Interest {
+                readable: true,
+                writable: false,
+            },
+        );
+        poll.register(
+            5,
+            Interest {
+                readable: true,
+                writable: true,
+            },
+        );
         // Nothing ready → WouldBlock (the park signal).
-        assert_eq!(poll.poll(&[(4, false, false), (5, false, false)]), PollResult::WouldBlock);
+        assert_eq!(
+            poll.poll(&[(4, false, false), (5, false, false)]),
+            PollResult::WouldBlock
+        );
         // fd 5 writable, fd 4 not ready → only 5 reported.
         let r = poll.poll(&[(4, false, false), (5, false, true)]);
         assert_eq!(r, PollResult::Ready(vec![(5, false, true)]));
@@ -355,8 +388,17 @@ mod tests {
     #[test]
     fn poller_respects_unregister() {
         let mut poll = Poller::new();
-        poll.register(7, Interest { readable: true, writable: false });
-        assert!(matches!(poll.poll(&[(7, true, false)]), PollResult::Ready(_)));
+        poll.register(
+            7,
+            Interest {
+                readable: true,
+                writable: false,
+            },
+        );
+        assert!(matches!(
+            poll.poll(&[(7, true, false)]),
+            PollResult::Ready(_)
+        ));
         poll.unregister(7);
         assert_eq!(poll.poll(&[(7, true, false)]), PollResult::WouldBlock);
     }

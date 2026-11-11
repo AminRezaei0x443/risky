@@ -11,7 +11,10 @@ members = [
     "crates/risky-capsule",
     "crates/risky-gateway",
     "examples/mcp-plugin",
+    "crates/risky-experiments",
 ]
+default-members = ["crates/risky-runtime"]
+
 # Cross-compiled RV64 test fixtures live here; each is its own standalone
 # Cargo package with a different target. Don't pull them into the host
 # workspace.
@@ -76,7 +79,7 @@ case_sensitive_file_extension_comparisons = "allow"
 [workspace.dependencies]
 risky-core = { path = "crates/risky-core" }
 risky-memory = { path = "crates/risky-memory" }
-risky-elf = { path = "crates/risky-elf" }
+risky-elf = { path = "crates/risky-elf", default-features = false }
 risky-syscall = { path = "crates/risky-syscall" }
 risky-runtime = { path = "crates/risky-runtime" }
 risky-jit = { path = "crates/risky-jit" }

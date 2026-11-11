@@ -14,3 +14,7 @@ workspace = true
 risky-core.workspace = true
 risky-memory.workspace = true
 thiserror.workspace = true
+
+[features]
+default = []
+linux = []

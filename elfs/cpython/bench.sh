@@ -3,7 +3,7 @@
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 B="$here/../../target/release/examples/cpython_bench"
-[ -x "$B" ] || { echo "build: cargo build --release -p risky-runtime --example cpython_bench"; exit 1; }
+[ -x "$B" ] || { echo "build: cargo build --release -p risky-runtime --features linux,jit,audit --example cpython_bench"; exit 1; }
 ENGINES=("${@:-ref fast jit}")
 
 declare -A W

@@ -13,3 +13,11 @@ workspace = true
 [dependencies]
 risky-core.workspace = true
 thiserror.workspace = true
+
+[features]
+default = []
+sparse = []
+
+[[test]]
+name = "sparse_interp"
+required-features = ["sparse"]

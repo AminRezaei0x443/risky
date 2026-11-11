@@ -207,7 +207,11 @@ impl SignalState {
                     self.saved.push(saved);
                     // Block the handler's mask + the signal itself.
                     self.blocked = SigSet(self.blocked.0 | mask.0).with(sig);
-                    return Ok(Delivery { sig, handler_pc: pc, saved_mask: saved });
+                    return Ok(Delivery {
+                        sig,
+                        handler_pc: pc,
+                        saved_mask: saved,
+                    });
                 }
             }
         }
@@ -273,7 +277,10 @@ mod tests {
     use sig::*;
 
     fn handler(pc: u64) -> Disposition {
-        Disposition::Handler { pc, mask: SigSet::empty() }
+        Disposition::Handler {
+            pc,
+            mask: SigSet::empty(),
+        }
     }
 
     #[test]
@@ -322,10 +329,13 @@ mod tests {
     fn handler_masks_then_sigreturn_restores() {
         let mut s = SignalState::new();
         // Handler for SIGINT additionally blocks SIGTERM while running.
-        s.sigaction(SIGINT, Disposition::Handler {
-            pc: 0x3000,
-            mask: SigSet::empty().with(SIGTERM),
-        });
+        s.sigaction(
+            SIGINT,
+            Disposition::Handler {
+                pc: 0x3000,
+                mask: SigSet::empty().with(SIGTERM),
+            },
+        );
         s.sigaction(SIGTERM, handler(0x4000));
         s.raise(SIGINT);
         let d = s.next_delivery().unwrap();
@@ -345,8 +355,14 @@ mod tests {
     #[test]
     fn sigkill_sigstop_uncatchable() {
         let mut s = SignalState::new();
-        assert!(!s.sigaction(SIGKILL, handler(0x1000)), "SIGKILL can't be caught");
-        assert!(!s.sigaction(SIGSTOP, Disposition::Ignore), "SIGSTOP can't be ignored");
+        assert!(
+            !s.sigaction(SIGKILL, handler(0x1000)),
+            "SIGKILL can't be caught"
+        );
+        assert!(
+            !s.sigaction(SIGSTOP, Disposition::Ignore),
+            "SIGSTOP can't be ignored"
+        );
         // They also can't be blocked.
         s.set_mask(SigSet::empty().with(SIGKILL).with(SIGSTOP));
         assert!(!s.blocked().has(SIGKILL));

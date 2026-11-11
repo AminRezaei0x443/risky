@@ -12,9 +12,13 @@ workspace = true
 
 [dependencies]
 risky-capsule = { path = "../risky-capsule" }
-risky-runtime = { path = "../risky-runtime" }
+risky-runtime = { path = "../risky-runtime", features = ["linux", "audit"] }
 serde_json = "1"
 
 [[bin]]
 name = "risky-gateway"
 path = "src/bin/gateway.rs"
+
+[features]
+default = []
+jit = ["risky-runtime/jit"]

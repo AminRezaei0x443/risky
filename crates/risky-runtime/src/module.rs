@@ -4,6 +4,7 @@
 use risky_core::{Predecoded, PredecodedRegion};
 use risky_elf::Elf64;
 use std::collections::BTreeMap;
+#[cfg(feature = "jit")]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
@@ -17,6 +18,7 @@ pub struct ModuleConfig {
     /// native-JIT host, compiled ContigArena blocks are saved under a
     /// versioned module hash key and reloaded by later `Module::from_elf`
     /// calls in the same or a future process.
+    #[cfg(feature = "jit")]
     pub code_cache_dir: Option<PathBuf>,
     /// Optional hybrid Cranelift AOT artifact for this exact ELF image.
     ///
@@ -37,6 +39,7 @@ impl ModuleConfig {
     pub fn new() -> Self {
         Self {
             page_size: 0x1000,
+            #[cfg(feature = "jit")]
             code_cache_dir: None,
             #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
             aot_image_path: None,
@@ -47,6 +50,7 @@ impl ModuleConfig {
 
     /// Enable the persistent native-code cache under `dir`.
     #[must_use]
+    #[cfg(feature = "jit")]
     pub fn with_ondisk_cache_dir(mut self, dir: impl AsRef<Path>) -> Self {
         self.code_cache_dir = Some(dir.as_ref().to_path_buf());
         self
@@ -94,7 +98,7 @@ pub struct Module {
     /// the same Module hit the same cache; snapshot/reset cycles also
     /// preserve it. `Arc` because it's read concurrently by Runtimes
     /// running on different threads.
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     pub(crate) jit_cache: Arc<crate::jit::JitBlockCache>,
     /// Per-Module shared JIT cache for the SparsePages backend. SparsePages
     /// emits different machine code than ContigArena (always-helper, no inline
@@ -103,7 +107,8 @@ pub struct Module {
     /// instance) lets multiple SparsePages instances share compiled blocks.
     /// In-memory only for now — on-disk persistence waits on cross-process
     /// helper relocation (M11.9 notes).
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[cfg(feature = "sparse")]
     pub(crate) jit_cache_sparse: Arc<crate::jit::JitBlockCache>,
     /// Module-shared hybrid AOT code. Missing PCs fall through to the
     /// ordinary baseline JIT.
@@ -140,6 +145,7 @@ pub enum ModuleError {
 
 /// M14 `.risky` magic + format version. Bump the trailing version when the
 /// `RiskyImage` layout changes; older blobs then fail to load (a miss).
+#[cfg(feature = "image-cache")]
 const RISKY_MAGIC: &[u8; 8] = b"RISKYv01";
 
 /// Pre-laid-out program image (M14). Holds everything `Module::from_elf`
@@ -147,6 +153,7 @@ const RISKY_MAGIC: &[u8; 8] = b"RISKYv01";
 /// so `from_risky` skips both ELF parsing and the predecode pass. The raw ELF
 /// `bytes` are kept too because `Runtime::instantiate` still streams the
 /// PT_LOAD segments into guest memory from them.
+#[cfg(feature = "image-cache")]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RiskyImage {
     entry: u64,
@@ -198,7 +205,7 @@ impl Module {
             ));
         }
 
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
         let jit_cache = if let Some(dir) = &cfg.code_cache_dir {
             let disk =
                 crate::jit::OnDiskCache::new(dir, &bytes, risky_jit::BackendKind::ContigArena);
@@ -208,7 +215,8 @@ impl Module {
         };
         // SparsePages gets a Module-shared in-memory cache so its instances
         // reuse compiled blocks instead of recompiling per instance.
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+        #[cfg(feature = "sparse")]
         let jit_cache_sparse = Arc::new(crate::jit::JitBlockCache::new());
         #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
         let aot_image = cfg
@@ -227,9 +235,10 @@ impl Module {
             symbols,
             page_size,
             predecoded: Arc::new(predecoded),
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
             jit_cache,
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+            #[cfg(feature = "sparse")]
             jit_cache_sparse,
             #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
             aot_image,
@@ -241,6 +250,7 @@ impl Module {
     /// so a later [`Module::from_risky`] skips ELF parsing and the predecode
     /// pass. Version-tagged; this is what a `risky-compile` step would emit.
     #[must_use]
+    #[cfg(feature = "image-cache")]
     pub fn to_risky(&self) -> Vec<u8> {
         // Re-parse the ELF (this is the offline compile step) to record the
         // executable segment ranges for fast re-predecode on load.
@@ -272,6 +282,7 @@ impl Module {
     /// and the predecode pass. Honors `cfg` for the page-size override and the
     /// OnDisk JIT cache directory, exactly like [`Module::from_elf`]. Returns
     /// [`ModuleError::RiskyFormat`] on a bad magic / version / payload.
+    #[cfg(feature = "image-cache")]
     pub fn from_risky(data: &[u8], cfg: &ModuleConfig) -> Result<Self, ModuleError> {
         let body = data
             .strip_prefix(RISKY_MAGIC)
@@ -300,7 +311,7 @@ impl Module {
             cfg.page_size
         };
 
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
         let jit_cache = if let Some(dir) = &cfg.code_cache_dir {
             let disk =
                 crate::jit::OnDiskCache::new(dir, &bytes, risky_jit::BackendKind::ContigArena);
@@ -308,7 +319,8 @@ impl Module {
         } else {
             Arc::new(crate::jit::JitBlockCache::new())
         };
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+        #[cfg(feature = "sparse")]
         let jit_cache_sparse = Arc::new(crate::jit::JitBlockCache::new());
         #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
         let aot_image = cfg
@@ -327,9 +339,10 @@ impl Module {
             symbols: img.symbols,
             page_size,
             predecoded: Arc::new(predecoded),
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
             jit_cache,
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+            #[cfg(feature = "sparse")]
             jit_cache_sparse,
             #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
             aot_image,
@@ -352,7 +365,7 @@ impl Module {
     /// Snapshot of the per-Module JIT cache for diagnostic use —
     /// returns one [`crate::BlockStat`] per compiled block. Empty
     /// on hosts without a native JIT backend.
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     pub fn jit_stats(&self) -> Vec<crate::BlockStat> {
         self.jit_cache.stats()
     }

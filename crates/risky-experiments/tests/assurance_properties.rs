@@ -7,8 +7,8 @@
 //! sample so a regression is caught today, with no proof-tool
 //! dependency.
 
-use risky_runtime::sched::{Action, Outcome, Scheduler};
-use risky_runtime::signals::{sig, Disposition, NoDelivery, SigSet, SignalState};
+use risky_experiments::sched::{Action, Outcome, Scheduler};
+use risky_experiments::signals::{Disposition, NoDelivery, SigSet, SignalState, sig};
 use risky_runtime::{Cap, Caps, NetTarget};
 
 struct Rng(u64);
@@ -53,7 +53,11 @@ fn scheduler_is_deterministic_and_budget_is_exact() {
         let mut r = Rng::new(seed);
         let prog = random_program(&mut r, 2);
         let quantum = 1 + r.range(30);
-        let budget = if r.range(2) == 0 { 0 } else { 1 + r.range(2000) };
+        let budget = if r.range(2) == 0 {
+            0
+        } else {
+            1 + r.range(2000)
+        };
 
         // INVARIANT 1 — determinism: identical program + quantum + budget
         // produce an identical event trace and per-thread retirement.
@@ -66,18 +70,30 @@ fn scheduler_is_deterministic_and_budget_is_exact() {
         let ob = b.run();
         assert_eq!(oa, ob, "seed {seed}: outcome not deterministic");
         assert_eq!(ta, b.trace(), "seed {seed}: trace not deterministic");
-        assert_eq!(ra, b.per_thread_retired(), "seed {seed}: retirement not deterministic");
+        assert_eq!(
+            ra,
+            b.per_thread_retired(),
+            "seed {seed}: retirement not deterministic"
+        );
 
         // INVARIANT 2 — the global budget is never exceeded, and the
         // per-thread counts sum to the global count (no lost/double work).
         if budget != 0 {
             assert!(a.global_retired() <= budget, "seed {seed}: budget exceeded");
             if oa == Outcome::BudgetExhausted {
-                assert_eq!(a.global_retired(), budget, "seed {seed}: budget not exact at exhaustion");
+                assert_eq!(
+                    a.global_retired(),
+                    budget,
+                    "seed {seed}: budget not exact at exhaustion"
+                );
             }
         }
         let sum: u64 = ra.iter().map(|(_, n)| *n).sum();
-        assert_eq!(sum, a.global_retired(), "seed {seed}: per-thread sum != global");
+        assert_eq!(
+            sum,
+            a.global_retired(),
+            "seed {seed}: per-thread sum != global"
+        );
     }
 }
 
@@ -94,8 +110,18 @@ fn signal_delivery_never_yields_a_blocked_signal() {
         // Random handler installation.
         for &sg in &catchable {
             match r.range(3) {
-                0 => { s.sigaction(sg, Disposition::Ignore); }
-                1 => { s.sigaction(sg, Disposition::Handler { pc: 0x1000 + sg as u64, mask: SigSet::empty() }); }
+                0 => {
+                    s.sigaction(sg, Disposition::Ignore);
+                }
+                1 => {
+                    s.sigaction(
+                        sg,
+                        Disposition::Handler {
+                            pc: 0x1000 + sg as u64,
+                            mask: SigSet::empty(),
+                        },
+                    );
+                }
                 _ => { /* leave Default */ }
             }
         }
@@ -117,11 +143,17 @@ fn signal_delivery_never_yields_a_blocked_signal() {
         for _ in 0..8 {
             match s.next_delivery() {
                 Ok(d) => {
-                    assert!(!s_blocked_at_delivery(&s, d.sig, mask),
-                        "seed {seed}: delivered blocked signal {}", d.sig);
+                    assert!(
+                        !s_blocked_at_delivery(&s, d.sig, mask),
+                        "seed {seed}: delivered blocked signal {}",
+                        d.sig
+                    );
                 }
                 Err(NoDelivery::Terminate(sg)) => {
-                    assert!(!mask.has(sg), "seed {seed}: terminate on blocked signal {sg}");
+                    assert!(
+                        !mask.has(sg),
+                        "seed {seed}: terminate on blocked signal {sg}"
+                    );
                 }
                 Err(NoDelivery::None) => break,
             }
@@ -141,10 +173,20 @@ fn sigreturn_restores_mask_after_nested_deliveries() {
     for seed in 1..=2000u64 {
         let mut r = Rng::new(seed);
         let mut s = SignalState::new();
-        let base = if r.range(2) == 0 { SigSet::empty().with(sig::SIGTERM) } else { SigSet::empty() };
+        let base = if r.range(2) == 0 {
+            SigSet::empty().with(sig::SIGTERM)
+        } else {
+            SigSet::empty()
+        };
         s.set_mask(base);
         // Install a handler for SIGINT and deliver it.
-        s.sigaction(sig::SIGINT, Disposition::Handler { pc: 0x2000, mask: SigSet::empty().with(sig::SIGALRM) });
+        s.sigaction(
+            sig::SIGINT,
+            Disposition::Handler {
+                pc: 0x2000,
+                mask: SigSet::empty().with(sig::SIGALRM),
+            },
+        );
         s.raise(sig::SIGINT);
         if let Ok(_d) = s.next_delivery() {
             // During the handler SIGINT + SIGALRM added to the base mask.
@@ -152,7 +194,11 @@ fn sigreturn_restores_mask_after_nested_deliveries() {
             assert!(s.blocked().has(sig::SIGALRM));
             // sigreturn must restore EXACTLY the base mask.
             s.sigreturn();
-            assert_eq!(s.blocked(), base, "seed {seed}: sigreturn didn't restore base mask");
+            assert_eq!(
+                s.blocked(),
+                base,
+                "seed {seed}: sigreturn didn't restore base mask"
+            );
         }
     }
 }
@@ -181,14 +227,20 @@ fn allows_dial_matches_only_granted_targets() {
                 }
             }
         }
-        let caps = Caps::empty().grant(Cap::Net { dial, listen: vec![] });
+        let caps = Caps::empty().grant(Cap::Net {
+            dial,
+            listen: vec![],
+        });
 
         // INVARIANT: allows_dial is true iff Any OR (host,port) granted.
         for h in hosts {
             for p in ports {
                 let expect = any || granted.contains(&(h, p));
-                assert_eq!(caps.allows_dial(h, p), expect,
-                    "seed {seed}: allows_dial({h},{p}) wrong");
+                assert_eq!(
+                    caps.allows_dial(h, p),
+                    expect,
+                    "seed {seed}: allows_dial({h},{p}) wrong"
+                );
             }
         }
         // A host never granted is always denied (unless Any).

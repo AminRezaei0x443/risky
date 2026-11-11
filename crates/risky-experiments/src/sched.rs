@@ -209,7 +209,11 @@ impl Scheduler {
     }
 
     fn record(&mut self, tid: Tid, kind: EventKind) {
-        self.trace.push(Event { tid, kind, global_retired: self.global_retired });
+        self.trace.push(Event {
+            tid,
+            kind,
+            global_retired: self.global_retired,
+        });
     }
 
     fn idx_of(&self, tid: Tid) -> usize {
@@ -272,7 +276,11 @@ impl Scheduler {
                     continue;
                 }
                 // Nobody runnable, nobody sleeping.
-                if self.threads.iter().all(|t| matches!(t.state, State::Exited(_))) {
+                if self
+                    .threads
+                    .iter()
+                    .all(|t| matches!(t.state, State::Exited(_)))
+                {
                     let code = self.threads[self.idx_of(Tid(1))]
                         .state
                         .exit_code()
@@ -421,14 +429,26 @@ mod tests {
     fn round_robin_is_fair_and_deterministic() {
         // Main spawns two children that each compute in small chunks;
         // with a 10-instruction quantum they interleave round-robin.
-        let child = || vec![
-            Action::Compute(10), Action::Compute(10), Action::Compute(10),
-            Action::Exit { code: 0 },
-        ];
+        let child = || {
+            vec![
+                Action::Compute(10),
+                Action::Compute(10),
+                Action::Compute(10),
+                Action::Exit { code: 0 },
+            ]
+        };
         let prog = vec![
-            Action::Spawn { program: child(), clear_tid: None },
-            Action::Spawn { program: child(), clear_tid: None },
-            Action::Compute(10), Action::Compute(10), Action::Compute(10),
+            Action::Spawn {
+                program: child(),
+                clear_tid: None,
+            },
+            Action::Spawn {
+                program: child(),
+                clear_tid: None,
+            },
+            Action::Compute(10),
+            Action::Compute(10),
+            Action::Compute(10),
             Action::Exit { code: 0 },
         ];
         let run = || {
@@ -445,7 +465,10 @@ mod tests {
         // Fairness: all three threads did equal work (30 each).
         assert_eq!(r1, vec![(Tid(1), 30), (Tid(2), 30), (Tid(3), 30)]);
         // The interleaving actually alternated (not thread 1 to completion).
-        assert!(t1.windows(2).any(|w| w[0] != w[1]), "threads must interleave");
+        assert!(
+            t1.windows(2).any(|w| w[0] != w[1]),
+            "threads must interleave"
+        );
     }
 
     #[test]
@@ -457,9 +480,16 @@ mod tests {
             Action::Exit { code: 0 },
         ];
         let main = vec![
-            Action::Spawn { program: child, clear_tid: None },
-            Action::Yield,                                   // let child block first
-            Action::FutexWake { addr: 0x10, new: 0, count: 1 }, // store 0, wake
+            Action::Spawn {
+                program: child,
+                clear_tid: None,
+            },
+            Action::Yield, // let child block first
+            Action::FutexWake {
+                addr: 0x10,
+                new: 0,
+                count: 1,
+            }, // store 0, wake
             Action::Compute(5),
             Action::Exit { code: 0 },
         ];
@@ -467,7 +497,11 @@ mod tests {
         s.set_word(0x10, 1); // condition holds → child will block
         assert_eq!(s.run(), Outcome::AllExited(0));
         // The child must have blocked then woken then finished.
-        let kinds: Vec<_> = s.trace().iter().map(|e| (e.tid.0, e.kind.clone())).collect();
+        let kinds: Vec<_> = s
+            .trace()
+            .iter()
+            .map(|e| (e.tid.0, e.kind.clone()))
+            .collect();
         assert!(kinds.contains(&(2, EventKind::Blocked(0x10))));
         assert!(kinds.contains(&(2, EventKind::Woke(0x10))));
         assert!(kinds.contains(&(2, EventKind::Exited(0))));
@@ -484,15 +518,25 @@ mod tests {
         let mut s = Scheduler::new(main, 256, 0);
         // no set_word → mem[0x20] defaults to 0
         assert_eq!(s.run(), Outcome::AllExited(3));
-        assert!(!s.trace().iter().any(|e| matches!(e.kind, EventKind::Blocked(_))));
+        assert!(
+            !s.trace()
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::Blocked(_)))
+        );
     }
 
     #[test]
     fn all_blocked_is_deadlock_not_hang() {
         // Two threads each wait on a futex nobody wakes.
-        let child = vec![Action::FutexWait { addr: 0x30, val: 1 }, Action::Exit { code: 0 }];
+        let child = vec![
+            Action::FutexWait { addr: 0x30, val: 1 },
+            Action::Exit { code: 0 },
+        ];
         let main = vec![
-            Action::Spawn { program: child, clear_tid: None },
+            Action::Spawn {
+                program: child,
+                clear_tid: None,
+            },
             Action::FutexWait { addr: 0x30, val: 1 },
             Action::Exit { code: 0 },
         ];
@@ -507,13 +551,20 @@ mod tests {
         // must bind across BOTH, not per-thread.
         let child = vec![Action::Compute(1000), Action::Exit { code: 0 }];
         let main = vec![
-            Action::Spawn { program: child, clear_tid: None },
+            Action::Spawn {
+                program: child,
+                clear_tid: None,
+            },
             Action::Compute(1000),
             Action::Exit { code: 0 },
         ];
         let mut s = Scheduler::new(main, 100, 500);
         assert_eq!(s.run(), Outcome::BudgetExhausted);
-        assert_eq!(s.global_retired(), 500, "budget binds across all threads, exact");
+        assert_eq!(
+            s.global_retired(),
+            500,
+            "budget binds across all threads, exact"
+        );
     }
 
     #[test]
@@ -522,7 +573,10 @@ mod tests {
         // (pthread_join). Child exits → clear_tid zeroed + woken.
         let child = vec![Action::Compute(5), Action::Exit { code: 0 }];
         let main = vec![
-            Action::Spawn { program: child, clear_tid: Some(0x40) },
+            Action::Spawn {
+                program: child,
+                clear_tid: Some(0x40),
+            },
             Action::Yield,
             // join: wait while the tid word is still non-zero.
             Action::FutexWait { addr: 0x40, val: 1 },
@@ -533,7 +587,11 @@ mod tests {
         s.set_word(0x40, 1); // child "tid" written by clone
         assert_eq!(s.run(), Outcome::AllExited(0));
         // main must have woken on the clear_tid futex after child exit.
-        assert!(s.trace().iter().any(|e| e.tid == Tid(1) && e.kind == EventKind::Woke(0x40)));
+        assert!(
+            s.trace()
+                .iter()
+                .any(|e| e.tid == Tid(1) && e.kind == EventKind::Woke(0x40))
+        );
     }
 
     #[test]

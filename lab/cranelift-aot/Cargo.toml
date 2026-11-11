@@ -33,6 +33,6 @@ libc = "0.2"
 
 risky-core = { path = "../../crates/risky-core" }
 risky-elf = { path = "../../crates/risky-elf" }
-risky-runtime = { path = "../../crates/risky-runtime" }
+risky-runtime = { path = "../../crates/risky-runtime", features = ["linux", "jit"] }
 risky-jit = { path = "../../crates/risky-jit", optional = true, features = ["cranelift"] }
 risky-syscall = { path = "../../crates/risky-syscall" }

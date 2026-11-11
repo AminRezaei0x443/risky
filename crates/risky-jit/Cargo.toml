@@ -20,8 +20,8 @@ default = []
 cranelift = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:target-lexicon"]
 
 [dependencies]
-risky-core.workspace = true
-risky-memory.workspace = true
+risky-core = { workspace = true, features = ["jit"] }
+risky-memory = { workspace = true, features = ["sparse"] }
 thiserror.workspace = true
 libc = "0.2"
 cranelift-codegen = { version = "0.116", optional = true }

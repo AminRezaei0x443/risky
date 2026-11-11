@@ -7,7 +7,7 @@
 //! and uses an uncompressed stdlib zip because directory enumeration
 //! returns EBADF. See `lab/libriscv-cpython` for the interp/BT switch.
 //!
-//! Usage: cargo run --release -p risky-runtime --example cpython_libriscv -- "<code>"
+//! Usage: cargo run --release --manifest-path lab/runtime-comparisons/Cargo.toml --example cpython_libriscv -- "<code>"
 
 use std::ffi::CStr;
 use std::io::Write;

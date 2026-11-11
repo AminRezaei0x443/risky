@@ -4,7 +4,7 @@
 //! chosen engine and prints one machine-readable result line:
 //!
 //! ```console
-//! $ cargo run --release -p risky-runtime --example runtime_showdown -- \
+//! $ cargo run --release --manifest-path lab/runtime-comparisons/Cargo.toml --example runtime_showdown -- \
 //!       risky-jit elfs/runtimes/micropython 268435456 -c "print(6*7)"
 //! RESULT engine=risky-jit wall_ms=1.98 instr=74013 exit=ok out="42"
 //! ```

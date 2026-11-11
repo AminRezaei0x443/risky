@@ -12,46 +12,205 @@ workspace = true
 
 [features]
 default = []
-# Cooperative slicing + Future-based `run_async` / `call_async`.
-# Experimental: limit semantics across slices are not yet
-# cumulative-correct, and the public surface may change before it
-# stabilizes. See `crates/risky-runtime/src/async_run.rs`.
+# The guest Linux ABI is an opt-in environment, not part of the CPU engine.
+linux = ["dep:risky-syscall", "risky-elf/linux"]
+jit = ["dep:risky-jit", "dep:sha2"]
+audit = ["dep:sha2"]
+snapshot = ["linux"]
+typed = []
+sparse = ["risky-memory/sparse"]
+image-cache = ["dep:serde", "dep:postcard"]
 experimental-async = []
-# M24: route the JIT's IR blocks through the Cranelift optimizing tier
-# (ALU/M-ext; memory-op blocks fall back to the stack-slot backend).
-cranelift = ["risky-jit/cranelift"]
+cranelift = ["jit", "image-cache", "risky-jit/cranelift", "dep:libc"]
 
 [dependencies]
 risky-core.workspace = true
 risky-memory.workspace = true
 risky-elf.workspace = true
-risky-syscall.workspace = true
-risky-jit.workspace = true
+risky-syscall = { workspace = true, optional = true }
+risky-jit = { workspace = true, optional = true }
 thiserror.workspace = true
-sha2.workspace = true
-serde.workspace = true
-postcard.workspace = true
-libc = "0.2"
+sha2 = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+postcard = { workspace = true, optional = true }
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 criterion.workspace = true
-# Comparison engines for the `compare` bench. These pull in
-# substantial code; gated to dev-deps so they only build for benches.
-ckb-vm = { version = "0.24", features = ["asm"] }
-libriscv = { version = "0.3", features = ["binary-translation"] }
-# To benchmark libriscv WITHOUT binary translation (interp-only), drop the
-# feature: `libriscv = "0.3"`. There's no runtime knob in the C wrapper,
-# so getting both data points requires two compile passes — `docs/bench/
-# cross-engine-comparison.md` has the libriscv-interp numbers captured.
-
 [[bench]]
 name = "elfs"
 harness = false
-
-[[bench]]
-name = "compare"
-harness = false
+required-features = ["linux", "jit", "sparse", "typed", "image-cache", "snapshot"]
 
 [[bench]]
 name = "cow"
 harness = false
+required-features = ["linux", "sparse", "snapshot"]
+
+[[test]]
+name = "aot_hybrid"
+required-features = ["linux", "jit", "cranelift"]
+
+[[test]]
+name = "async_run"
+required-features = ["linux", "experimental-async"]
+
+[[test]]
+name = "audit"
+required-features = ["linux", "audit"]
+
+[[test]]
+name = "buffer_abi"
+required-features = ["linux", "typed"]
+
+[[test]]
+name = "builder"
+required-features = ["linux", "sparse"]
+
+[[test]]
+name = "call_api"
+required-features = ["linux"]
+
+[[test]]
+name = "cap_audit"
+required-features = ["linux"]
+
+[[test]]
+name = "cap_gating"
+required-features = ["linux", "typed"]
+
+[[test]]
+name = "cap_properties"
+required-features = ["linux"]
+
+[[test]]
+name = "caps"
+required-features = ["linux"]
+
+[[test]]
+name = "cow_runtime"
+required-features = ["linux", "jit", "sparse", "snapshot"]
+
+[[test]]
+name = "cpython_m25"
+required-features = ["linux"]
+
+[[test]]
+name = "cumulative_limits"
+required-features = ["linux"]
+
+[[test]]
+name = "differential"
+required-features = ["linux", "jit"]
+
+[[test]]
+name = "elfs_fixtures"
+required-features = ["linux"]
+
+[[test]]
+name = "end_to_end"
+required-features = ["linux"]
+
+[[test]]
+name = "fuzz_lite"
+required-features = ["linux"]
+
+[[test]]
+name = "gas_probe"
+required-features = ["linux", "jit"]
+
+[[test]]
+name = "guest_file_io"
+required-features = ["linux"]
+
+[[test]]
+name = "halt"
+required-features = ["linux", "jit"]
+
+[[test]]
+name = "jit_block_stats_spike"
+required-features = ["linux", "jit"]
+
+[[test]]
+name = "jit_e2e"
+required-features = ["linux", "jit"]
+
+[[test]]
+name = "limits"
+required-features = ["linux"]
+
+[[test]]
+name = "manifest"
+required-features = ["linux"]
+
+[[test]]
+name = "multi_instance"
+required-features = ["linux"]
+
+[[test]]
+name = "ondisk_cache"
+required-features = ["linux", "jit"]
+
+[[test]]
+name = "polkavm_rv64ui"
+required-features = ["linux"]
+
+[[test]]
+name = "real_runtimes"
+required-features = ["linux"]
+
+[[test]]
+name = "region_limits"
+required-features = ["linux", "jit", "cranelift"]
+
+[[test]]
+name = "replay"
+required-features = ["linux", "audit"]
+
+[[test]]
+name = "risky_format"
+required-features = ["linux", "image-cache"]
+
+[[test]]
+name = "send_sync"
+required-features = ["linux"]
+
+[[test]]
+name = "snapshot"
+required-features = ["linux", "snapshot"]
+
+[[test]]
+name = "sparse_runtime"
+required-features = ["linux", "jit", "sparse"]
+
+[[test]]
+name = "tinyeval"
+required-features = ["linux", "typed"]
+
+[[test]]
+name = "trace_limits"
+required-features = ["linux", "jit", "cranelift"]
+
+[[test]]
+name = "tracer"
+required-features = ["linux"]
+
+[[test]]
+name = "typed"
+required-features = ["linux", "typed"]
+
+[[test]]
+name = "upstream_riscv_tests"
+required-features = ["linux", "jit"]
+
+[[example]]
+name = "aot_audit"
+required-features = ["linux", "jit", "audit", "cranelift"]
+
+[[example]]
+name = "aot_compile"
+required-features = ["linux", "jit", "audit", "cranelift"]
+
+[[example]]
+name = "cpython_bench"
+required-features = ["linux", "jit", "audit"]

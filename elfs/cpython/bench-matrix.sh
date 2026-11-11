@@ -18,8 +18,8 @@ lri="$lri_target/release/libriscv-cpython"
 lrb="$lrb_target/release/libriscv-cpython"
 
 if [[ "$build" != 0 ]]; then
-  CARGO_TARGET_DIR="$plain_target" cargo build --release -p risky-runtime --example cpython_bench
-  CARGO_TARGET_DIR="$clif_target" cargo build --release -p risky-runtime --example cpython_bench --features cranelift
+  CARGO_TARGET_DIR="$plain_target" cargo build --release -p risky-runtime --features linux,jit,audit --example cpython_bench
+  CARGO_TARGET_DIR="$clif_target" cargo build --release -p risky-runtime --features linux,jit,audit --example cpython_bench --features cranelift
   CARGO_TARGET_DIR="$lri_target" cargo build --release --manifest-path "$root/lab/libriscv-cpython/Cargo.toml"
   CARGO_TARGET_DIR="$lrb_target" cargo build --release --features binary-translation --manifest-path "$root/lab/libriscv-cpython/Cargo.toml"
 fi
