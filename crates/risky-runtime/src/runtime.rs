@@ -6,17 +6,25 @@ use crate::caps::{
 use crate::limits::{LimitState, Limits};
 use crate::module::Module;
 use crate::tracer::Tracer;
+#[cfg(feature = "jit")]
+use risky_core::GuestMemory;
+use risky_core::host::{AllocError, SyscallContext, SyscallHandler, SyscallOutcome, extract_args};
 use risky_core::{
-    Cpu64, ExitReason, GuestMemory, LoaderMemory, Perm, Predecoded, StepOutcome, Trap, step,
-    step_with_instr,
+    Cpu64, ExitReason, LoaderMemory, Predecoded, StepOutcome, Trap, step, step_with_instr,
 };
+use risky_memory::ContigArena;
+#[cfg(feature = "sparse")]
+use risky_memory::SparsePages;
+#[cfg(feature = "linux")]
+use risky_syscall::LinuxLike;
+#[cfg(feature = "linux")]
+/// Default host adapter: Linux when enabled, otherwise deny all calls.
+pub type DefaultHandler = LinuxLike;
+#[cfg(not(feature = "linux"))]
+/// Default host adapter: Linux when enabled, otherwise deny all calls.
+pub type DefaultHandler = risky_core::host::Deny;
+
 use std::sync::Arc;
-use risky_elf::{LoadOptions, load_into};
-use risky_memory::{ArenaSnapshot, ContigArena, SparsePages};
-use risky_syscall::{
-    AllocError, LinuxLike, LinuxLikeSnapshot, SyscallContext, SyscallHandler, SyscallOutcome,
-    extract_args,
-};
 use thiserror::Error;
 
 /// How the run loop terminates.
@@ -74,7 +82,7 @@ pub enum Engine {
     /// Available on all targets.
     Fast,
     /// Baseline JIT — fastest where a native backend is available.
-    /// Falls back to the fast interpreter on unsupported host ISAs.
+    /// Falls back to the fast interpreter when `jit` is disabled or the host ISA is unsupported.
     Jit,
 }
 
@@ -83,10 +91,14 @@ impl Engine {
     /// JIT hosts, `Fast` elsewhere.
     #[must_use]
     pub fn best() -> Self {
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-        { Engine::Jit }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        { Engine::Fast }
+        #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            Engine::Jit
+        }
+        #[cfg(not(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64"))))]
+        {
+            Engine::Fast
+        }
     }
 }
 
@@ -176,7 +188,7 @@ impl Default for RuntimeConfig {
             // .text at low addresses; programs run upward, stack grows down.
             stack_top: mem_size as u64,
             stack_size: 256 * 1024,
-            linux_stack: true,
+            linux_stack: cfg!(feature = "linux"),
             argv: vec![b"program".to_vec()],
             envp: Vec::new(),
             hwcap: risky_elf::HWCAP_IMAC,
@@ -417,7 +429,7 @@ impl RuntimeBuilder {
     }
 
     /// Terminal step: construct a Runtime with the default
-    /// [`LinuxLike`] handler + [`ContigArena`] backend.
+    /// `LinuxLike` handler + [`ContigArena`] backend.
     pub fn build(self, module: &Module) -> Result<Runtime, RuntimeError> {
         Runtime::instantiate(module, self.cfg)
     }
@@ -433,6 +445,7 @@ impl RuntimeBuilder {
 
     /// Construct a Runtime backed by [`SparsePages`] instead of the
     /// default [`ContigArena`].
+    #[cfg(all(feature = "linux", feature = "sparse"))]
     pub fn build_sparse(
         self,
         module: &Module,
@@ -442,6 +455,7 @@ impl RuntimeBuilder {
 
     /// Construct a SparsePages-backed Runtime with a custom syscall
     /// handler.
+    #[cfg(feature = "sparse")]
     pub fn build_sparse_with<H: SyscallHandler>(
         self,
         module: &Module,
@@ -455,7 +469,7 @@ impl RuntimeBuilder {
 /// the syscall handler `H`, and per-Runtime caches (limit state,
 /// JIT mirror, capability mediator). Construct via
 /// [`Runtime::builder`] or the lower-level `instantiate*` constructors.
-pub struct Runtime<H: SyscallHandler = LinuxLike, M: LoaderMemory = ContigArena> {
+pub struct Runtime<H: SyscallHandler = DefaultHandler, M: LoaderMemory = ContigArena> {
     cpu: Cpu64,
     mem: M,
     /// Syscall handler — `LinuxLike` by default. Exposed so embedders
@@ -483,7 +497,7 @@ pub struct Runtime<H: SyscallHandler = LinuxLike, M: LoaderMemory = ContigArena>
     /// preserve it. Both successes and failures are cached — the latter
     /// avoids re-attempting compile on every iteration of a block whose
     /// first op the codegen can't lower.
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     jit_cache: Arc<crate::jit::JitBlockCache>,
     /// Per-Runtime unsynchronized mirror of the shared cache. First
     /// dispatch for a PC pays the shared cache's `RwLock` cost; later
@@ -491,42 +505,37 @@ pub struct Runtime<H: SyscallHandler = LinuxLike, M: LoaderMemory = ContigArena>
     /// the raw `fn` pointer for one-load dispatch + an Arc to keep the
     /// backing JitEntry alive past any shared-cache evictions (we
     /// never evict in M6, but this is the safe pattern).
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     jit_local: std::collections::HashMap<u64, Option<JitLocalEntry>>,
+    /// Module-shared hybrid AOT image. Only ContigArena dispatches it;
+    /// missing PCs fall through to the ordinary baseline JIT.
+    #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+    aot_image: Option<Arc<crate::aot::InstalledAotImage>>,
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[derive(Clone)]
 struct JitLocalEntry {
     /// Raw entry-point address. Cast to a backend-specific `extern
     /// "C" fn(*mut Cpu64, *mut M) -> u64` at dispatch time — the
     /// calling convention is identical across backends.
     fn_ptr: usize,
+    /// Native linked entry. On x86_64 this may skip the resident-register
+    /// prologue; on AArch64 it equals `fn_ptr`.
+    linked_fn_ptr: usize,
+    /// Whether `linked_fn_ptr` requires an active resident-register frame.
+    resident_abi: bool,
     /// Holds the shared JitEntry alive so `fn_ptr` stays valid.
     #[allow(dead_code)]
     keepalive: Arc<crate::jit::JitEntry>,
 }
 
-/// Where the heap, mmap region, and stack live in the arena.
-#[derive(Clone, Copy, Debug)]
-pub struct HeapLayout {
-    /// Initial program break (top of `.bss`, page-aligned).
-    pub program_break: u64,
-    /// Upper bound for `brk` growth.
-    pub brk_max: u64,
-    /// Lower bound of the mmap bump region (== `brk_max`).
-    pub mmap_floor: u64,
-    /// Upper bound of the mmap bump region; `mmap` carves down from here.
-    pub mmap_top: u64,
-    /// Lowest address of the stack region.
-    pub stack_base: u64,
-    /// Top of the stack (initial `sp`).
-    pub stack_top: u64,
-}
-
 /// Errors from `instantiate*` constructors.
 #[derive(Debug, Error)]
 pub enum RuntimeError {
+    /// Invalid arena or stack geometry.
+    #[error("invalid runtime memory layout")]
+    InvalidLayout,
     /// Memory-backend error (mapping, permission, bounds).
     #[error("memory: {0:?}")]
     Mem(risky_core::MemFault),
@@ -550,71 +559,23 @@ pub enum RuntimeError {
 impl<H: SyscallHandler> Runtime<H, ContigArena> {
     /// Instantiate a runtime from a parsed module, with a custom syscall
     /// handler. Always backed by [`ContigArena`]; for SparsePages use
-    /// `instantiate_sparse_with` (M4 still WIP).
+    /// `instantiate_sparse_with` with the `sparse` feature.
     pub fn instantiate_with(
         module: &Module,
         cfg: RuntimeConfig,
         syscalls: H,
     ) -> Result<Self, RuntimeError> {
         cfg.manifest.validate(&cfg.caps)?;
-        let arena_end = cfg.mem_base + cfg.mem_size as u64;
-        if cfg.linux_stack && cfg.stack_top > arena_end {
-            return Err(RuntimeError::StackOutOfRange {
-                stack_top: cfg.stack_top,
-                arena_end,
-            });
-        }
+        environment::validate(&cfg)?;
         let mut mem = ContigArena::new(cfg.mem_base, cfg.mem_size);
-        let opts = LoadOptions {
-            page_size: module.page_size,
-            setup_linux_stack: cfg.linux_stack,
-            stack_top: cfg.stack_top,
-            stack_size: cfg.stack_size,
-            argv: cfg.argv.clone(),
-            envp: cfg.envp.clone(),
-            hwcap: cfg.hwcap,
-        };
-        let loaded = load_into(&module.bytes, &mut mem, &opts)?;
-
-        // Lay out heap + mmap between .bss and the stack. Pre-map as RW.
-        let layout = if cfg.linux_stack {
-            let page = 0x1000u64;
-            let program_break = (loaded.program_break + page - 1) & !(page - 1);
-            let stack_base = cfg.stack_top - cfg.stack_size;
-            let free = stack_base.saturating_sub(program_break);
-            // Split: first 1/4 for brk heap, remainder for mmap.
-            let brk_extent = (free / 4) & !(page - 1);
-            let brk_max = program_break + brk_extent;
-            let mmap_floor = brk_max;
-            let mmap_top = stack_base & !(page - 1);
-            if program_break < stack_base {
-                // One big RW mapping for [program_break, stack_base).
-                let len = (stack_base - program_break) as usize;
-                if len > 0 {
-                    mem.map(program_break, len, Perm::RW).map_err(RuntimeError::Mem)?;
-                }
-            }
-            HeapLayout {
-                program_break,
-                brk_max,
-                mmap_floor,
-                mmap_top,
-                stack_base,
-                stack_top: cfg.stack_top,
-            }
-        } else {
-            HeapLayout {
-                program_break: loaded.program_break,
-                brk_max: loaded.program_break,
-                mmap_floor: 0,
-                mmap_top: 0,
-                stack_base: 0,
-                stack_top: 0,
-            }
-        };
+        let (loaded, layout) = environment::load_memory(module, &cfg, &mut mem)?;
 
         let mut cpu = Cpu64::new();
-        cpu.pc = if module.entry != 0 { module.entry } else { loaded.entry };
+        cpu.pc = if module.entry != 0 {
+            module.entry
+        } else {
+            loaded.entry
+        };
         if cfg.linux_stack {
             cpu.set_x(2, loaded.initial_sp); // sp = x2
         }
@@ -627,6 +588,19 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
             RunMode::Userspace => None,
         };
 
+        // M25.1: configure the handler's brk/mmap region for EVERY
+        // construction path (not just the LinuxLike-default `instantiate`).
+        // Without this a custom handler saw `mmap_top = 0` and returned
+        // `-4096` from guest `mmap` — which glibc-static uses as a valid
+        // pointer, faulting early in startup.
+        let mut syscalls = syscalls;
+        syscalls.configure_layout(
+            layout.program_break,
+            layout.brk_max,
+            layout.mmap_floor,
+            layout.mmap_top,
+        );
+
         Ok(Self {
             cpu,
             mem,
@@ -637,14 +611,17 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
             cfg,
             limit_state: LimitState::new(),
             predecoded: module.predecoded.clone(),
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
             jit_cache: module.jit_cache.clone(),
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
             jit_local: std::collections::HashMap::new(),
+            #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+            aot_image: module.aot_image.clone(),
         })
     }
 }
 
+#[cfg(feature = "sparse")]
 impl<H: SyscallHandler> Runtime<H, SparsePages> {
     /// Instantiate a runtime backed by [`SparsePages`] — supports `mmap`
     /// at arbitrary high guest addresses. Unlike the `ContigArena`
@@ -656,54 +633,16 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
         syscalls: H,
     ) -> Result<Self, RuntimeError> {
         cfg.manifest.validate(&cfg.caps)?;
+        environment::validate(&cfg)?;
         let mut mem = SparsePages::new();
-        let opts = LoadOptions {
-            page_size: module.page_size,
-            setup_linux_stack: cfg.linux_stack,
-            stack_top: cfg.stack_top,
-            stack_size: cfg.stack_size,
-            argv: cfg.argv.clone(),
-            envp: cfg.envp.clone(),
-            hwcap: cfg.hwcap,
-        };
-        let loaded = load_into(&module.bytes, &mut mem, &opts)?;
-
-        let layout = if cfg.linux_stack {
-            let page = 0x1000u64;
-            let program_break = (loaded.program_break + page - 1) & !(page - 1);
-            let stack_base = cfg.stack_top - cfg.stack_size;
-            let free = stack_base.saturating_sub(program_break);
-            let brk_extent = (free / 4) & !(page - 1);
-            let brk_max = program_break + brk_extent;
-            let mmap_floor = brk_max;
-            let mmap_top = stack_base & !(page - 1);
-            if program_break < stack_base {
-                let len = (stack_base - program_break) as usize;
-                if len > 0 {
-                    mem.map(program_break, len, Perm::RW).map_err(RuntimeError::Mem)?;
-                }
-            }
-            HeapLayout {
-                program_break,
-                brk_max,
-                mmap_floor,
-                mmap_top,
-                stack_base,
-                stack_top: cfg.stack_top,
-            }
-        } else {
-            HeapLayout {
-                program_break: loaded.program_break,
-                brk_max: loaded.program_break,
-                mmap_floor: 0,
-                mmap_top: 0,
-                stack_base: 0,
-                stack_top: 0,
-            }
-        };
+        let (loaded, layout) = environment::load_memory(module, &cfg, &mut mem)?;
 
         let mut cpu = Cpu64::new();
-        cpu.pc = if module.entry != 0 { module.entry } else { loaded.entry };
+        cpu.pc = if module.entry != 0 {
+            module.entry
+        } else {
+            loaded.entry
+        };
         if cfg.linux_stack {
             cpu.set_x(2, loaded.initial_sp);
         }
@@ -716,8 +655,20 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
             RunMode::Userspace => None,
         };
 
+        let mut syscalls = syscalls;
+        syscalls.configure_layout(
+            layout.program_break,
+            layout.brk_max,
+            layout.mmap_floor,
+            layout.mmap_top,
+        );
+
         Ok(Self {
-            cpu, mem, syscalls, tohost_addr, layout,
+            cpu,
+            mem,
+            syscalls,
+            tohost_addr,
+            layout,
             mediator: Arc::new(CapMediator::new(cfg.caps.clone())),
             cfg,
             limit_state: LimitState::new(),
@@ -729,68 +680,20 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
             // wrong-backend code, but is now shared across SparsePages
             // instances of the same Module instead of being recompiled per
             // instance.
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
             jit_cache: module.jit_cache_sparse.clone(),
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
             jit_local: std::collections::HashMap::new(),
+            #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+            aot_image: None,
         })
-    }
-}
-
-impl Runtime<LinuxLike, SparsePages> {
-    /// SparsePages flavour of [`Runtime::instantiate`] (LinuxLike default).
-    pub fn instantiate_sparse(module: &Module, cfg: RuntimeConfig) -> Result<Self, RuntimeError> {
-        let mut rt = Self::instantiate_sparse_with(module, cfg, LinuxLike::new())?;
-        let l = rt.layout;
-        rt.syscalls.configure(l.program_break, l.brk_max, l.mmap_floor, l.mmap_top);
-        Ok(rt)
-    }
-
-    /// M17.3: spawn a fresh Runtime from `template`, sharing its memory
-    /// image **copy-on-write**. No page bytes are copied and `load_into`
-    /// does not re-run — the new instance holds the same page buffers
-    /// (via [`SparsePages::cow_clone`]) and the first write to any
-    /// shared page copies just that 4 KiB page.
-    ///
-    /// This is the many-instance path: instantiate one template (or run
-    /// it to a warmed-up state first), then `instantiate_sparse_from`
-    /// per plugin invocation. N instances of the same image cost ~one
-    /// image of host RAM until they diverge.
-    ///
-    /// CPU state, heap layout, and `LinuxLike` handler state (brk /
-    /// mmap cursor / fd table modulo `dyn` vfs — see
-    /// [`LinuxLikeSnapshot`]) are cloned from the template. The
-    /// cumulative [`LimitState`] starts fresh; the JIT caches are the
-    /// Module-shared ones, so spawned instances pay zero cold-start
-    /// compiles for already-hot blocks.
-    ///
-    /// The `module` must be the same Module (or a clone) the template
-    /// was instantiated from — it supplies predecoded code + JIT cache.
-    pub fn instantiate_sparse_from(module: &Module, template: &Self) -> Self {
-        let mut syscalls = LinuxLike::new();
-        syscalls.restore_from(&template.syscalls.snapshot());
-        Self {
-            cpu: template.cpu.clone(),
-            mem: template.mem.cow_clone(),
-            syscalls,
-            tohost_addr: template.tohost_addr,
-            layout: template.layout,
-            mediator: Arc::clone(&template.mediator),
-            cfg: template.cfg.clone(),
-            limit_state: LimitState::new(),
-            predecoded: module.predecoded.clone(),
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-            jit_cache: module.jit_cache_sparse.clone(),
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-            jit_local: std::collections::HashMap::new(),
-        }
     }
 }
 
 impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     /// Host-driven anonymous allocation in guest memory. Forwards to
     /// the syscall handler's [`SyscallHandler::host_alloc`] — for
-    /// [`LinuxLike`] that carves `len` bytes (page-rounded up) of RW
+    /// `LinuxLike` that carves `len` bytes (page-rounded up) of RW
     /// memory from the guest's mmap region. From the guest's view the
     /// buffer was just mmap'd by "someone" and handed to it.
     ///
@@ -845,25 +748,47 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
         &mut self.mem
     }
 
+    /// Cumulative native AOT entries through this module-shared image.
+    ///
+    /// The counter is shared across runtimes instantiated from the same
+    /// module. Zero means no image is installed or no covered PC ran yet.
+    #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+    #[must_use]
+    pub fn aot_entries(&self) -> u64 {
+        self.aot_image.as_ref().map_or(0, |image| image.entries())
+    }
+
+    /// Guest instructions retired in AOT code when `RISKY_AOT_STATS` is
+    /// enabled before installing the module image.
+    #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+    #[must_use]
+    pub fn aot_retired(&self) -> u64 {
+        self.aot_image.as_ref().map_or(0, |image| image.retired())
+    }
+
     /// Read `len` bytes from guest memory at `addr`. Requires `R`
     /// permission on every covered address. Returns a fresh `Vec<u8>`;
     /// for zero-copy reads use [`Runtime::mem`] directly.
     pub fn read_guest(&self, addr: u64, len: usize) -> Result<Vec<u8>, Trap> {
         let mut buf = vec![0u8; len];
-        self.mem.read_bytes(addr, &mut buf).map_err(|_| Trap::LoadFault {
-            pc: self.cpu.pc,
-            addr,
-        })?;
+        self.mem
+            .read_bytes(addr, &mut buf)
+            .map_err(|_| Trap::LoadFault {
+                pc: self.cpu.pc,
+                addr,
+            })?;
         Ok(buf)
     }
 
     /// Write `src` to guest memory starting at `addr`. Requires `W`
     /// permission on every covered address.
     pub fn write_guest(&mut self, addr: u64, src: &[u8]) -> Result<(), Trap> {
-        self.mem.write_bytes(addr, src).map_err(|_| Trap::StoreFault {
-            pc: self.cpu.pc,
-            addr,
-        })
+        self.mem
+            .write_bytes(addr, src)
+            .map_err(|_| Trap::StoreFault {
+                pc: self.cpu.pc,
+                addr,
+            })
     }
 
     /// Mutate the resource [`Limits`] in-place. Embedders use this to
@@ -877,6 +802,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     /// should terminate (`Exit`), else `None` to continue. Routes via
     /// `mtvec` in test mode (matching M-mode hardware) or via the
     /// syscall handler in userspace mode.
+    #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     fn handle_ecall(&mut self, epc: u64, state: &mut LimitState) -> Option<RunOutcome> {
         self.cpu.reservation = None;
         match self.cfg.mode {
@@ -1069,7 +995,13 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                     // RISC-V instructions; count both for instret/limit
                     // accounting so the count matches the reference interp.
                     let n = if slot.length == 8 { 2 } else { 1 };
-                    let r = step_with_instr(&mut self.cpu, &mut self.mem, pc, slot.instr, u64::from(slot.length));
+                    let r = step_with_instr(
+                        &mut self.cpu,
+                        &mut self.mem,
+                        pc,
+                        slot.instr,
+                        u64::from(slot.length),
+                    );
                     (r, n)
                 } else {
                     (step(&mut self.cpu, &mut self.mem), 1)
@@ -1134,9 +1066,9 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                         RunMode::TestRunner { .. } => {
                             // Bare-metal test convention: vector to mtvec
                             // with mepc/mcause/mtval set, like real M-mode.
-                            self.cpu.write_csr(0x341, epc);          // mepc
-                            self.cpu.write_csr(0x342, 11);           // mcause = ECALL from M
-                            self.cpu.write_csr(0x343, 0);            // mtval
+                            self.cpu.write_csr(0x341, epc); // mepc
+                            self.cpu.write_csr(0x342, 11); // mcause = ECALL from M
+                            self.cpu.write_csr(0x343, 0); // mtval
                             let mtvec = self.cpu.read_csr(0x305);
                             // Direct mode: PC = mtvec & ~3. (Vectored mode
                             // would offset by cause * 4 for interrupts.)
@@ -1187,9 +1119,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     /// means the guest `ret`-urned to us — the success case.
     pub(crate) fn call_finish(&self, outcome: RunOutcome) -> CallResult {
         match outcome {
-            RunOutcome::Trapped(Trap::InstructionFault { pc })
-                if pc == CALL_RETURN_SENTINEL =>
-            {
+            RunOutcome::Trapped(Trap::InstructionFault { pc }) if pc == CALL_RETURN_SENTINEL => {
                 CallResult::Returned {
                     a0: self.cpu.x(10),
                     a1: self.cpu.x(11),
@@ -1207,270 +1137,11 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     }
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-impl<H: SyscallHandler> Runtime<H, ContigArena> {
-    /// Run using the baseline JIT, falling back to the reference
-    /// interpreter for unsupported instructions and traps.
-    ///
-    /// The JIT compiles one basic block at a time on demand, caches the
-    /// native code per `start_pc`, and dispatches by looking up `cpu.pc`
-    /// in the cache. Unsupported ops (JALR, ECALL, FP, ...) cause the
-    /// block to exit; the runtime then takes one interpreter step and
-    /// re-enters the JIT lookup loop.
-    ///
-    /// Native-JIT host + ContigArena only. Other backends should use
-    /// [`run_fast`](Self::run_fast) until their backend lands.
-    pub fn run_jit(&mut self) -> RunOutcome {
-        let mut state = self.limit_state.clone();
-        let pre = self.predecoded.clone();
-        loop {
-            if let Some(name) = state.check(&self.cfg.limits) {
-                self.finalize_run_state(&state);
-                self.trace_limit(name);
-                return RunOutcome::LimitReached(name);
-            }
-            if let Some(addr) = self.tohost_addr
-                && let Ok(v) = self.mem.read_u64(addr)
-                && v != 0
-            {
-                self.finalize_run_state(&state);
-                return RunOutcome::TestSignal { raw: v };
-            }
-
-            let pc = self.cpu.pc;
-            let pre_instret = self.cpu.instret;
-            let stop_code = self.dispatch_jit(&pre, pc);
-            let retired_now = self.cpu.instret.wrapping_sub(pre_instret);
-            state.retired = state.retired.wrapping_add(retired_now);
-
-            match stop_code {
-                Some(risky_jit::STOP_NEXT_BLOCK) => {}
-                Some(risky_jit::STOP_FAULT) => {
-                    // A JIT load/store helper set cpu.pending_trap.
-                    // Consume it and surface as a precise trap.
-                    let trap = self
-                        .cpu
-                        .take_pending_trap()
-                        .expect("STOP_FAULT without pending_trap");
-                    self.finalize_run_state(&state);
-                    return RunOutcome::Trapped(trap);
-                }
-                Some(risky_jit::STOP_UNSUPPORTED) | None => {
-                    match step(&mut self.cpu, &mut self.mem) {
-                        StepOutcome::Ok => {
-                            state.retired = state.retired.wrapping_add(1);
-                        }
-                        StepOutcome::Trapped(Trap::EnvCall { pc: epc }) => {
-                            if let Some(out) = self.handle_ecall(epc, &mut state) {
-                                return out;
-                            }
-                        }
-                        StepOutcome::Trapped(t) => {
-                            self.finalize_run_state(&state);
-                            return RunOutcome::Trapped(t);
-                        }
-                    }
-                }
-                Some(_unknown) => {
-                    return RunOutcome::Trapped(Trap::IllegalInstruction { pc, raw: 0 });
-                }
-            }
-        }
-    }
-
-    /// Look up or compile a block for `pc`. Returns the JIT's stop code,
-    /// or `None` if compilation produced no useful block (caller falls
-    /// back to interp). Hot path: read the `fn` pointer directly from
-    /// the per-Runtime mirror (one HashMap lookup, no Arc deref).
-    /// Cold path: shared `jit_cache` (RwLock + compile + Arc insert).
-    fn dispatch_jit(&mut self, pre: &Predecoded, pc: u64) -> Option<u64> {
-        let (fn_ptr, hit) = match self.jit_local.entry(pc) {
-            std::collections::hash_map::Entry::Occupied(e) => (e.into_mut().as_ref()?.fn_ptr, true),
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                let local = self
-                    .jit_cache
-                    .get_or_compile(
-                        pre,
-                        pc,
-                        risky_jit::BackendKind::ContigArena,
-                        self.cfg.tracer.as_deref(),
-                    )
-                    .map(|arc| JitLocalEntry {
-                        fn_ptr: arc.entry,
-                        keepalive: arc,
-                    });
-                (slot.insert(local).as_ref()?.fn_ptr, false)
-            }
-        };
-        if let Some(t) = &self.cfg.tracer {
-            t.on_jit_dispatch(pc, hit);
-        }
-        // Refill the IBC bucket for this `pc` so a subsequent JALR
-        // miss to this same target finds the entry inline. The hash
-        // is identical to what the JIT emits: `pc & (IBC_SIZE - 1)`.
-        let bucket = (pc as usize) & (risky_core::cpu::IBC_SIZE - 1);
-        self.cpu.ibc[bucket] = risky_core::cpu::IbcEntry {
-            target_pc: pc,
-            entry: fn_ptr as u64,
-        };
-        // Reset the block-linking budget so the linked-block chain
-        // can run up to JIT_LINK_BUDGET tail-calls before falling
-        // back to the runtime for limit/tohost/cancellation checks.
-        self.cpu.jit_link_budget = risky_core::JIT_LINK_BUDGET;
-        // SAFETY: `fn_ptr` is held alive by the keepalive `Arc` in
-        // `self.jit_local`. The compiled code was emitted with the
-        // `ContigArena` backend, matching `Self`'s `M`. Both
-        // pointers are exclusive via `&mut self`.
-        let cpu_ptr = &raw mut self.cpu;
-        let mem_ptr = &raw mut self.mem;
-        let f: extern "C" fn(*mut Cpu64, *mut ContigArena) -> u64 =
-            unsafe { std::mem::transmute::<usize, _>(fn_ptr) };
-        Some(f(cpu_ptr, mem_ptr))
-    }
-}
-
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-impl<H: SyscallHandler> Runtime<H, SparsePages> {
-    /// M10.6: SparsePages-backed JIT. Uses a private (per-Runtime)
-    /// JIT cache compiled with `BackendKind::SparsePages`. Memory
-    /// ops route through helpers — no inline fast path until M10.6b.
-    ///
-    /// Falls back to the interpreter on unsupported instructions
-    /// (same shape as the `ContigArena` flavor).
-    pub fn run_jit(&mut self) -> RunOutcome {
-        let mut state = self.limit_state.clone();
-        let pre = self.predecoded.clone();
-        loop {
-            if let Some(name) = state.check(&self.cfg.limits) {
-                self.finalize_run_state(&state);
-                self.trace_limit(name);
-                return RunOutcome::LimitReached(name);
-            }
-            if let Some(addr) = self.tohost_addr
-                && let Ok(v) = self.mem.read_u64(addr)
-                && v != 0
-            {
-                self.finalize_run_state(&state);
-                return RunOutcome::TestSignal { raw: v };
-            }
-
-            let pc = self.cpu.pc;
-            let pre_instret = self.cpu.instret;
-            let stop_code = self.dispatch_jit_sparse(&pre, pc);
-            let retired_now = self.cpu.instret.wrapping_sub(pre_instret);
-            state.retired = state.retired.wrapping_add(retired_now);
-
-            match stop_code {
-                Some(risky_jit::STOP_NEXT_BLOCK) => {}
-                Some(risky_jit::STOP_FAULT) => {
-                    let trap = self
-                        .cpu
-                        .take_pending_trap()
-                        .expect("STOP_FAULT without pending_trap");
-                    self.finalize_run_state(&state);
-                    return RunOutcome::Trapped(trap);
-                }
-                Some(risky_jit::STOP_UNSUPPORTED) | None => {
-                    match step(&mut self.cpu, &mut self.mem) {
-                        StepOutcome::Ok => {
-                            state.retired = state.retired.wrapping_add(1);
-                        }
-                        StepOutcome::Trapped(Trap::EnvCall { pc: epc }) => {
-                            if let Some(out) = self.handle_ecall(epc, &mut state) {
-                                return out;
-                            }
-                        }
-                        StepOutcome::Trapped(t) => {
-                            self.finalize_run_state(&state);
-                            return RunOutcome::Trapped(t);
-                        }
-                    }
-                }
-                Some(_unknown) => {
-                    return RunOutcome::Trapped(Trap::IllegalInstruction { pc, raw: 0 });
-                }
-            }
-        }
-    }
-
-    fn dispatch_jit_sparse(&mut self, pre: &Predecoded, pc: u64) -> Option<u64> {
-        let (fn_ptr, hit) = match self.jit_local.entry(pc) {
-            std::collections::hash_map::Entry::Occupied(e) => (e.into_mut().as_ref()?.fn_ptr, true),
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                let local = self
-                    .jit_cache
-                    .get_or_compile(
-                        pre,
-                        pc,
-                        risky_jit::BackendKind::SparsePages,
-                        self.cfg.tracer.as_deref(),
-                    )
-                    .map(|arc| JitLocalEntry {
-                        fn_ptr: arc.entry,
-                        keepalive: arc,
-                    });
-                (slot.insert(local).as_ref()?.fn_ptr, false)
-            }
-        };
-        if let Some(t) = &self.cfg.tracer {
-            t.on_jit_dispatch(pc, hit);
-        }
-        let bucket = (pc as usize) & (risky_core::cpu::IBC_SIZE - 1);
-        self.cpu.ibc[bucket] = risky_core::cpu::IbcEntry {
-            target_pc: pc,
-            entry: fn_ptr as u64,
-        };
-        self.cpu.jit_link_budget = risky_core::JIT_LINK_BUDGET;
-        // SAFETY: `fn_ptr` was emitted by compile_block_for(.., SparsePages);
-        // calling it with a `*mut SparsePages` matches the embedded
-        // helper-address table. Kept alive by the `Arc` in `jit_local`.
-        let cpu_ptr = &raw mut self.cpu;
-        let mem_ptr = &raw mut self.mem;
-        let f: extern "C" fn(*mut Cpu64, *mut SparsePages) -> u64 =
-            unsafe { std::mem::transmute::<usize, _>(fn_ptr) };
-        Some(f(cpu_ptr, mem_ptr))
-    }
-}
-
-/// Memory backends that expose a JIT entry point. Implemented for the
-/// concrete backends on native-JIT hosts so the engine-dispatching
-/// [`Runtime::run_engine`] / [`Runtime::call`] can stay generic over
-/// the backend while still reaching the backend-specific `run_jit`.
-///
-/// Sealed in practice: the only implementors are [`ContigArena`] and
-/// [`SparsePages`], both defined in this crate's dependency graph.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-pub trait JitBackend: LoaderMemory + Sized {
-    #[doc(hidden)]
-    fn run_jit_for<H: SyscallHandler>(rt: &mut Runtime<H, Self>) -> RunOutcome;
-}
-
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-impl JitBackend for ContigArena {
-    fn run_jit_for<H: SyscallHandler>(rt: &mut Runtime<H, Self>) -> RunOutcome {
-        rt.run_jit()
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-impl JitBackend for SparsePages {
-    fn run_jit_for<H: SyscallHandler>(rt: &mut Runtime<H, Self>) -> RunOutcome {
-        rt.run_jit()
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-impl JitBackend for SparsePages {
-    fn run_jit_for<H: SyscallHandler>(rt: &mut Runtime<H, Self>) -> RunOutcome {
-        rt.run_jit()
-    }
-}
-
 // Engine-selectable run + call. On native-JIT hosts the backend must
 // implement `JitBackend` so `Engine::Jit` can reach the backend's JIT
 // path or an intentional temporary fallback. The two impls are mutually
 // exclusive by `cfg`, so there is no overlap.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 impl<H: SyscallHandler, M: JitBackend> Runtime<H, M> {
     /// Run using the engine selected by [`RuntimeConfig::engine`].
     ///
@@ -1507,7 +1178,7 @@ impl<H: SyscallHandler, M: JitBackend> Runtime<H, M> {
     }
 }
 
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[cfg(not(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64"))))]
 impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     /// Run using the engine selected by [`RuntimeConfig::engine`].
     /// `Engine::Jit` falls back to the fast interpreter on targets
@@ -1532,106 +1203,6 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
         let outcome = self.run_engine();
         Ok(self.call_finish(outcome))
     }
-}
-
-impl Runtime<LinuxLike> {
-    /// Start a fluent [`RuntimeBuilder`]. The recommended entry point
-    /// for constructing a Runtime.
-    #[must_use]
-    pub fn builder() -> RuntimeBuilder {
-        RuntimeBuilder::new()
-    }
-
-    /// Default instantiation with the LinuxLike handler.
-    pub fn instantiate(module: &Module, cfg: RuntimeConfig) -> Result<Self, RuntimeError> {
-        let mut rt = Self::instantiate_with(module, cfg, LinuxLike::new())?;
-        let l = rt.layout;
-        rt.syscalls.configure(l.program_break, l.brk_max, l.mmap_floor, l.mmap_top);
-        Ok(rt)
-    }
-
-    /// Instantiate a fresh Runtime starting at a previously captured
-    /// snapshot. The Module supplies the predecoded code + ELF bytes
-    /// (shared via Arc); the snapshot supplies CPU + memory + handler
-    /// state.
-    ///
-    /// Faster than `instantiate(); reset()` because the arena is sized
-    /// to match the snapshot up-front and skips the ELF re-load pass.
-    pub fn instantiate_from(module: &Module, snapshot: &Snapshot) -> Result<Self, RuntimeError> {
-        // Direct construct-from-snapshot — avoids a wasted 64 MiB zero-fill
-        // when the default `ContigArena::new` allocates only to be
-        // overwritten by `restore_from`.
-        let mem = ContigArena::from_snapshot(&snapshot.arena);
-        let mut syscalls = LinuxLike::new();
-        syscalls.restore_from(&snapshot.syscalls);
-        let cfg = RuntimeConfig {
-            mem_base: snapshot.arena.base,
-            mem_size: snapshot.arena.bytes.len(),
-            ..RuntimeConfig::default()
-        };
-        Ok(Self {
-            cpu: snapshot.cpu.clone(),
-            mem,
-            syscalls,
-            tohost_addr: snapshot.tohost_addr,
-            layout: snapshot.layout,
-            mediator: Arc::new(CapMediator::new(cfg.caps.clone())),
-            cfg,
-            limit_state: LimitState::new(),
-            predecoded: module.predecoded.clone(),
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-            jit_cache: module.jit_cache.clone(),
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-            jit_local: std::collections::HashMap::new(),
-        })
-    }
-
-    /// Capture a snapshot of the runtime: CPU state + arena bytes +
-    /// LinuxLike handler state. The `Module` (predecoded code + ELF
-    /// bytes) is shared via Arc and is not part of the snapshot.
-    ///
-    /// The `vfs` field of the syscall handler is **not** captured (it's
-    /// a `dyn Trait`); see [`LinuxLikeSnapshot`].
-    pub fn snapshot(&self) -> Snapshot {
-        Snapshot {
-            cpu: self.cpu.clone(),
-            arena: self.mem.snapshot(),
-            syscalls: self.syscalls.snapshot(),
-            tohost_addr: self.tohost_addr,
-            layout: self.layout,
-        }
-    }
-
-    /// Restore from a snapshot taken from a Runtime of the same Module +
-    /// arena geometry. Returns `Err` if the arena base/size don't match.
-    /// Also clears the cumulative [`LimitState`] — a reset starts a
-    /// fresh budget.
-    pub fn reset(&mut self, snap: &Snapshot) -> Result<(), RuntimeError> {
-        self.mem.restore_from(&snap.arena).map_err(RuntimeError::Mem)?;
-        self.cpu = snap.cpu.clone();
-        self.tohost_addr = snap.tohost_addr;
-        self.layout = snap.layout;
-        self.syscalls.restore_from(&snap.syscalls);
-        self.limit_state = LimitState::new();
-        Ok(())
-    }
-}
-
-/// Captured Runtime state suitable for restore. Created via
-/// [`Runtime::snapshot`], replayed via [`Runtime::reset`] or
-/// [`Runtime::instantiate_from`].
-#[derive(Clone, Debug)]
-pub struct Snapshot {
-    /// CPU state at the snapshot point.
-    pub cpu: Cpu64,
-    /// Memory contents.
-    pub arena: ArenaSnapshot,
-    /// `LinuxLike` handler state (program break, mmap pointer, fd table).
-    pub syscalls: LinuxLikeSnapshot,
-    /// Configured `tohost` poll address, if any.
-    pub tohost_addr: Option<u64>,
-    /// Resolved heap layout.
-    pub layout: HeapLayout,
 }
 
 /// Where to enter when calling a guest function via [`Runtime::call`].
@@ -1694,3 +1265,28 @@ impl From<ExitReason> for RunOutcome {
         }
     }
 }
+
+#[cfg(not(feature = "linux"))]
+impl Runtime<DefaultHandler> {
+    /// Construct an interpreter instance with a deny-all host handler.
+    pub fn instantiate(module: &Module, cfg: RuntimeConfig) -> Result<Self, RuntimeError> {
+        Self::instantiate_with(module, cfg, DefaultHandler::default())
+    }
+
+    /// Start a builder with no implicit Linux environment.
+    #[must_use]
+    pub fn builder() -> RuntimeBuilder {
+        RuntimeBuilder::new()
+    }
+}
+
+mod environment;
+pub use environment::HeapLayout;
+#[cfg(feature = "linux")]
+mod linux;
+#[cfg(feature = "snapshot")]
+pub use linux::Snapshot;
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+mod accelerated;
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub use accelerated::JitBackend;

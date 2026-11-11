@@ -1,0 +1,73 @@
+executable_bytes=4367019
+function_symbols=8251
+unique_functions=7469
+function_bytes=2598602
+function_byte_coverage=59.51%
+decoded_functions=7469
+supported_functions=7062
+function_coverage=94.55%
+instructions=905511
+supported_instructions=899512
+instruction_coverage=99.34%
+conditional_branches=114749
+direct_jumps=101866
+indirect_jumps=13196
+environment_exits=357
+unsupported:
+  Fld occurrences=2290 functions=175
+  Fsd occurrences=488 functions=110
+  FmvDX occurrences=303 functions=72
+  FmulD occurrences=292 functions=66
+  AmoSwapW occurrences=235 functions=138
+  FaddD occurrences=232 functions=59
+  LrW occurrences=232 functions=145
+  ScW occurrences=232 functions=145
+  FsgnjD occurrences=205 functions=61
+  FeqD occurrences=181 functions=73
+  FsubD occurrences=156 functions=36
+  FmaddD occurrences=149 functions=6
+  FltD occurrences=136 functions=43
+  FleD occurrences=80 functions=37
+  Csrrs occurrences=72 functions=41
+  FmvXD occurrences=63 functions=16
+  FsgnjxD occurrences=62 functions=33
+  FdivD occurrences=54 functions=22
+  FcvtDL occurrences=53 functions=27
+  Csrrw occurrences=49 functions=26
+  FsgnjnD occurrences=45 functions=27
+  Flw occurrences=42 functions=13
+  FcvtDW occurrences=40 functions=12
+  AmoAddW occurrences=34 functions=22
+  FcvtWD occurrences=26 functions=5
+  LrD occurrences=25 functions=19
+  ScD occurrences=25 functions=19
+  FnmsubD occurrences=21 functions=3
+  FcvtDWu occurrences=20 functions=6
+  AmoOrW occurrences=18 functions=13
+  FcvtLD occurrences=15 functions=13
+  AmoAddD occurrences=13 functions=11
+  FcvtDLu occurrences=12 functions=9
+  FcvtDS occurrences=12 functions=8
+  FmulS occurrences=10 functions=2
+  AmoAndW occurrences=9 functions=7
+  FcvtWuD occurrences=7 functions=5
+  FsgnjS occurrences=7 functions=3
+  FmsubD occurrences=6 functions=3
+  FsqrtD occurrences=6 functions=1
+  Fsw occurrences=6 functions=5
+  AmoSwapD occurrences=4 functions=4
+  FcvtSD occurrences=4 functions=4
+  FcvtSLu occurrences=4 functions=2
+  FmvWX occurrences=4 functions=3
+  FcvtLuD occurrences=3 functions=3
+  AmoMaxuD occurrences=2 functions=2
+  AmoXorD occurrences=2 functions=2
+  Csrrsi occurrences=2 functions=2
+  FdivS occurrences=2 functions=2
+  FltS occurrences=2 functions=2
+  FmvXW occurrences=2 functions=2
+  AmoMaxuW occurrences=1 functions=1
+  FaddS occurrences=1 functions=1
+  FeqS occurrences=1 functions=1
+  FsgnjnS occurrences=1 functions=1
+  FsgnjxS occurrences=1 functions=1

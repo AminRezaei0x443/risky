@@ -11,8 +11,10 @@
 //!   as a tested-in-isolation backend.
 
 pub mod arena;
+#[cfg(feature = "sparse")]
 pub mod sparse;
 
 pub use arena::{ArenaSnapshot, ContigArena};
-pub use sparse::SparsePages;
 pub use risky_core::{GuestMemory, MemFault, Perm};
+#[cfg(feature = "sparse")]
+pub use sparse::SparsePages;

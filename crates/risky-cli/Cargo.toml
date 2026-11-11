@@ -19,4 +19,8 @@ risky-core.workspace = true
 risky-memory.workspace = true
 risky-elf.workspace = true
 risky-syscall.workspace = true
-risky-runtime.workspace = true
+risky-runtime = { workspace = true, features = ["linux", "audit", "image-cache"] }
+
+[features]
+default = []
+jit = ["risky-runtime/jit"]

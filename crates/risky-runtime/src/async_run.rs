@@ -29,12 +29,12 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+use crate::Module;
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 use crate::runtime::JitBackend;
 use crate::runtime::{CallError, CallResult, CallTarget, RunOutcome, Runtime};
-use crate::Module;
 use risky_core::LoaderMemory;
-use risky_syscall::SyscallHandler;
+use risky_core::host::SyscallHandler;
 
 /// Result of one [`Runtime::run_slice`] invocation.
 #[derive(Debug, Clone)]
@@ -48,7 +48,7 @@ pub enum Slice {
     Done(RunOutcome),
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 impl<H: SyscallHandler, M: JitBackend> Runtime<H, M> {
     /// Cooperative slicing: run for up to `budget` retired
     /// instructions, then return. State persists for the next call.
@@ -88,7 +88,7 @@ impl<H: SyscallHandler, M: JitBackend> Runtime<H, M> {
     }
 }
 
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[cfg(not(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64"))))]
 impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     /// Cooperative slicing: run for up to `budget` retired
     /// instructions, then return. State persists for the next call.
@@ -137,7 +137,11 @@ where
     // budget."  `0` means "unlimited" in `Limits`.
     let cumulative_now = rt.limit_state().retired;
     let slice_cap = cumulative_now.saturating_add(budget);
-    let effective = if saved == 0 { slice_cap } else { saved.min(slice_cap) };
+    let effective = if saved == 0 {
+        slice_cap
+    } else {
+        saved.min(slice_cap)
+    };
     rt.cfg.limits.instruction_limit = effective;
     let outcome = run(rt);
     rt.cfg.limits.instruction_limit = saved;

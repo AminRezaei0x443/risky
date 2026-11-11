@@ -8,6 +8,7 @@ extern crate alloc;
 
 pub mod cpu;
 pub mod decode;
+pub mod host;
 pub mod interp;
 pub mod mem;
 pub mod predecode;
@@ -26,7 +27,7 @@ pub use cpu::{Cpu64, Reservation};
 pub const JIT_LINK_BUDGET: i64 = 4096;
 pub use decode::{Instr, decode};
 pub use interp::{StepOutcome, step, step_fast, step_with_instr};
-pub use predecode::{Predecoded, PredecodedRegion, Slot};
 pub use mem::{GuestMemory, LoaderMemory, MemFault, Perm};
+pub use predecode::{Predecoded, PredecodedRegion, Slot};
 pub use trap::{ExitReason, Trap};
 pub use xlen::{Xlen, Xlen64};

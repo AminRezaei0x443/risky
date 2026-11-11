@@ -39,12 +39,12 @@
 //! handlers that want buffer support implement `host_alloc` /
 //! `host_free` themselves.
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+use crate::Module;
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 use crate::runtime::JitBackend;
 use crate::runtime::{CallError, CallResult, CallTarget, Runtime};
-use crate::Module;
+use risky_core::host::{AllocError, SyscallHandler};
 use risky_core::{LoaderMemory, Trap};
-use risky_syscall::{AllocError, SyscallHandler};
 
 /// Outcome of [`Runtime::typed_call`] / a
 /// [`declare_calls!`](crate::declare_calls)-generated wrapper.
@@ -136,13 +136,23 @@ impl_host_int_unsigned!(u8, u16, u32, u64, usize);
 impl_host_int_signed!(i8, i16, i32, i64, isize);
 
 impl HostInt for bool {
-    #[inline] fn into_arg(self) -> u64 { u64::from(self) }
-    #[inline] fn from_ret(v: u64) -> Self { v != 0 }
+    #[inline]
+    fn into_arg(self) -> u64 {
+        u64::from(self)
+    }
+    #[inline]
+    fn from_ret(v: u64) -> Self {
+        v != 0
+    }
 }
 
 impl HostInt for () {
-    #[inline] fn into_arg(self) -> u64 { 0 }
-    #[inline] fn from_ret(_: u64) -> Self {}
+    #[inline]
+    fn into_arg(self) -> u64 {
+        0
+    }
+    #[inline]
+    fn from_ret(_: u64) -> Self {}
 }
 
 /// Mutable scratch space that arg-staging code writes into. Holds the
@@ -157,7 +167,12 @@ pub struct StagedArgs {
 
 impl StagedArgs {
     fn new() -> Self {
-        Self { slots: [0; 8], slots_len: 0, allocs: [(0, 0); 8], allocs_len: 0 }
+        Self {
+            slots: [0; 8],
+            slots_len: 0,
+            allocs: [(0, 0); 8],
+            allocs_len: 0,
+        }
     }
 
     /// View the populated register slots as a slice (a0..a_N).
@@ -170,7 +185,9 @@ impl StagedArgs {
     #[inline]
     fn push_int(&mut self, v: u64) -> Result<(), TypedCallError> {
         if self.slots_len >= 8 {
-            return Err(TypedCallError::TooManyArgs { requested: self.slots_len + 1 });
+            return Err(TypedCallError::TooManyArgs {
+                requested: self.slots_len + 1,
+            });
         }
         self.slots[self.slots_len] = v;
         self.slots_len += 1;
@@ -181,7 +198,9 @@ impl StagedArgs {
     #[inline]
     fn push_buf(&mut self, addr: u64, len: u64) -> Result<(), TypedCallError> {
         if self.slots_len + 2 > 8 {
-            return Err(TypedCallError::TooManyArgs { requested: self.slots_len + 2 });
+            return Err(TypedCallError::TooManyArgs {
+                requested: self.slots_len + 2,
+            });
         }
         self.slots[self.slots_len] = addr;
         self.slots[self.slots_len + 1] = len;
@@ -246,7 +265,8 @@ impl HostArg for &[u8] {
     ) -> Result<(), TypedCallError> {
         let len = self.len() as u64;
         let addr = rt.host_alloc(len).map_err(TypedCallError::HostAlloc)?;
-        rt.write_guest(addr, self).map_err(TypedCallError::GuestMem)?;
+        rt.write_guest(addr, self)
+            .map_err(TypedCallError::GuestMem)?;
         staged.push_buf(addr, len)
     }
 }
@@ -324,7 +344,7 @@ fn map_result<R: HostInt>(r: CallResult) -> TypedCallResult<R> {
     }
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 impl<H: SyscallHandler, M: JitBackend> Runtime<H, M> {
     /// Call a guest function by symbol with typed arguments and a typed
     /// return. Slice / string args are auto-marshalled into guest
@@ -358,7 +378,7 @@ impl<H: SyscallHandler, M: JitBackend> Runtime<H, M> {
     }
 }
 
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[cfg(not(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64"))))]
 impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     /// Call a guest function by symbol with typed arguments and a typed
     /// return. See the native-JIT impl for full semantics.

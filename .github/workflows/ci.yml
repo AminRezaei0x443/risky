@@ -3,15 +3,34 @@ name: CI
 on:
   pull_request:
   push:
-    branches:
-      - main
+    branches: [main, rc-0.8-rehaul]
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  m11-native:
-    name: M11 native JIT (${{ matrix.name }})
+  minimal:
+    name: Minimal interpreter and feature boundaries
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: bash scripts/check-minimal.sh
+      - name: Check optional features independently
+        run: |
+          for profile in linux jit sparse typed audit snapshot image-cache experimental-async; do
+            cargo check --locked -p risky-runtime --no-default-features --features "$profile"
+          done
+      - name: Linux interpreter tests
+        run: cargo test --locked -p risky-runtime --no-default-features --features linux,sparse,snapshot,audit,typed,image-cache
+      - name: Minimal documentation
+        env:
+          RUSTDOCFLAGS: -Dwarnings
+        run: cargo doc --locked -p risky-runtime --no-default-features --no-deps
+
+  native:
+    name: Baseline JIT (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -23,15 +42,10 @@ jobs:
             runner: ubuntu-24.04-arm
           - name: macos-aarch64
             runner: macos-15
-
     steps:
       - uses: actions/checkout@v4
-
       - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-
+        run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: Cargo cache
         uses: actions/cache@v4
         with:
@@ -39,25 +53,39 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-cargo-
-
-      - name: JIT crate tests
-        run: cargo test -p risky-jit
-
-      - name: Runtime focused native-JIT tests
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('Cargo.lock') }}
+      - name: Workspace and supported runtime tests
         run: >
-          cargo test -p risky-runtime
-          --test jit_e2e
-          --test differential
-          --test sparse_runtime
-          --test tracer
-          --test call_api
-          --test ondisk_cache
-
-      - name: Runtime integration test compile
-        run: cargo test -p risky-runtime --tests --no-run
-
+          cargo test --locked --workspace
+          --features risky-runtime/linux,risky-runtime/jit,risky-runtime/sparse,risky-runtime/snapshot,risky-runtime/audit,risky-runtime/typed,risky-runtime/image-cache,risky-runtime/experimental-async
       - name: Benchmark compile smoke
-        run: cargo bench -p risky-runtime --bench elfs --no-run
+        run: cargo bench --locked -p risky-runtime --features linux,jit,sparse,typed,image-cache,snapshot --bench elfs --no-run
+
+  cpython:
+    name: Real CPython guest (interpreter and JIT)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust and cross compiler
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          sudo apt-get update
+          sudo apt-get install -y gcc-riscv64-linux-gnu python3.12 make curl xz-utils file
+      - name: Build guest
+        run: bash elfs/cpython/build.sh
+      - name: Execute guest with both profiles
+        env:
+          RISKY_REQUIRE_GUESTS: "1"
+        run: |
+          cargo test --locked -p risky-runtime --release --no-default-features --features linux --test cpython_m25 -- --test-threads=1
+          cargo test --locked -p risky-runtime --release --no-default-features --features linux,jit --test cpython_m25 -- --test-threads=1
+
+  experimental-compile:
+    name: Experimental APIs compile (not release qualification)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --locked --workspace --all-features --no-run

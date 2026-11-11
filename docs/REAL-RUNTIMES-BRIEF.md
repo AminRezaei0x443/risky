@@ -63,6 +63,28 @@ runs but pays 7¼ minutes of blocking host GCC per new binary
 (measured) and aborts on the allocation-heavy workloads; ckb-vm can't
 load these binaries at all.
 
+## Real CPython hybrid AOT (added 2026-07-25)
+
+M27 now compiles the real static RV64GC CPython 3.12.3 binary into a
+module-keyed Cranelift AOT image, with baseline-JIT fallback for unsupported
+or unprofitable functions. The practical min-256 image contains 566 large
+functions / 106,916 entry PCs and improves all five measured CPython
+workloads after module load:
+
+| CPython workload | linked JIT | hybrid AOT | speedup |
+|---|---:|---:|---:|
+| startup | 795.3 ms | **551.4 ms** | **1.44x** |
+| `fib(28)` | 1,752.8 | **1,493.3** | **1.17x** |
+| `sum(range(2M))` | 1,428.7 | **1,225.3** | **1.17x** |
+| `sorted(100k)` | 1,321.7 | **1,067.2** | **1.24x** |
+| string/hash | 2,380.1 | **2,035.0** | **1.17x** |
+
+The 147 MiB artifact takes ~1.01s to validate/install, so it is a warmed
+shared-Module optimization (3–5-run break-even), not a one-shot cold-start
+win. Exact output and guest instruction counts match the baseline. Full
+architecture, security boundary, failures, and raw data:
+`docs/bench/m27-cpython-hybrid-aot.md`.
+
 ## CLI for reproduction
 
 ```

@@ -21,7 +21,7 @@
 //! - **PolkaVM** — uses its own bytecode/ABI; can't run our Linux
 //!   userspace ELFs unmodified.
 //!
-//! Run: `cargo bench -p risky-runtime --bench compare`.
+//! Run: `cargo bench --manifest-path lab/runtime-comparisons/Cargo.toml --bench compare`.
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use risky_runtime::{Module, ModuleConfig, Runtime, RuntimeConfig};
@@ -53,7 +53,9 @@ fn measure_risky_instret(module: &Module) -> u64 {
 /// One benchmark group per fixture; one bench per engine. Throughput
 /// is the (risky-measured) retired instruction count for the program.
 fn bench_fixture(c: &mut Criterion, name: &str) {
-    let Some(bytes) = load_bytes(name) else { return };
+    let Some(bytes) = load_bytes(name) else {
+        return;
+    };
     let module = Module::from_elf(bytes.clone(), &ModuleConfig::new()).expect("parse");
     let instret = measure_risky_instret(&module);
 
@@ -62,7 +64,8 @@ fn bench_fixture(c: &mut Criterion, name: &str) {
 
     g.bench_function("risky/fast", |b| {
         b.iter(|| {
-            let mut rt = Runtime::instantiate(black_box(&module), RuntimeConfig::default()).unwrap();
+            let mut rt =
+                Runtime::instantiate(black_box(&module), RuntimeConfig::default()).unwrap();
             rt.syscalls.passthrough_io = false;
             black_box(rt.run_fast());
         });
@@ -71,7 +74,8 @@ fn bench_fixture(c: &mut Criterion, name: &str) {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     g.bench_function("risky/jit", |b| {
         b.iter(|| {
-            let mut rt = Runtime::instantiate(black_box(&module), RuntimeConfig::default()).unwrap();
+            let mut rt =
+                Runtime::instantiate(black_box(&module), RuntimeConfig::default()).unwrap();
             rt.syscalls.passthrough_io = false;
             black_box(rt.run_jit());
         });
@@ -149,11 +153,8 @@ fn ckb_run_asm(elf: &[u8]) -> i32 {
         },
     };
 
-    let core = <Box<AsmCoreMachine> as SupportMachine>::new(
-        ISA_IMC | ISA_A | ISA_B,
-        VERSION2,
-        u64::MAX,
-    );
+    let core =
+        <Box<AsmCoreMachine> as SupportMachine>::new(ISA_IMC | ISA_A | ISA_B, VERSION2, u64::MAX);
     let machine = ckb_vm::DefaultMachineBuilder::new(core).build();
     let mut asm = AsmMachine::new(machine);
     let bytes = ckb_vm::Bytes::copy_from_slice(elf);
@@ -166,13 +167,27 @@ fn ckb_run_asm(elf: &[u8]) -> i32 {
 
 // ---- Bench registrations -------------------------------------------
 
-fn bench_loop_int(c: &mut Criterion) { bench_fixture(c, "loop_int") }
-fn bench_loop_branch(c: &mut Criterion) { bench_fixture(c, "loop_branch") }
-fn bench_memcpy(c: &mut Criterion) { bench_fixture(c, "memcpy") }
-fn bench_fib(c: &mut Criterion) { bench_fixture(c, "fib") }
-fn bench_sha256(c: &mut Criterion) { bench_fixture(c, "sha256_1mib") }
-fn bench_base64(c: &mut Criterion) { bench_fixture(c, "base64_decode") }
-fn bench_string_scan(c: &mut Criterion) { bench_fixture(c, "string_scan") }
+fn bench_loop_int(c: &mut Criterion) {
+    bench_fixture(c, "loop_int")
+}
+fn bench_loop_branch(c: &mut Criterion) {
+    bench_fixture(c, "loop_branch")
+}
+fn bench_memcpy(c: &mut Criterion) {
+    bench_fixture(c, "memcpy")
+}
+fn bench_fib(c: &mut Criterion) {
+    bench_fixture(c, "fib")
+}
+fn bench_sha256(c: &mut Criterion) {
+    bench_fixture(c, "sha256_1mib")
+}
+fn bench_base64(c: &mut Criterion) {
+    bench_fixture(c, "base64_decode")
+}
+fn bench_string_scan(c: &mut Criterion) {
+    bench_fixture(c, "string_scan")
+}
 
 criterion_group!(
     benches,

@@ -5,11 +5,13 @@
 //! point and a symbol map (for riscv-tests `tohost`/`fromhost`
 //! detection).
 //!
-//! Linux-style argv/envp/auxv stack setup lands in M1 with full musl
-//! compatibility; M0 ships a minimal placeholder.
+//! Enable `linux` for Linux-style argv/envp/auxv stack setup.
+//! The default loader maps guest segments without a Linux process environment.
 
-mod parse;
+#[cfg(feature = "linux")]
+mod linux;
 mod load;
+mod parse;
 
 pub use load::{HWCAP_IMAC, HWCAP_IMAFDC, LoadError, LoadOptions, LoadedImage, load_into};
-pub use parse::{Elf64, ElfError};
+pub use parse::{Elf64, ElfError, ElfSymbol};

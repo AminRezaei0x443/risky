@@ -4,7 +4,7 @@
 //! chosen engine and prints one machine-readable result line:
 //!
 //! ```console
-//! $ cargo run --release -p risky-runtime --example runtime_showdown -- \
+//! $ cargo run --release --manifest-path lab/runtime-comparisons/Cargo.toml --example runtime_showdown -- \
 //!       risky-jit elfs/runtimes/micropython 268435456 -c "print(6*7)"
 //! RESULT engine=risky-jit wall_ms=1.98 instr=74013 exit=ok out="42"
 //! ```
@@ -22,9 +22,11 @@
 //! excluded); guest stdout is captured (risky) or passed through
 //! (libriscv) — workloads should print a short check line.
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
-use risky_runtime::{Caps, Engine, Module, ModuleConfig, RunOutcome, Runtime, RuntimeConfig};
+use risky_runtime::{
+    Caps, Engine, JitEdgeProfiler, Module, ModuleConfig, RunOutcome, Runtime, RuntimeConfig,
+};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -70,6 +72,11 @@ fn run_risky(engine: &str, elf: &[u8], prog: &str, mem: usize, guest_args: &[&st
     cfg.argv = std::iter::once(prog.as_bytes().to_vec())
         .chain(guest_args.iter().map(|s| s.as_bytes().to_vec()))
         .collect();
+    let edge_profiler =
+        std::env::var_os("RISKY_JIT_EDGE_PROFILE").map(|_| Arc::new(JitEdgeProfiler::default()));
+    if let Some(profiler) = &edge_profiler {
+        cfg.tracer = Some(profiler.clone());
+    }
     let mut rt = Runtime::instantiate(&module, cfg).expect("instantiate");
     rt.syscalls.passthrough_io = false;
 
@@ -79,12 +86,55 @@ fn run_risky(engine: &str, elf: &[u8], prog: &str, mem: usize, guest_args: &[&st
 
     let out = String::from_utf8_lossy(&rt.syscalls.captured_stdout);
     let out = out.lines().next().unwrap_or("").to_string();
+    let ibc = if std::env::var_os("RISKY_JIT_IBC_STATS").is_some() {
+        format!(
+            " ibc_hits={} ibc_misses={} ibc_budget_exits={}",
+            rt.cpu().jit_ibc_hits,
+            rt.cpu().jit_ibc_misses,
+            rt.cpu().jit_ibc_budget_exits,
+        )
+    } else {
+        String::new()
+    };
+    let edge_profile = edge_profiler.as_ref().map_or_else(String::new, |profiler| {
+        let snapshot = profiler.snapshot();
+        let top = snapshot
+            .iter()
+            .take(5)
+            .map(|edge| format!("{:#x}->{:#x}:{}", edge.from, edge.to, edge.samples))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            " edge_samples={} edge_unique={} edge_top={top}",
+            profiler.total_samples(),
+            snapshot.len()
+        )
+    });
+    #[cfg(feature = "cranelift")]
+    let trace = {
+        let stats = risky_jit::trace::stats();
+        format!(
+            " trace_attempts={} trace_failures={} trace_installed={} trace_entries={} trace_retired={} trace_total_ms={:.1} trace_bg_queued={} trace_bg_ready={} trace_cache_hits={} trace_cache_writes={}",
+            stats.record_attempts,
+            stats.record_failures,
+            stats.installed,
+            stats.entries,
+            stats.retired_in_traces,
+            stats.record_and_compile_ns as f64 / 1e6,
+            stats.background_queued,
+            stats.background_ready,
+            stats.persistent_hits,
+            stats.persistent_writes,
+        )
+    };
+    #[cfg(not(feature = "cranelift"))]
+    let trace = String::new();
     let (status, extra) = match outcome {
         RunOutcome::Exited(0) => ("ok".to_string(), String::new()),
         other => ("fail".to_string(), format!(" outcome={other:?}")),
     };
     println!(
-        "RESULT engine={engine} wall_ms={wall:.1} instr={} exit={status} out=\"{out}\"{extra}",
+        "RESULT engine={engine} wall_ms={wall:.1} instr={} exit={status} out=\"{out}\"{extra}{ibc}{edge_profile}{trace}",
         rt.cpu().instret
     );
 }
@@ -102,11 +152,16 @@ fn run_libriscv(elf: &[u8], prog: &str, mem: usize, guest_args: &[&str]) {
     let mut machine = match Machine::new(elf, options, &registry) {
         Ok(m) => m,
         Err(e) => {
-            println!("RESULT engine=libriscv wall_ms=0 instr=0 exit=fail out=\"\" error=\"new: {e}\"");
+            println!(
+                "RESULT engine=libriscv wall_ms=0 instr=0 exit=fail out=\"\" error=\"new: {e}\""
+            );
             return;
         }
     };
-    eprintln!("[showdown] Machine::new took {:.1} ms", t_new.elapsed().as_secs_f64() * 1e3);
+    eprintln!(
+        "[showdown] Machine::new took {:.1} ms",
+        t_new.elapsed().as_secs_f64() * 1e3
+    );
     // INSTR_LIMIT (env) bounds the run so a hung guest terminates with
     // a readable instruction count instead of spinning forever.
     let limit: u64 = std::env::var("INSTR_LIMIT")
@@ -121,10 +176,14 @@ fn run_libriscv(elf: &[u8], prog: &str, mem: usize, guest_args: &[&str]) {
         Ok(()) => {
             let rv = machine.return_value();
             let status = if rv == 0 { "ok" } else { "fail" };
-            println!("RESULT engine=libriscv wall_ms={wall:.1} instr={instr} exit={status} out=\"(host stdout)\" ret={rv}");
+            println!(
+                "RESULT engine=libriscv wall_ms={wall:.1} instr={instr} exit={status} out=\"(host stdout)\" ret={rv}"
+            );
         }
         Err(e) => {
-            println!("RESULT engine=libriscv wall_ms={wall:.1} instr={instr} exit=fail out=\"\" error=\"run: {e}\"");
+            println!(
+                "RESULT engine=libriscv wall_ms={wall:.1} instr={instr} exit=fail out=\"\" error=\"run: {e}\""
+            );
         }
     }
 }
@@ -148,13 +207,19 @@ fn run_ckb(engine: &str, elf: &[u8], prog: &str, guest_args: &[&str]) {
     match result {
         Ok((wall, Ok(code))) => {
             let status = if code == 0 { "ok" } else { "fail" };
-            println!("RESULT engine={engine} wall_ms={wall:.1} instr=? exit={status} out=\"(host stdout)\" ret={code}");
+            println!(
+                "RESULT engine={engine} wall_ms={wall:.1} instr=? exit={status} out=\"(host stdout)\" ret={code}"
+            );
         }
         Ok((wall, Err(e))) => {
-            println!("RESULT engine={engine} wall_ms={wall:.1} instr=? exit=fail out=\"\" error=\"{e}\"");
+            println!(
+                "RESULT engine={engine} wall_ms={wall:.1} instr=? exit=fail out=\"\" error=\"{e}\""
+            );
         }
         Err(_) => {
-            println!("RESULT engine={engine} wall_ms=0 instr=? exit=fail out=\"\" error=\"panicked\"");
+            println!(
+                "RESULT engine={engine} wall_ms=0 instr=? exit=fail out=\"\" error=\"panicked\""
+            );
         }
     }
 }
@@ -182,7 +247,10 @@ fn ckb_run_interp(elf: &[u8], prog: &str, guest_args: &[String]) -> Result<i32, 
     machine
         .load_program(&bytes, ckb_args(prog, guest_args).into_iter())
         .map_err(|e| format!("load: {e:?}"))?;
-    machine.run().map(i32::from).map_err(|e| format!("run: {e:?}"))
+    machine
+        .run()
+        .map(i32::from)
+        .map_err(|e| format!("run: {e:?}"))
 }
 
 fn ckb_run_asm(elf: &[u8], prog: &str, guest_args: &[String]) -> Result<i32, String> {
@@ -193,7 +261,8 @@ fn ckb_run_asm(elf: &[u8], prog: &str, guest_args: &[String]) -> Result<i32, Str
             asm::{AsmCoreMachine, AsmMachine},
         },
     };
-    let core = <Box<AsmCoreMachine> as SupportMachine>::new(ISA_IMC | ISA_A | ISA_B, VERSION2, u64::MAX);
+    let core =
+        <Box<AsmCoreMachine> as SupportMachine>::new(ISA_IMC | ISA_A | ISA_B, VERSION2, u64::MAX);
     let machine = ckb_vm::DefaultMachineBuilder::new(core).build();
     let mut asm = AsmMachine::new(machine);
     let bytes = ckb_vm::Bytes::copy_from_slice(elf);

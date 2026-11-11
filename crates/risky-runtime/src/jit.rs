@@ -39,8 +39,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 const CACHE_MAGIC: &[u8; 8] = b"RSKJITC1";
-const CACHE_FORMAT_VERSION: u32 = 1;
-const JIT_CACHE_ABI_VERSION: u32 = 1;
+const CACHE_FORMAT_VERSION: u32 = 2;
+const JIT_CACHE_ABI_VERSION: u32 = 2;
 const JIT_CACHE_VERSION: &str = concat!("risky-jit/", env!("CARGO_PKG_VERSION"));
 static CACHE_STORE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -55,6 +55,12 @@ pub(crate) struct JitEntry {
     /// across backends (the 2nd arg is just a pointer), so the
     /// transmute is sound.
     pub(crate) entry: usize,
+    /// Entry used by a compatible native linked edge. For canonical blocks
+    /// this equals `entry`; register-resident x86_64 blocks point past their
+    /// save/load prologue.
+    pub(crate) linked_entry: usize,
+    /// Whether `linked_entry` requires the x86_64 resident-register frame.
+    pub(crate) resident_abi: bool,
     /// Owns the executable mapping; dropping it unmaps. Cached blocks
     /// reloaded from disk may share one mapping, so link-pool patching
     /// uses `code_offset + pool_offset`.
@@ -66,6 +72,8 @@ pub(crate) struct JitEntry {
     /// Linkable pool entries in this block — used at patch time.
     /// Empty for self-loop blocks and Unsupported/Stop tails.
     link_sites: Vec<LinkSite>,
+    /// Persisted relative form of `linked_entry`.
+    linked_entry_offset: Option<usize>,
     /// Normalized machine-code bytes used for OnDisk persistence. Link-pool
     /// entries are zeroed because the trampoline address is process-local.
     code_bytes: Arc<[u8]>,
@@ -83,6 +91,7 @@ pub(crate) struct CachedBlock {
     instr_count: u32,
     code_bytes: Arc<[u8]>,
     link_sites: Vec<LinkSite>,
+    linked_entry_offset: Option<usize>,
 }
 
 /// Versioned persistent native-code cache for one module hash.
@@ -299,7 +308,9 @@ fn install_entry(state: &mut JitState, pc: u64, entry: Option<Arc<JitEntry>>) {
     if let Some(ref e) = entry {
         for ls in &e.link_sites {
             if let Some(Some(target)) = state.blocks.get(&ls.target_pc) {
-                patch_pool(e, ls.pool_offset, target.entry);
+                if let Some(target_entry) = compatible_link_target(e, target) {
+                    patch_pool(e, ls.pool_offset, target_entry);
+                }
             } else {
                 state
                     .pending
@@ -319,7 +330,9 @@ fn install_entry(state: &mut JitState, pc: u64, entry: Option<Arc<JitEntry>>) {
         && let Some(pending) = state.pending.remove(&pc)
     {
         for link in pending {
-            patch_pool(&link.source, link.pool_offset, e.entry);
+            if let Some(target_entry) = compatible_link_target(&link.source, e) {
+                patch_pool(&link.source, link.pool_offset, target_entry);
+            }
         }
     }
     state.blocks.insert(pc, entry);
@@ -335,7 +348,9 @@ fn preload_entries(state: &mut JitState, entries: Vec<(u64, JitEntry)>) {
     for entry in loaded {
         for ls in &entry.link_sites {
             if let Some(Some(target)) = state.blocks.get(&ls.target_pc) {
-                patch_pool(&entry, ls.pool_offset, target.entry);
+                if let Some(target_entry) = compatible_link_target(&entry, target) {
+                    patch_pool(&entry, ls.pool_offset, target_entry);
+                }
             } else {
                 state
                     .pending
@@ -350,6 +365,14 @@ fn preload_entries(state: &mut JitState, entries: Vec<(u64, JitEntry)>) {
     }
 }
 
+fn compatible_link_target(source: &JitEntry, target: &JitEntry) -> Option<usize> {
+    if source.resident_abi {
+        target.resident_abi.then_some(target.linked_entry)
+    } else {
+        Some(target.entry)
+    }
+}
+
 fn snapshot_blocks(state: &JitState) -> Vec<CachedBlock> {
     let mut blocks: Vec<CachedBlock> = state
         .blocks
@@ -361,6 +384,7 @@ fn snapshot_blocks(state: &JitState) -> Vec<CachedBlock> {
                 instr_count: entry.instr_count,
                 code_bytes: Arc::clone(&entry.code_bytes),
                 link_sites: entry.link_sites.clone(),
+                linked_entry_offset: entry.linked_entry_offset,
             })
         })
         .collect();
@@ -394,7 +418,12 @@ fn compile_one(
 
 fn entry_from_compiled_block(block: CompiledBlock) -> Option<JitEntry> {
     let mut exec_bytes = block.bytes.clone();
-    patch_link_pools(&mut exec_bytes, &block.link_sites, jit_exit_addr())?;
+    let unresolved_target = if block.linked_entry_offset.is_some() {
+        0
+    } else {
+        jit_exit_addr()
+    };
+    patch_link_pools(&mut exec_bytes, &block.link_sites, unresolved_target)?;
     let mut code_bytes = block.bytes;
     patch_link_pools(&mut code_bytes, &block.link_sites, 0)?;
     entry_from_parts(
@@ -402,6 +431,7 @@ fn entry_from_compiled_block(block: CompiledBlock) -> Option<JitEntry> {
         block.instr_count,
         code_bytes.into(),
         block.link_sites,
+        block.linked_entry_offset,
         &exec_bytes,
     )
 }
@@ -411,6 +441,7 @@ fn entry_from_parts(
     instr_count: u32,
     code_bytes: Arc<[u8]>,
     link_sites: Vec<LinkSite>,
+    linked_entry_offset: Option<usize>,
     exec_bytes: &[u8],
 ) -> Option<JitEntry> {
     let mut mem = risky_jit::ExecMem::alloc(exec_bytes.len()).ok()?;
@@ -422,13 +453,18 @@ fn entry_from_parts(
     // We store the raw address — the dispatch site transmutes to
     // the backend-specific fn pointer type at call time.
     let entry: extern "C" fn(*mut Cpu64, *mut ContigArena) -> u64 = unsafe { mem.as_fn() };
+    let entry = entry as usize;
+    let linked_entry = entry.checked_add(linked_entry_offset.unwrap_or(0))?;
     let mem = Arc::new(mem);
     Some(JitEntry {
-        entry: entry as usize,
+        entry,
+        linked_entry,
+        resident_abi: linked_entry_offset.is_some(),
         mem,
         code_offset: 0,
         end_pc,
         link_sites,
+        linked_entry_offset,
         code_bytes,
         instr_count,
     })
@@ -443,7 +479,12 @@ fn entries_from_cached_blocks(blocks: Vec<CachedBlock>) -> Vec<(u64, JitEntry)> 
         };
         image.resize(code_offset, 0);
         let mut exec_bytes = block.code_bytes.as_ref().to_vec();
-        if patch_link_pools(&mut exec_bytes, &block.link_sites, jit_exit_addr()).is_none() {
+        let unresolved_target = if block.linked_entry_offset.is_some() {
+            0
+        } else {
+            jit_exit_addr()
+        };
+        if patch_link_pools(&mut exec_bytes, &block.link_sites, unresolved_target).is_none() {
             continue;
         }
         image.extend_from_slice(&exec_bytes);
@@ -465,14 +506,20 @@ fn entries_from_cached_blocks(blocks: Vec<CachedBlock>) -> Vec<(u64, JitEntry)> 
         .into_iter()
         .map(|(block, code_offset)| {
             let entry = unsafe { mem.as_ptr().add(code_offset) } as usize;
+            let linked_entry = entry
+                .checked_add(block.linked_entry_offset.unwrap_or(0))
+                .unwrap_or(entry);
             (
                 block.start_pc,
                 JitEntry {
                     entry,
+                    linked_entry,
+                    resident_abi: block.linked_entry_offset.is_some(),
                     mem: Arc::clone(&mem),
                     code_offset,
                     end_pc: block.end_pc,
                     link_sites: block.link_sites,
+                    linked_entry_offset: block.linked_entry_offset,
                     code_bytes: block.code_bytes,
                     instr_count: block.instr_count,
                 },
@@ -612,6 +659,12 @@ fn encode_cache_file(module_hash: &[u8; 32], blocks: &[CachedBlock]) -> Vec<u8> 
         put_u64(&mut out, block.start_pc);
         put_u64(&mut out, block.end_pc);
         put_u32(&mut out, block.instr_count);
+        put_u64(
+            &mut out,
+            block
+                .linked_entry_offset
+                .map_or(u64::MAX, |offset| offset as u64),
+        );
         put_u32(&mut out, block.code_bytes.len() as u32);
         put_u32(&mut out, block.link_sites.len() as u32);
         out.extend_from_slice(&block.code_bytes);
@@ -652,7 +705,16 @@ fn decode_cache_file(bytes: &[u8], module_hash: &[u8; 32]) -> Option<Vec<CachedB
         let start_pc = cur.u64()?;
         let end_pc = cur.u64()?;
         let instr_count = cur.u32()?;
+        let raw_linked_entry = cur.u64()?;
+        let linked_entry_offset = if raw_linked_entry == u64::MAX {
+            None
+        } else {
+            Some(usize::try_from(raw_linked_entry).ok()?)
+        };
         let code_len = cur.u32()? as usize;
+        if linked_entry_offset.is_some_and(|offset| offset >= code_len) {
+            return None;
+        }
         let link_count = cur.u32()? as usize;
         let code_bytes: Arc<[u8]> = cur.take(code_len)?.to_vec().into();
         let mut link_sites = Vec::with_capacity(link_count);
@@ -673,6 +735,7 @@ fn decode_cache_file(bytes: &[u8], module_hash: &[u8; 32]) -> Option<Vec<CachedB
             instr_count,
             code_bytes,
             link_sites,
+            linked_entry_offset,
         });
     }
     if !cur.is_empty() {

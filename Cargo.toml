@@ -8,8 +8,13 @@ members = [
     "crates/risky-runtime",
     "crates/risky-jit",
     "crates/risky-cli",
+    "crates/risky-capsule",
+    "crates/risky-gateway",
     "examples/mcp-plugin",
+    "crates/risky-experiments",
 ]
+default-members = ["crates/risky-runtime"]
+
 # Cross-compiled RV64 test fixtures live here; each is its own standalone
 # Cargo package with a different target. Don't pull them into the host
 # workspace.
@@ -25,6 +30,9 @@ repository = "https://github.com/AminRezaei0x443/risky"
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unreachable_pub = "warn"
+# M22: `cargo kani` builds with `--cfg kani`; register it so the normal
+# build doesn't warn about the `#[cfg(kani)]` proof modules.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
@@ -71,7 +79,7 @@ case_sensitive_file_extension_comparisons = "allow"
 [workspace.dependencies]
 risky-core = { path = "crates/risky-core" }
 risky-memory = { path = "crates/risky-memory" }
-risky-elf = { path = "crates/risky-elf" }
+risky-elf = { path = "crates/risky-elf", default-features = false }
 risky-syscall = { path = "crates/risky-syscall" }
 risky-runtime = { path = "crates/risky-runtime" }
 risky-jit = { path = "crates/risky-jit" }

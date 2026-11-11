@@ -17,31 +17,21 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! See [`declare_calls!`] for typed function calls, [`Tracer`] for
-//! observability, [`Caps`] and [`Manifest`] for capability-based
-//! sandboxing.
+//! # Build profiles
 //!
-//! # Stability
+//! The default build includes the reference and fast interpreters, contiguous
+//! memory, ELF loading, limits, capability gates, and a deny-all host adapter.
+//! Supply a custom [`SyscallHandler`] to provide host operations.
 //!
-//! As of `0.1.0` the embedding surface below is the committed API:
+//! Optional features: `linux` supplies LinuxLike and the Linux initial stack;
+//! `jit` enables the native baseline JIT; `sparse`, `snapshot`, `typed`,
+//! `audit`, and `image-cache` add their respective APIs. `cranelift` and
+//! `experimental-async` remain experimental. See `docs/REHAUL.md` for migration.
 //!
-//! - **Stable**: `Module`, `Runtime`, `RuntimeBuilder`,
-//!   `RuntimeConfig`, `Limits`, `Engine`, `CallResult`,
-//!   `TypedCallResult`, `declare_calls!`, the `Tracer` hooks, the
-//!   `Caps` / `Cap` / `Manifest` / `Mediator` surface. Breaking
-//!   changes here will bump the minor version.
-//! - **Experimental** (gated behind the `experimental-async`
-//!   feature): `Slice`, `Runtime::run_slice`, `Runtime::run_async`,
-//!   `Runtime::call_async`. Public surface and limit semantics may
-//!   change before this stabilizes.
-//! - **Internal but `pub`**: items in `risky_jit::*` are re-exported
-//!   for the diagnostic surface (e.g. [`BlockStat`]); they're not
-//!   considered part of the embedding API.
-//!
-//! Re-exports from `risky-core` and `risky-syscall` (`Trap`,
-//! `ExitReason`, `LinuxLike`, `SyscallContext`, `SyscallHandler`,
-//! `SyscallOutcome`) are stable to the same extent as the crates
-//! that own them.
+//! This release line changes feature defaults and module locations. The stable
+//! target is the small embedding surface: [`Module`], [`Runtime`], checked
+//! memory, host calls, limits, and capability mediation. Optional APIs are
+//! available only when their feature is enabled.
 //!
 //! # Threading model
 //!
@@ -65,33 +55,49 @@
 
 #![warn(missing_docs)]
 
+#[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+pub mod aot;
 #[cfg(feature = "experimental-async")]
 mod async_run;
+#[cfg(feature = "audit")]
 mod audit;
+#[cfg(feature = "audit")]
+pub mod audit_chain;
 mod caps;
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod jit;
 mod limits;
 mod module;
+#[cfg(all(feature = "audit", feature = "linux"))]
+pub mod replay;
 mod runtime;
 mod tracer;
+#[cfg(feature = "typed")]
 mod typed;
 
 #[cfg(feature = "experimental-async")]
 pub use async_run::Slice;
+#[cfg(feature = "audit")]
+pub use audit::{SyscallAudit, SyscallRecord, syscall_name};
+#[cfg(feature = "audit")]
+pub use audit_chain::{AuditEvent, AuditLog, AuditRecord, CapVerdict, verify_chain};
 pub use caps::{
     Cap, CapCheck, CapDecision, CapMediator, Caps, DenyReason, FileOps, Manifest, ManifestError,
     Mediator, ModuleHash, NetTarget, PathPattern, RngSource, syscall_required_cap,
 };
 pub use limits::{CancelToken, LimitState, Limits};
 pub use module::{Module, ModuleConfig, ModuleError};
+#[cfg(all(feature = "audit", feature = "linux"))]
+pub use replay::{Recording, ReplayVerdict, record, replay};
+pub use risky_core::host::AllocError;
+#[cfg(feature = "snapshot")]
+pub use runtime::Snapshot;
 pub use runtime::{
-    CALL_RETURN_SENTINEL, CallError, CallResult, CallTarget, Engine, HeapLayout, RunMode,
-    RunOutcome, Runtime, RuntimeBuilder, RuntimeConfig, RuntimeError, Snapshot,
+    CALL_RETURN_SENTINEL, CallError, CallResult, CallTarget, DefaultHandler, Engine, HeapLayout,
+    RunMode, RunOutcome, Runtime, RuntimeBuilder, RuntimeConfig, RuntimeError,
 };
-pub use risky_syscall::AllocError;
-pub use audit::{syscall_name, SyscallAudit, SyscallRecord};
-pub use tracer::Tracer;
+pub use tracer::{JitEdgeCount, JitEdgeProfiler, Tracer};
+#[cfg(feature = "typed")]
 pub use typed::{HostArg, HostArgs, HostInt, StagedArgs, TypedCallError, TypedCallResult};
 
 /// Declare typed wrappers around guest function exports.
@@ -113,8 +119,9 @@ pub use typed::{HostArg, HostArgs, HostInt, StagedArgs, TypedCallError, TypedCal
 /// ```
 ///
 /// The generated wrappers target the default
-/// `Runtime<LinuxLike, ContigArena>`. For other handler/backend
+/// `Runtime<DefaultHandler, ContigArena>`. For other handler/backend
 /// combinations, call [`Runtime::typed_call`] directly.
+#[cfg(feature = "typed")]
 #[macro_export]
 macro_rules! declare_calls {
     (
@@ -149,13 +156,26 @@ macro_rules! declare_calls {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __decl_calls_ret_ty {
-    () => { () };
-    ($t:ty) => { $t };
+    () => {
+        ()
+    };
+    ($t:ty) => {
+        $t
+    };
 }
+pub use risky_core::host::{SyscallContext, SyscallHandler, SyscallOutcome};
 pub use risky_core::{ExitReason, Trap};
-pub use risky_syscall::{LinuxLike, SyscallContext, SyscallHandler, SyscallOutcome};
+#[cfg(feature = "linux")]
+pub use risky_syscall::LinuxLike;
 
 /// Diagnostic surface for the JIT block cache — used by the M8
 /// profiling spike to inspect per-block host-bytes/guest-ops ratios.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub use jit::BlockStat;
+
+#[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+mod tracejit;
+
+/// Memory backend contract used by the optional native dispatcher.
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub use runtime::JitBackend;

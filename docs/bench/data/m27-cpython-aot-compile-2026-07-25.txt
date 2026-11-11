@@ -1,0 +1,16 @@
+input=elfs/cpython/python-rv64
+output=/tmp/cpython-3.12-m27-final.risky-aot
+min_function_instructions=256
+considered_functions=7469
+compiled_functions=566
+unsupported_functions=407
+policy_rejections=6496
+compile_failures=0
+entry_pcs=106916
+guest_instructions=358272
+native_bytes=153854849
+artifact_bytes=154208636
+compile_ms=55664.511
+elapsed_wall_seconds=56.63
+maximum_resident_kbytes=611784
+artifact_bytes=154208636

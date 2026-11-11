@@ -1,183 +1,101 @@
 # risky
 
-A fast, embeddable **RISC-V userspace sandbox** for Rust. risky runs
-untrusted RV64GC Linux binaries in-process — interpreted or JIT-compiled —
-behind resource limits and a default-deny, capability-based syscall
-sandbox.
+An embeddable RISC-V userspace runtime for running guest code behind checked
+memory, resource limits, and explicit host operations.
 
-It is built to host plugins: load an ELF once as a `Module`, spawn cheap
-`Runtime` instances (copy-on-write memory, shared JIT cache), call guest
-functions with typed signatures, and audit every capability the guest
-touches. Real language runtimes run on it today: **MicroPython** and
-**QuickJS**, cross-compiled to RV64, execute correctly under all three
-engines — the JIT carries QuickJS at ~640 emulated MIPS on one x86_64
-core.
+The `rc-0.8-rehaul` line starts with a small interpreter build. Linux compatibility,
+native JIT compilation, snapshots, audit recording, and typed calls are optional.
+The longer-term product is a trustworthy execution layer for reusable agent tools;
+this branch establishes its runtime foundation.
 
-## Highlights
+## Start small
 
-- **Full RV64GC userspace emulation** — I/M/A/F/D/C + Zicsr, validated
-  against the upstream `riscv-tests` conformance suite (18/18 groups ×
-  3 engines) and a cross-engine differential runner.
-- **Three execution tiers**, selectable per-runtime: a reference
-  interpreter (the conformance oracle), a predecoded fast interpreter,
-  and a native baseline JIT for **x86_64 and AArch64** with an IR
-  pipeline (CSE / DCE / load-forwarding) and W^X code pages.
-- **Capability sandbox, default-deny** — `Caps`/`Cap` grants for file
-  (path-scoped), net, time, rng, spawn, memory, and cycles; syscall
-  gating with `-EPERM` soft-deny or hard `RunOutcome::Halted` aborts;
-  plugin `Manifest` validation (kind + scope) at instantiate; a full
-  audit trail through the `Tracer` hooks.
-- **Resource limits** — instruction count, syscall count, output bytes,
-  wall deadline, cancellation tokens; cumulative across calls.
-- **Embedding-first API** — `Runtime::builder()`, typed guest calls via
-  `declare_calls!`, host-driven buffer marshalling, snapshots,
-  observability hooks, and an experimental async (cooperative-slicing)
-  run loop.
-- **Cheap multi-instance** — `Module` shares predecoded code and the
-  JIT block cache across threads; SparsePages runtimes spawn
-  copy-on-write (`instantiate_sparse_from`): ~5 µs to spawn a 1 MiB
-  image, ~1.5 µs per first-write page fault.
-- **OnDisk code cache** — compiled blocks persist keyed by module hash
-  + JIT version + arch/OS/ABI; warm cold-starts skip recompilation.
+```toml
+[dependencies]
+risky-runtime = { path = "crates/risky-runtime", default-features = false }
+```
 
-## Performance
-
-All numbers Linux x86_64, one core, this project's benchmark harnesses
-(`cargo bench -p risky-runtime`, `elfs/runtimes/showdown.sh`).
-
-**Real language runtimes** (upstream MicroPython + QuickJS, cross-compiled
-to static RV64), JIT engine vs the reference interpreter:
-
-| Runtime / workload | retired instr | reference | **JIT** | speedup |
-| --- | ---: | ---: | ---: | ---: |
-| MicroPython `fib(25)` | 226 M | 5277 ms (43 MIPS) | **549 ms (412 MIPS)** | **9.6×** |
-| QuickJS `fib(30)` | 1.86 B | 41 964 ms (44 MIPS) | **2899 ms (641 MIPS)** | **14.5×** |
-
-**Vs other RISC-V emulators** (median wall time, compute fixtures; lower
-is better):
-
-| Fixture | risky/jit | ckb-vm/asm | libriscv (binary-translation) |
-| --- | ---: | ---: | ---: |
-| `fib` | **23.8 ms** | 27.6 ms | 6.4 ms |
-| `sha256_1mib` | **36.0 ms** | 94.1 ms | 14.0 ms |
-| `string_scan` | **24.8 ms** | 75.2 ms | 7.8 ms |
-
-risky/jit beats ckb-vm's hand-written asm engine on all seven compare
-fixtures (1.2–3.0×). libriscv's binary translation is faster where it
-runs, but pays a **7¼-minute** first-run host-GCC compile per new binary
-(measured on QuickJS) and can't run two of the eleven real-runtime
-workloads that risky completes — coverage details in
-`docs/bench/real-runtimes-showdown.md`.
-
-**Cold start & spawn** (musl hello-world; SparsePages CoW):
-
-| Metric | Number |
-| --- | ---: |
-| Warm JIT one-shot (in-process cache reuse) | 552 µs |
-| Warm JIT one-shot (OnDisk cache reload) | 1.29 ms |
-| Runtime instantiate (small fixture) | 13.3 µs |
-| CoW spawn of a 1 MiB image | ~4.9 µs |
-| CoW first-write page fault (4 KiB) | ~1.5 µs |
-
-## Quick start (library)
-
-```rust
+```rust,no_run
 use risky_runtime::{Engine, Limits, Module, ModuleConfig, Runtime};
 
-let bytes = std::fs::read("plugin.elf")?;
-let module = Module::from_elf(bytes, &ModuleConfig::new())?;
+let module = Module::from_elf(std::fs::read("plugin.elf")?, &ModuleConfig::new())?;
 let mut rt = Runtime::builder()
     .engine(Engine::best())
     .limits(Limits { instruction_limit: 10_000_000, ..Limits::default() })
     .build(&module)?;
 println!("{:?}", rt.run());
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-Typed calls into guest functions:
+With no features, `Engine::best()` selects the predecoded interpreter. The default
+host handler denies calls, including exit; supply a `SyscallHandler` through
+`Runtime::instantiate_with` or the builder's `build_with` to provide operations.
+The self-contained [minimal tests](crates/risky-runtime/tests/minimal.rs) demonstrate
+custom calls, limits, cancellation, and memory faults.
 
-```rust,ignore
-use risky_runtime::declare_calls;
+For static RV64 Linux guests, enable `linux`. Add `jit` for native acceleration
+on x86_64 or AArch64:
 
-declare_calls! {
-    fn add_one(x: u64) -> u64;
-    fn sum_bytes(input: &[u8]) -> u64;
-}
-let v = add_one(&mut rt, &module, 41)?; // TypedCallResult::Returned(42)
+```toml
+risky-runtime = { path = "crates/risky-runtime", features = ["linux", "jit"] }
 ```
 
-Capability sandboxing:
+The Linux adapter supplies the initial process stack and supported syscalls.
+Capability grants and a VFS determine access. Risky runs compatible RISC-V guest
+binaries; it does not run arbitrary host binaries or supply a complete Linux OS.
 
-```rust,ignore
-use risky_runtime::{Cap, Caps, FileOps, PathPattern};
+## Build profiles
 
-let mut rt = Runtime::builder()
-    .caps(Caps::empty().grant(Cap::File {
-        paths: vec![PathPattern::Prefix("/tmp/safe/".into())],
-        ops: FileOps::READ,
-    }))
-    .halt_on_cap_deny(true) // abort the run on any violation
-    .build(&module)?;
-```
-
-The default is `Caps::empty()` — **deny everything** not explicitly
-granted. See `examples/mcp-plugin/` for the full embedding flow
-(manifest validation, metering tracer, buffer ABI).
-
-## Quick start (CLI)
-
-```console
-$ risky run hello.elf --engine jit -- arg1 arg2
-$ risky run qjs --engine jit --mem 805306368 -- -e "console.log(40+2)"
-42
-$ risky run micropython --engine jit -- -c "print(6*7)"
-42
-$ risky run plugin.elf --audit          # print syscall surface + denials
-```
-
-`elfs/runtimes/build-runtimes.sh` reproduces the MicroPython and QuickJS
-RV64 builds.
-
-## Workspace layout
-
-| Crate | What it is |
+| Feature | Adds |
 | --- | --- |
-| `risky-core` | CPU state, decoder (incl. RVC), reference + fast interpreters, traps |
-| `risky-memory` | Guest memory backends: `ContigArena`, `SparsePages` (CoW) |
-| `risky-elf` | ELF64 parsing and loading, Linux initial stack / auxv |
-| `risky-syscall` | `LinuxLike` syscall handler, VFS, syscall tables |
-| `risky-jit` | Native baseline JIT: x86_64 + AArch64 backends, IR pipeline, W^X |
-| `risky-runtime` | The embedding surface: `Module`, `Runtime`, caps, limits, tracing |
-| `risky-cli` | `risky` binary: run / test / audit ELFs from the shell |
+| none | RV64GC reference + predecoded interpreters, contiguous memory, ELF loading, host-call ABI, limits, capability gates, tracer hooks |
+| `linux` | Linux userspace stack, auxv, syscall handler and VFS |
+| `jit` | Baseline native JIT and code caches |
+| `sparse` | Sparse memory runtime constructors and copy-on-write pages |
+| `snapshot` | Linux runtime snapshots and restore; implies `linux` |
+| `typed` | Typed guest calls, buffer marshalling, `declare_calls!` |
+| `audit` | Syscall audit and hash-chain records; replay also requires `linux` |
+| `image-cache` | Serialized `.risky` module images |
+| `cranelift` | Experimental trace/region/AOT compilation; implies `jit` and `image-cache` |
+| `experimental-async` | Experimental cooperative execution API |
 
-## Documentation
+Capabilities are enforced for recognized operations. A custom host handler must
+validate its own custom operations and arguments. Budget checks occur at engine
+checkpoints; this branch does not promise instruction-exact JIT fuel or preemption
+of a blocking host call. See [security notes](docs/SECURITY.md).
 
-- `docs/DESIGN.md` — architecture and design decisions
-- `docs/SECURITY.md` — threat model and sandbox guarantees
-- `docs/RELEASE-v0.1.md` — feature inventory, benchmarks (incl. vs
-  ckb-vm and libriscv), and integration status
-- `docs/roadmap-m11-plus.md` — milestone history and roadmap
-- `docs/bench/` — per-milestone benchmark reports
+## Validate
 
-## Status
+```sh
+bash scripts/check-minimal.sh
+cargo test -p risky-runtime --no-default-features --features linux
+cargo test --workspace --features risky-runtime/linux,risky-runtime/jit,risky-runtime/sparse,risky-runtime/snapshot,risky-runtime/audit,risky-runtime/typed,risky-runtime/image-cache,risky-runtime/experimental-async
+```
 
-v0.1.0. The embedding API surface is documented and committed (see the
-`risky-runtime` crate docs); the `experimental-async` feature is
-explicitly unstable. Verified locally on Linux x86_64 (249 tests in
-debug and release, conformance + differential + real-runtime suites,
-clippy-clean, docs build with `-Dwarnings`); the Linux/macOS AArch64 CI
-legs run in GitHub Actions.
+A plain `cargo build` or `cargo test` selects only `risky-runtime`; `--workspace`
+explicitly selects all members. Cargo unifies features in workspace builds, so
+minimal qualification is a separate command. Real guest fixtures need explicit
+builds; CI builds and requires CPython for both interpreter and JIT profiles.
 
-Post-0.1 direction: `docs/roadmap-m18-m21.md` (richer syscalls,
-threading, I/O), `docs/roadmap-m22-m24.md` (assurance, gas metering, an
-optimizing Cranelift tier), and `docs/roadmap-m25-moonshot.md` (running
-real CPython and a code-generating JS runtime).
+For the CLI, explicitly select its package and JIT feature:
+
+```sh
+cargo run -p risky-cli --features jit -- run hello.elf --engine jit
+```
+
+## Layout and migration
+
+The execution path is `risky-core` → `risky-memory` / `risky-elf` → `risky-runtime`.
+`risky-syscall` and `risky-jit` are optional adapters. Capsules, the gateway, and the
+CLI remain separate product crates. Scheduler, signals, netpoll, and consensus gas
+experiments live in `risky-experiments`. External runtime comparisons live in the
+standalone [comparison workspace](lab/runtime-comparisons/README.md).
+
+Read [the rehaul and release plan](docs/REHAUL.md) for API migration, validation,
+known limitations, and the path toward permissions, evidence, and shareable tools.
+Earlier design notes and benchmark reports in `docs/` describe the historical
+stack; their performance results have not been remeasured for this branch.
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE)
-or [MIT license](LICENSE-MIT) at your option.
-
-Unless you explicitly state otherwise, any contribution intentionally
-submitted for inclusion in the work by you, as defined in the
-Apache-2.0 license, shall be dual licensed as above, without any
-additional terms or conditions.
+Dual licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).

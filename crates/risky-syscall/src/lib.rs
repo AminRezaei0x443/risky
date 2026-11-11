@@ -10,75 +10,18 @@
 //!
 //! The handler is `&mut self` so state (brk, fd table) lives with it.
 
-use risky_core::{Cpu64, GuestMemory};
+use risky_core::GuestMemory;
 use std::io::{self, Write};
 
 pub mod nr;
 pub mod vfs;
+pub mod vfs_v2;
 
 use vfs::{VirtualFs, vfs_errno};
 
-/// Host-side allocation failure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AllocError {
-    /// Guest mmap region is full (or otherwise refused the allocation).
-    OutOfMemory,
-    /// Handler doesn't implement host-driven allocation. The
-    /// [`SyscallHandler`] default returns this; concrete handlers like
-    /// [`LinuxLike`] override to do real mmap-backed allocation.
-    Unsupported,
-    /// Allocation denied by the runtime's capability mediator. The
-    /// embedder hasn't granted the required `Cap::Mem`.
-    Denied,
-}
-
-impl std::fmt::Display for AllocError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            AllocError::OutOfMemory => write!(f, "guest mmap region is full"),
-            AllocError::Unsupported => write!(f, "handler does not support host_alloc"),
-            AllocError::Denied => write!(f, "denied by capability mediator"),
-        }
-    }
-}
-
-impl std::error::Error for AllocError {}
-
-/// Outcome of a syscall invocation.
-#[derive(Clone, Debug)]
-pub enum SyscallOutcome {
-    /// Syscall completed; return value already placed in `a0`; resume.
-    Continue,
-    /// Guest asked to exit.
-    Exit(i32),
-}
-
-pub struct SyscallContext<'a> {
-    pub cpu: &'a mut Cpu64,
-    pub mem: &'a mut dyn GuestMemory,
-    pub nr: u64,
-    pub args: [u64; 6],
-}
-
-pub trait SyscallHandler {
-    fn dispatch(&mut self, ctx: SyscallContext<'_>) -> SyscallOutcome;
-
-    /// Host-driven anonymous allocation in guest memory. Used by
-    /// `Runtime::typed_call` to stage buffer arguments (`&[u8]`,
-    /// `&str`) without requiring the guest to export an allocator.
-    ///
-    /// Default returns [`AllocError::Unsupported`] — custom handlers
-    /// without an mmap-equivalent inherit this and reject buffer args
-    /// at typed_call time. [`LinuxLike`] overrides to carve from the
-    /// guest's mmap region.
-    fn host_alloc(&mut self, _len: u64) -> Result<u64, AllocError> {
-        Err(AllocError::Unsupported)
-    }
-
-    /// Release an allocation previously returned by
-    /// [`host_alloc`](Self::host_alloc). Default is a no-op.
-    fn host_free(&mut self, _addr: u64, _len: u64) {}
-}
+pub use risky_core::host::{
+    AllocError, Deny, SyscallContext, SyscallHandler, SyscallOutcome, extract_args,
+};
 
 /// Linux-like userspace handler. Holds the brk pointer and a small fd table.
 pub struct LinuxLike {
@@ -214,25 +157,6 @@ impl LinuxLike {
         self.mmap_floor = mmap_floor;
         self.mmap_top = mmap_top;
     }
-
-}
-
-/// Deny everything. Useful for sandbox-only profiles.
-#[derive(Default, Debug)]
-pub struct Deny;
-
-impl SyscallHandler for Deny {
-    fn dispatch(&mut self, ctx: SyscallContext<'_>) -> SyscallOutcome {
-        ctx.cpu.set_x(10, (-EPERM) as u64);
-        SyscallOutcome::Continue
-    }
-}
-
-/// Extract syscall number from `a7` and args from `a0..a5`.
-pub fn extract_args(cpu: &Cpu64) -> (u64, [u64; 6]) {
-    let nr = cpu.x(17);
-    let args = [cpu.x(10), cpu.x(11), cpu.x(12), cpu.x(13), cpu.x(14), cpu.x(15)];
-    (nr, args)
 }
 
 // ---- errno values (Linux RISC-V uses generic Linux errno numbers)
@@ -257,11 +181,21 @@ impl SyscallHandler for LinuxLike {
 
             nr::WRITE => self.sys_write(mem, args[0], args[1], args[2]),
             nr::WRITEV => self.sys_writev(mem, args[0], args[1], args[2]),
+            nr::GETDENTS64 => self.sys_getdents64(mem, args[0] as i32, args[1], args[2]),
+            nr::UNLINKAT => self.sys_unlinkat(mem, args[0] as i32, args[1]),
+            nr::GETCWD => self.sys_getcwd(mem, args[0], args[1]),
+            nr::FCNTL => self.sys_fcntl(args[0] as i32, args[1], args[2]),
 
             nr::BRK => self.sys_brk(args[0]),
 
-            nr::MMAP => self.sys_mmap(args[0], args[1], args[2] as i64, args[3] as i64,
-                                     args[4] as i64, args[5] as i64),
+            nr::MMAP => self.sys_mmap(
+                args[0],
+                args[1],
+                args[2] as i64,
+                args[3] as i64,
+                args[4] as i64,
+                args[5] as i64,
+            ),
             nr::MUNMAP => self.sys_munmap(args[0], args[1]),
             nr::MPROTECT => 0, // accept; arena doesn't enforce per-page perms in M1
             nr::MADVISE => 0,
@@ -273,9 +207,11 @@ impl SyscallHandler for LinuxLike {
             nr::UNAME => self.sys_uname(mem, args[0]),
             nr::IOCTL => self.sys_ioctl(args[0], args[1]),
             nr::FSTAT => self.sys_fstat(mem, args[0], args[1]),
-            nr::NEWFSTATAT => -ENOENT, // path-based fstat not yet wired through VFS
+            nr::NEWFSTATAT => self.sys_newfstatat(mem, args[0] as i32, args[1], args[2]),
             nr::READLINKAT => -EINVAL,
-            nr::OPENAT => self.sys_openat(mem, args[0] as i32, args[1], args[2] as i32, args[3] as u32),
+            nr::OPENAT => {
+                self.sys_openat(mem, args[0] as i32, args[1], args[2] as i32, args[3] as u32)
+            }
             nr::CLOSE => self.sys_close(args[0] as i32),
             nr::LSEEK => self.sys_lseek(args[0] as i32, args[1] as i64, args[2] as i32),
             nr::READ => self.sys_read(mem, args[0] as i32, args[1], args[2]),
@@ -326,9 +262,16 @@ impl SyscallHandler for LinuxLike {
     fn host_free(&mut self, addr: u64, len: u64) {
         self.sys_munmap(addr, len);
     }
+
+    fn configure_layout(&mut self, brk_base: u64, brk_max: u64, mmap_floor: u64, mmap_top: u64) {
+        self.configure(brk_base, brk_max, mmap_floor, mmap_top);
+    }
 }
 
 const ESPIPE: i64 = 29;
+// Linux asm-generic RV64 `struct stat` is 128 bytes. Writing the host
+// x86_64 size (144) corrupts adjacent guest stack slots.
+const RV64_STAT_SIZE: u64 = 128;
 
 impl LinuxLike {
     fn sys_write(&mut self, mem: &mut dyn GuestMemory, fd: u64, buf: u64, len: u64) -> i64 {
@@ -342,7 +285,132 @@ impl LinuxLike {
                 self.write_to_fd(fd, &bytes);
                 len as i64
             }
-            _ => -EBADF,
+            // M18: route real fds through the VFS (write to a HostDirFs
+            // file, etc). The fd's rights were frozen at open.
+            _ => {
+                let bytes = match read_bytes(mem, buf, len.min(1 << 20) as usize) {
+                    Ok(b) => b,
+                    Err(_) => return -EFAULT,
+                };
+                match self.vfs.write(fd as i32, &bytes) {
+                    Ok(n) => n as i64,
+                    Err(e) => vfs_errno(e),
+                }
+            }
+        }
+    }
+
+    /// M18: path-based stat via the VFS mount (`newfstatat` with a real
+    /// path argument; `AT_EMPTY_PATH` fd-stat falls back to `fstat`).
+    fn sys_newfstatat(
+        &mut self,
+        mem: &mut dyn GuestMemory,
+        dirfd: i32,
+        path_ptr: u64,
+        statbuf: u64,
+    ) -> i64 {
+        let path = match read_cstr(mem, path_ptr) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        for i in 0..RV64_STAT_SIZE {
+            if mem.write_u8(statbuf + i, 0).is_err() {
+                return -EFAULT;
+            }
+        }
+        let st = match self.vfs.statat(dirfd, &path) {
+            Ok(s) => s,
+            Err(e) => return vfs_errno(e),
+        };
+        if mem.write_u32(statbuf + 16, st.mode).is_err()
+            || mem.write_u64(statbuf + 48, st.size).is_err()
+            || mem.write_u64(statbuf, st.ino).is_err()
+        {
+            return -EFAULT;
+        }
+        0
+    }
+
+    /// M18: `getdents64` — serialize the VFS directory listing into the
+    /// Linux `struct linux_dirent64` layout the guest expects.
+    fn sys_getdents64(
+        &mut self,
+        mem: &mut dyn GuestMemory,
+        fd: i32,
+        buf_ptr: u64,
+        count: u64,
+    ) -> i64 {
+        let entries = match self.vfs.readdir(fd) {
+            Ok(e) => e,
+            Err(e) => return vfs_errno(e),
+        };
+        let mut out = Vec::<u8>::new();
+        for e in entries {
+            let name = e.name.as_bytes();
+            // header: d_ino(8) d_off(8) d_reclen(2) d_type(1) + name + NUL,
+            // padded to 8 bytes.
+            let raw = 19 + name.len() + 1;
+            let reclen = (raw + 7) & !7;
+            if out.len() + reclen > count as usize {
+                break; // guest buffer full; it'll call again
+            }
+            let start = out.len();
+            out.extend_from_slice(&1u64.to_le_bytes()); // d_ino
+            out.extend_from_slice(&(out.len() as i64 + reclen as i64).to_le_bytes()); // d_off (approx)
+            out.extend_from_slice(&(reclen as u16).to_le_bytes()); // d_reclen
+            out.push(e.d_type); // d_type
+            out.extend_from_slice(name);
+            out.push(0);
+            out.resize(start + reclen, 0); // pad
+        }
+        for (i, b) in out.iter().enumerate() {
+            if mem.write_u8(buf_ptr + i as u64, *b).is_err() {
+                return -EFAULT;
+            }
+        }
+        out.len() as i64
+    }
+
+    /// Minimal `fcntl` for the fd-flag commands guests poke at startup
+    /// (close-on-exec, status flags). No file-descriptor duplication or
+    /// locking; unhandled commands accept-and-return 0.
+    fn sys_fcntl(&mut self, _fd: i32, cmd: u64, _arg: u64) -> i64 {
+        const F_GETFD: u64 = 1;
+        const F_SETFD: u64 = 2;
+        const F_GETFL: u64 = 3;
+        const F_SETFL: u64 = 4;
+        match cmd {
+            F_GETFD | F_GETFL => 0, // no flags set
+            F_SETFD | F_SETFL => 0, // accept
+            _ => 0,                 // accept-and-ignore
+        }
+    }
+
+    /// `getcwd(buf, size)` — the guest cwd is always the VFS root `/`
+    /// (there is no host cwd). Writes `"/\0"`, returns the buffer length
+    /// used (Linux returns the length including the NUL).
+    fn sys_getcwd(&mut self, mem: &mut dyn GuestMemory, buf: u64, size: u64) -> i64 {
+        let cwd = b"/\0";
+        if size < cwd.len() as u64 {
+            return -34; // -ERANGE
+        }
+        for (i, b) in cwd.iter().enumerate() {
+            if mem.write_u8(buf + i as u64, *b).is_err() {
+                return -EFAULT;
+            }
+        }
+        cwd.len() as i64
+    }
+
+    /// M18: `unlinkat` via the VFS mount.
+    fn sys_unlinkat(&mut self, mem: &mut dyn GuestMemory, dirfd: i32, path_ptr: u64) -> i64 {
+        let path = match read_cstr(mem, path_ptr) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        match self.vfs.unlinkat(dirfd, &path) {
+            Ok(()) => 0,
+            Err(e) => vfs_errno(e),
         }
     }
 
@@ -353,8 +421,12 @@ impl LinuxLike {
         let mut total: i64 = 0;
         for i in 0..iovcnt {
             let base_addr = iov + i * 16;
-            let Ok(base) = mem.read_u64(base_addr) else { return -EFAULT };
-            let Ok(len) = mem.read_u64(base_addr + 8) else { return -EFAULT };
+            let Ok(base) = mem.read_u64(base_addr) else {
+                return -EFAULT;
+            };
+            let Ok(len) = mem.read_u64(base_addr + 8) else {
+                return -EFAULT;
+            };
             if len == 0 {
                 continue;
             }
@@ -370,7 +442,11 @@ impl LinuxLike {
 
     fn write_to_fd(&mut self, fd: u64, bytes: &[u8]) {
         // Always capture; optionally also forward to host.
-        let buf = if fd == 1 { &mut self.captured_stdout } else { &mut self.captured_stderr };
+        let buf = if fd == 1 {
+            &mut self.captured_stdout
+        } else {
+            &mut self.captured_stderr
+        };
         buf.extend_from_slice(bytes);
         if self.passthrough_io {
             if fd == 1 {
@@ -491,7 +567,7 @@ impl LinuxLike {
     }
 
     fn sys_fstat(&mut self, mem: &mut dyn GuestMemory, fd: u64, statbuf: u64) -> i64 {
-        for i in 0..144u64 {
+        for i in 0..RV64_STAT_SIZE {
             if mem.write_u8(statbuf + i, 0).is_err() {
                 return -EFAULT;
             }
@@ -596,7 +672,10 @@ impl LinuxLike {
     ) -> i64 {
         if old_limit != 0 {
             // rlim_t cur, max — return "no limit" (-1).
-            let _ = (mem.write_u64(old_limit, u64::MAX), mem.write_u64(old_limit + 8, u64::MAX));
+            let _ = (
+                mem.write_u64(old_limit, u64::MAX),
+                mem.write_u64(old_limit + 8, u64::MAX),
+            );
         }
         0
     }
@@ -605,8 +684,26 @@ impl LinuxLike {
 fn read_bytes(mem: &mut dyn GuestMemory, addr: u64, len: usize) -> Result<Vec<u8>, ()> {
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
-        let Ok(b) = mem.read_u8(addr + i as u64) else { return Err(()) };
+        let Ok(b) = mem.read_u8(addr + i as u64) else {
+            return Err(());
+        };
         out.push(b);
     }
     Ok(out)
+}
+
+/// Read a NUL-terminated path (cap 4096) from guest memory. Returns a
+/// negative errno on fault / overlong path.
+fn read_cstr(mem: &mut dyn GuestMemory, addr: u64) -> Result<Vec<u8>, i64> {
+    let mut out = Vec::with_capacity(64);
+    for i in 0..4096u64 {
+        let Ok(b) = mem.read_u8(addr + i) else {
+            return Err(-EFAULT);
+        };
+        if b == 0 {
+            return Ok(out);
+        }
+        out.push(b);
+    }
+    Err(-EINVAL)
 }

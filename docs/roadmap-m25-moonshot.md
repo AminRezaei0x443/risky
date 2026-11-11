@@ -139,14 +139,29 @@ Blocker B for the first JS rung is **Ant on MIR in interpreter mode**
 
 ## Staged plan (each rung independently valuable)
 
-### M25.1 — Real CPython, interpreted (depends on M18 + M19)
-Cross-compile CPython 3.x to static RV64 musl; mount its stdlib via the
+### M25.1 — Real CPython, interpreted (functional core achieved)
+Cross-compile CPython 3.x to static RV64; mount its stdlib via the
 M18 `HostDirFs`/`InMemoryFs`; satisfy its thread/futex init via M19.
 **Success:** `python3 -c` and a real 100-LOC script (stdlib: `json`,
 `re`, `collections`, `datetime`) produce byte-identical output to host
 CPython, under the showdown harness, across ref/fast/jit. This is
 "real Python on risky" and needs **zero** guest-JIT work — CPython's
 default is a bytecode interpreter.
+
+**2026-07-22 status:** a 24 MiB static RV64GC glibc CPython 3.12.3 runs
+correctly across ref/fast/jit, including comprehensions, sorting, sums,
+and string operations. Five-workload benchmarks and cross-engine
+comparison are complete (`docs/bench/m25-cpython-bench.md`). The build
+is deliberately minimal and omits optional C extensions; the original
+100-line/full-stdlib criterion remains the next breadth step rather
+than being silently claimed by the functional-core result.
+
+**2026-07-25 performance follow-on:** M27's practical hybrid AOT now
+compiles 566 profitable large CPython/glibc functions as whole-CFG
+Cranelift units and falls back to the baseline JIT everywhere else. It
+improves the complete five-workload CPython matrix by 1.17–1.44x after
+module load, with exact output/instruction agreement and no-overshoot
+fuel enforcement. See `docs/bench/m27-cpython-hybrid-aot.md`.
 
 ### M25.2 — Ant JS runtime, no guest codegen (depends on M18–M21)
 Cross-compile **Ant to static RV64 musl** and run it with MIR in

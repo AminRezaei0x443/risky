@@ -1,0 +1,12 @@
+[package]
+name = "libriscv-cpython"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+default = []
+binary-translation = ["libriscv/binary-translation"]
+
+[dependencies]
+libriscv = "0.3"

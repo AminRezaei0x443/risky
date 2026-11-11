@@ -7,6 +7,20 @@ deliberately postponed until workloads demanded it — files, threads,
 signals/timers, and nonblocking network I/O — with the sandboxing
 design as a first-class part of each milestone, not a follow-up.
 
+> **Status (2026-07-22, branch `milestones/m18-m22`):** the sandbox
+> cores of M18–M21 (+ M22 assurance) are **implemented and tested** —
+> see the per-milestone reports `docs/bench/m18…m21-*.md`,
+> `docs/assurance.md`, and the timeline in `docs/worklog-m18-m22.md`.
+> What is done: the confined VFS + file syscalls (M18), the
+> deterministic thread scheduler (M19), the signal/timer state machine
+> (M20), and mediated networking + polling (M21) — each as a
+> fully-unit-tested library core with the security-critical logic
+> covered. What is staged: threading the schedulers/state-machines
+> into `Runtime`'s run loop and validating end-to-end against a real
+> pthread/epoll guest, which needs the riscv64 cross-toolchain in CI
+> (no local toolchain). Each report's "bottlenecks" section is explicit
+> about the library-vs-guest-integration line.
+
 ## Design pillars (apply to every milestone below)
 
 1. **No syscall without a policy story.** Every new syscall lands in

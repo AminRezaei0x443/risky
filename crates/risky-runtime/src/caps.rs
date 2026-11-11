@@ -307,6 +307,35 @@ impl Caps {
         })
     }
 
+    /// M21: is dialing `host:port` within the scope of some granted
+    /// [`Cap::Net`]? `NetTarget::Any` matches everything; `Host` matches
+    /// by exact name + port; `Cidr` is matched literally by string (no
+    /// CIDR math here — conservative, real subnet checks are the
+    /// embedder's `Dialer`). The check runs on the *name* the guest
+    /// asked for, before any DNS resolution, so name-scoped grants can't
+    /// be bypassed via a resolver.
+    #[must_use]
+    pub fn allows_dial(&self, host: &str, port: u16) -> bool {
+        self.iter().any(|c| match c {
+            Cap::Net { dial, .. } => dial.iter().any(|t| match t {
+                NetTarget::Any => true,
+                NetTarget::Host(h, p) => h == host && *p == port,
+                NetTarget::Cidr(c) => c == host,
+            }),
+            _ => false,
+        })
+    }
+
+    /// M21: is binding/listening on `port` within some granted
+    /// [`Cap::Net`]?
+    #[must_use]
+    pub fn allows_listen(&self, port: u16) -> bool {
+        self.iter().any(|c| match c {
+            Cap::Net { listen, .. } => listen.contains(&port),
+            _ => false,
+        })
+    }
+
     /// Number of grants in the set.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -755,5 +784,54 @@ fn cap_kind_name(c: &Cap) -> &'static str {
         Cap::Time { .. } => "Time",
         Cap::Rng { .. } => "Rng",
         Cap::Cycles { .. } => "Cycles",
+    }
+}
+
+// ---------------------------------------------------------------------
+// M22 — Kani bounded proofs of the decidable capability logic.
+//
+// Run: `cargo kani --harness <name>` (see docs/bench/m22-assurance-audit.md).
+// These discharge, exhaustively over bounded inputs, the soundness
+// properties that `tests/cap_properties.rs` samples.
+// ---------------------------------------------------------------------
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// `FileOps::covers` is sound: a grant that claims to cover a
+    /// requirement includes every op the requirement asks for. (2^6
+    /// cases — Kani checks all.)
+    #[kani::proof]
+    fn fileops_covers_sound() {
+        let g = FileOps { read: kani::any(), write: kani::any(), stat: kani::any() };
+        let r = FileOps { read: kani::any(), write: kani::any(), stat: kani::any() };
+        if g.covers(r) {
+            assert!(!r.read || g.read);
+            assert!(!r.write || g.write);
+            assert!(!r.stat || g.stat);
+        }
+    }
+
+    /// `range_covers` is sound: if a granted range covers a required
+    /// range, every address in the required range is in the granted one.
+    #[kani::proof]
+    fn range_covers_sound() {
+        let (gs, ge): (u64, u64) = (kani::any(), kani::any());
+        let (rs, re): (u64, u64) = (kani::any(), kani::any());
+        kani::assume(gs <= ge && rs <= re);
+        let g = gs..ge;
+        let r = rs..re;
+        if range_covers(&g, &r) {
+            let x: u64 = kani::any();
+            kani::assume(r.contains(&x));
+            assert!(g.contains(&x), "covered range must contain every required address");
+        }
+    }
+
+    /// `cycles_unlimited` matches its documented convention (0 or MAX).
+    #[kani::proof]
+    fn cycles_unlimited_convention() {
+        let m: u64 = kani::any();
+        assert_eq!(cycles_unlimited(m), m == 0 || m == u64::MAX);
     }
 }

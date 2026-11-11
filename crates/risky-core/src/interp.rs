@@ -358,7 +358,7 @@ fn execute<M: GuestMemory>(
         Instr::Divu { rd, rs1, rs2 } => {
             let a = cpu.x(rs1);
             let b = cpu.x(rs2);
-            cpu.set_x(rd, if b == 0 { u64::MAX } else { a / b });
+            cpu.set_x(rd, a.checked_div(b).unwrap_or(u64::MAX));
         }
         Instr::Rem { rd, rs1, rs2 } => {
             let a = cpu.x(rs1) as i64;
@@ -398,7 +398,7 @@ fn execute<M: GuestMemory>(
         Instr::Divuw { rd, rs1, rs2 } => {
             let a = cpu.x(rs1) as u32;
             let b = cpu.x(rs2) as u32;
-            let v = if b == 0 { u64::MAX } else { (a / b) as i32 as i64 as u64 };
+            let v = a.checked_div(b).unwrap_or(u32::MAX) as i32 as i64 as u64;
             cpu.set_x(rd, v);
         }
         Instr::Remw { rd, rs1, rs2 } => {

@@ -22,6 +22,10 @@ pub mod ir;
 pub mod lower;
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64;
+#[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+pub mod cranelift_backend;
+#[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+pub mod trace;
 
 pub use execmem::{ExecError, ExecMem};
 
@@ -62,6 +66,6 @@ pub use codegen::{
 
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::{
-    BackendKind, CompiledBlock, LinkSite, STOP_FAULT, STOP_NEXT_BLOCK, STOP_UNSUPPORTED,
+    BackendKind, CompiledBlock, LinkSite, STOP_FAULT, STOP_FUEL, STOP_NEXT_BLOCK, STOP_UNSUPPORTED,
     compile_block, compile_block_for, jit_exit_to_runtime,
 };

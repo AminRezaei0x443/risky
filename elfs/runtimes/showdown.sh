@@ -8,11 +8,11 @@
 #   default engines: risky-fast risky-jit libriscv
 #   (risky-ref is slow on the big workloads; opt in explicitly)
 #
-# Requires: cargo build --release -p risky-runtime --example runtime_showdown
+# Requires: cargo build --release --manifest-path lab/runtime-comparisons/Cargo.toml --example runtime_showdown
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$here/../.."
-BIN="$root/target/release/examples/runtime_showdown"
+BIN="$root/lab/runtime-comparisons/target/release/examples/runtime_showdown"
 [ -x "$BIN" ] || { echo "build the runtime_showdown example first"; exit 1; }
 
 ENGINES=("${@:-risky-fast}")
