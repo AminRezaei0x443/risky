@@ -1,4 +1,4 @@
-//! M18 end-to-end: a **real cross-compiled RV64 C guest** does file I/O
+//! End-to-end: a **real cross-compiled RV64 C guest** does file I/O
 //! (openat/read/write/close) through risky's `HostDirFs` mount, and its
 //! in-guest mount-escape attempt is denied by the confinement layer.
 //! Skips if the fixture isn't built (`elfs/guests/build.sh`).
@@ -34,7 +34,7 @@ fn scratch(tag: &str) -> PathBuf {
 fn run_on(engine: Engine) {
     let Some(module) = guest() else { return };
     let root = scratch("fileio");
-    std::fs::write(root.join("in.txt"), "M18 end-to-end payload").unwrap();
+    std::fs::write(root.join("in.txt"), "file I/O payload").unwrap();
 
     let mut cfg = RuntimeConfig::default();
     cfg.caps = Caps::permissive_legacy();
@@ -49,7 +49,7 @@ fn run_on(engine: Engine) {
 
     // The guest copied in.txt → out.txt through risky's HostDirFs.
     let out = std::fs::read_to_string(root.join("out.txt")).unwrap();
-    assert_eq!(out, "M18 end-to-end payload", "{engine:?}: file copy through VFS");
+    assert_eq!(out, "file I/O payload", "{engine:?}: file copy through VFS");
     // The escape attempt (/data/../../../etc/passwd) must NOT have created
     // anything, and the host's real /etc/passwd is untouched by definition.
     assert!(!root.join("out.txt").as_path().to_string_lossy().contains("etc"));

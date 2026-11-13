@@ -1,4 +1,4 @@
-//! `risky` CLI. M0: load an ELF and run it under the reference interpreter.
+//! Command-line ELF execution with selectable runtime engines.
 
 use risky_runtime::{
     Caps, Engine, Module, ModuleConfig, RunOutcome, Runtime, RuntimeConfig, SyscallAudit,
@@ -149,7 +149,7 @@ fn run_cmd(opts: RunOpts) -> ExitCode {
     if let Some(i) = opts.instructions { cfg.limits.instruction_limit = i; }
     if let Some(s) = opts.stack_top { cfg.stack_top = s; }
     if opts.no_stack { cfg.linux_stack = false; }
-    // The CLI runs trusted local binaries — grant permissive caps so the M13
+    // The CLI runs trusted local binaries — grant permissive caps so the
     // default-deny doesn't block their syscalls / host_alloc.
     cfg.caps = Caps::permissive_legacy();
     let audit = opts.audit.then(|| Arc::new(SyscallAudit::new()));

@@ -1,13 +1,10 @@
-//! Virtual filesystem trait + standard backends.
+//! Virtual filesystem contract and basic implementations.
 //!
-//! Per DESIGN-v1, this is a sandbox boundary: the default is `Empty`
-//! (no files), and any production sandbox should think carefully before
-//! granting access to a real host directory via `RoMount`.
+//! [`Empty`] exposes no files. [`InMemory`] provides read-only byte-backed files.
+//! For explicitly mounted host directories, use [`crate::vfs_v2::HostDirFs`] and
+//! [`crate::vfs_v2::MountTable`]. [`RoMount`] is an unsupported placeholder.
 //!
-//! M3 ships `Empty` and `InMemory`. A safe `RoMount` implementation
-//! lands when it has documented path-canonicalization invariants and
-//! cargo-deny-style audit; the placeholder here errors out so embedders
-//! can't accidentally grant host-fs access without explicit code.
+//! Filesystem backends are part of the trusted host boundary.
 
 use std::collections::HashMap;
 use thiserror::Error;
@@ -69,7 +66,7 @@ pub trait VirtualFs {
         Err(VfsError::Unsupported)
     }
 
-    // ---- M18 extensions (default: unsupported) ----
+    // ---- extensions (default: unsupported) ----
 
     /// Write `buf` to a writable fd. Read-only backends leave the default.
     fn write(&mut self, _fd: i32, _buf: &[u8]) -> Result<usize, VfsError> {
@@ -157,8 +154,7 @@ impl InMemory {
 impl VirtualFs for InMemory {
     fn openat(&mut self, _dirfd: i32, path: &[u8], flags: i32, _mode: u32) -> Result<i32, VfsError> {
         let path = std::str::from_utf8(path).map_err(|_| VfsError::Invalid)?;
-        // Only support reads in M3 — opening for write would require a
-        // separate copy and we don't want to commit to write semantics yet.
+        // This backend supports read-only access to its stored files.
         if (flags & 0o3) != O_RDONLY {
             return Err(VfsError::Unsupported);
         }
@@ -218,22 +214,11 @@ impl VirtualFs for InMemory {
 
 // -------- RoMount placeholder.
 
-/// Read-only mount of a host directory.
+/// Unsupported placeholder for a read-only host mount.
 ///
-/// **Not implemented.** This is a sandbox boundary: a careless RoMount
-/// breaks the "no host filesystem passthrough" guarantee documented in
-/// `docs/SECURITY.md`. A correct implementation requires:
-///
-/// 1. Canonicalize the requested path within the mount; reject any path
-///    that escapes via `..`, symlinks pointing outside, or absolute
-///    paths that don't begin with the mount prefix.
-/// 2. Refuse to open special files (sockets, devices, fifos).
-/// 3. Enforce per-file-size limits to prevent reading enormous files
-///    into guest memory.
-///
-/// Until M4 ships a reviewed implementation, embedders that need host
-/// access should write a custom `VirtualFs` impl matching their threat
-/// model.
+/// All filesystem operations return [`VfsError::Unsupported`]. Use
+/// [`crate::vfs_v2::HostDirFs`] for the implemented host-directory backend;
+/// its documentation describes the path-resolution trust assumptions.
 #[derive(Debug)]
 pub struct RoMount {
     _placeholder: (),

@@ -11,7 +11,7 @@ cranelift = ["risky-runtime/cranelift", "dep:risky-jit"]
 # Standalone lab (excluded from the workspace via the root Cargo.toml
 # `exclude = [..., "lab"]`). Experiment: whole-program static translation
 # of a fully-translatable RV64 compute kernel to native code via Cranelift's
-# JIT and object backends — the "AOT tier" from the M24 design space.
+# JIT and object backends — the "AOT tier" from the design space.
 
 [[bin]]
 name = "aot"

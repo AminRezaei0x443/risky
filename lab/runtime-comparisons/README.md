@@ -1,8 +1,7 @@
 # Runtime comparisons
 
-This standalone workspace contains the ckb-vm/libriscv comparisons previously
-built as risky-runtime development targets. Their native build dependencies are
-not needed to embed or test the main runtime.
+This standalone workspace compares Risky with ckb-vm and libriscv. Its native
+build dependencies are separate from the main runtime.
 
 From the repository root:
 
@@ -15,5 +14,5 @@ cargo run --release --manifest-path lab/runtime-comparisons/Cargo.toml --example
 
 Enable `--features cranelift` for experimental comparisons. Outputs go to this
 workspace's `target/` directory. The guest fixtures and cross-toolchain are still
-required; see `elfs/` and the historical `docs/bench/` reports. Compilation alone
-does not reproduce historical benchmark results.
+required; see [guest fixtures](../../elfs/README.md). Current runtime measurements
+and reproduction commands are recorded in [BENCHMARKS.md](../../BENCHMARKS.md).

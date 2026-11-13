@@ -8,7 +8,7 @@
 //!
 //! ## Engines
 //!
-//! - **risky/fast** — our predecoded interpreter (M2).
+//! - **risky/fast** — our predecoded interpreter.
 //! - **risky/jit** — our native baseline JIT (AArch64, x86_64).
 //! - **ckb-vm/interp** — `DefaultMachine` — pure-Rust interpreter, no JIT.
 //! - **ckb-vm/asm** — `AsmMachine` — hand-coded aarch64 dispatch loop,
@@ -16,7 +16,7 @@
 //!
 //! Not included:
 //! - **rvemu** — wants raw binary at DRAM_BASE (0x80000000); would
-//!   need a separate linker target for the bench ELFs. Skipped for M6.
+//!   need a separate linker target for the bench ELFs.
 //! - **libriscv** — wants a C++ CMake build; tracked separately.
 //! - **PolkaVM** — uses its own bytecode/ABI; can't run our Linux
 //!   userspace ELFs unmodified.

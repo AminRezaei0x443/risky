@@ -1,4 +1,4 @@
-//! M13.3 — capability auditing via the Tracer hook. The `on_cap_check`
+//! Capability auditing via the Tracer hook. The `on_cap_check`
 //! callback fires for every consultation of the capability Mediator,
 //! letting embedders build an audit log of which caps a plugin
 //! touched.

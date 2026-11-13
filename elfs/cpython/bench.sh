@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CPython benchmark matrix across risky engines. Reproduce M25 numbers.
+# CPython benchmark matrix across risky engines. Measure the selected workloads.
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 B="$here/../../target/release/examples/cpython_bench"

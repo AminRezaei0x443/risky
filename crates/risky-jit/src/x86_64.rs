@@ -1,4 +1,4 @@
-//! x86_64 machine-code emission and baseline RV64I codegen.
+//! X86_64 machine-code emission and baseline RV64I codegen.
 //!
 //! The backend uses the SysV ABI: entry arguments are `cpu` in RDI and
 //! memory in RSI. Blocks save both in a small stack frame so helper
@@ -158,7 +158,7 @@ fn resident_min_instrs() -> u32 {
             .and_then(|value| value.parse().ok())
             // Unit tests exercise the alternate ABI directly. Production
             // keeps it off until a workload benefits from mixed-boundary
-            // residency; M26.2 found regressions on CPython, MicroPython,
+            // residency; found regressions on CPython, MicroPython,
             // and QuickJS at every practical threshold.
             .unwrap_or(if cfg!(test) { 8 } else { u32::MAX })
             .max(1)
@@ -1329,7 +1329,7 @@ fn finish_link_sites(
         .collect()
 }
 
-/// M24.3: wrap a self-contained Cranelift-compiled block body in the
+/// wrap a self-contained Cranelift-compiled block body in the
 /// standard linked-exit shell, so Cranelift blocks participate in
 /// block-linking exactly like native ones.
 ///
@@ -1390,7 +1390,7 @@ pub(crate) fn wrap_linked_body(
     }
 }
 
-// ---- M11.4 IR backend
+// ---- IR backend
 //
 // The AArch64 backend uses a real host-register allocator for IR. x86_64
 // starts conservatively: every SSA value gets one 8-byte stack slot and
@@ -1472,7 +1472,7 @@ fn try_compile_via_ir(
         .map(|(instr, pc, length)| (*pc, *instr, *length))
         .collect();
 
-    // M24.3: route big-enough blocks through the direct Cranelift path,
+    // route big-enough blocks through the direct Cranelift path,
     // which — unlike `lower_to_ir` below — handles guest loads/stores (via
     // ContigArena fast-window checks) as well as the full RV64IM ALU set.
     // This is tried BEFORE lowering, since `lower_to_ir` bails outright on
@@ -1619,7 +1619,7 @@ fn store_ir_value(e: &mut Emit, idx: usize, src: Reg64) {
     e.mov_mr64(Reg64::Rsp, ir_value_off(value), src);
 }
 
-/// M11.8 peephole: load `a` into RAX unless it is already there. Every IR op
+/// peephole: load `a` into RAX unless it is already there. Every IR op
 /// leaves its result in RAX immediately before storing it to its slot, and the
 /// next op's first read happens before RAX is clobbered — so when this op's
 /// first operand is the previous op's value (`prev`), the slot reload is dead.

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "MCP gateway: run a signed capsule per tool call (M34)."
+description = "MCP gateway: run a signed capsule per tool call."
 
 [lints]
 workspace = true

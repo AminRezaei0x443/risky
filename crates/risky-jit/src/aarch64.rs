@@ -329,7 +329,7 @@ impl Emit {
         );
     }
 
-    // ---- Shifts (M10.1)
+    // ---- Shifts
     //
     // RISC-V's RV64I shift family lowers directly to AArch64's UBFM/
     // SBFM aliases (for immediate forms) and LSLV/LSRV/ASRV (register
@@ -524,7 +524,7 @@ impl Emit {
         );
     }
 
-    // ---- M10.3b FP scalar emit primitives.
+    // ---- FP scalar emit primitives.
     //
     // AArch64 ASIMD scalar floating-point. We use V registers 0..7
     // as scratch — none are used elsewhere in the JIT, and they're
@@ -639,7 +639,7 @@ impl Emit {
         self.raw(0x3900_0000 | (off_bytes << 10) | (rn.idx() << 5) | rt.idx());
     }
 
-    // ---- M10.3c GPR ↔ FP moves (FMOV) and FP compare / select.
+    // ---- GPR ↔ FP moves (FMOV) and FP compare / select.
 
     /// `FMOV Sd, Wn` — copy GPR low 32 into S register.
     pub fn fmov_w_to_s(&mut self, sd: Reg, wn: Reg) {

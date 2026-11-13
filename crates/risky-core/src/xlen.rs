@@ -1,4 +1,4 @@
-//! Width abstraction. v0 only ships [`Xlen64`].
+//! Guest register-width abstraction, currently implemented by [`Xlen64`].
 
 use core::fmt::Debug;
 

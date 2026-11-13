@@ -54,9 +54,9 @@ fn measure_instret(module: &Module) -> u64 {
 /// reporting throughput in instructions/sec.
 ///
 /// Each fixture is exercised on *both* memory backends:
-/// - `.ref` / `.fast` / `.jit` — `ContigArena` (the M5/M7/M8 default).
+/// - `.ref` / `.fast` / `.jit` — `ContigArena` (the default).
 /// - `.ref.sparse` / `.fast.sparse` / `.jit.sparse` — `SparsePages`
-///   (M10.6 JIT shipped, M10.6b inline page-walk).
+/// with cached page checks in native execution.
 ///
 /// Same instret across backends, so throughput numbers are directly
 /// comparable. The .sparse engines pay a heavier per-access cost
@@ -110,7 +110,7 @@ fn bench_fixture(c: &mut Criterion, name: &str, group: &str, path: PathBuf) {
             black_box(rt.run_fast());
         });
     });
-    // M11.9: SparsePages JIT now runs on x86_64 too, so `.jit.sparse` is no
+    // SparsePages JIT now runs on x86_64 too, so `.jit.sparse` is no
     // longer an aarch64-only Criterion variant.
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     g.bench_function(format!("{name}.jit.sparse"), |b| {
@@ -209,7 +209,7 @@ fn bench_musl_hello(c: &mut Criterion) {
         // cache (runtime.rs `jit_cache: module.jit_cache.clone()`), so dropping
         // only the module would leave the cache alive and the reload bench below
         // would silently reuse it in-process and never touch disk — the exact
-        // M11.5/M11.6 trap this correction exists to close.
+        // trap this correction exists to close.
         {
             let producer = Module::from_elf(Arc::clone(&bytes), &cache_cfg).unwrap();
             let mut rt = Runtime::instantiate(&producer, RuntimeConfig::default()).unwrap();
@@ -360,7 +360,7 @@ fn bench_module_load(c: &mut Criterion) {
             black_box(module);
         });
     });
-    // M14: the same Module built from a pre-laid-out `.risky` blob, which skips
+    // the same Module built from a pre-laid-out `.risky` blob, which skips
     // ELF parsing and the predecode pass (only deserialization remains).
     let blob = Module::from_elf(bytes.clone(), &ModuleConfig::new())
         .expect("parse")

@@ -1,35 +1,11 @@
-//! Dead-code elimination over IR blocks (M8.3.1).
+//! Dead-code elimination over IR blocks.
 //!
-//! Mark-and-sweep liveness: seed with values consumed by the
-//! terminator and the `live_out` set, propagate backwards through
-//! each surviving op's operands, then sweep — drop every op whose
-//! value never reaches a live consumer. After the sweep, surviving
-//! ops get new sequential `ValueId`s and the block's operand-bearing
-//! sites (other surviving ops, the terminator, `live_out`) are
-//! rewritten to point at the new IDs.
+//! Seed liveness from the terminator, live-out registers, and operations with
+//! observable effects, including potentially faulting memory accesses. Propagate
+//! through operands, remove unused pure values, and renumber surviving values.
 //!
-//! ## Why this works for every op in today's IR
-//!
-//! Every variant of [`IrOp`] currently in the IR — `ReadXreg`,
-//! `ConstI64`, the ALU family — is pure modulo its produced value:
-//! removing the op has no observable effect on cpu state if the
-//! value is never consumed. (`ReadXreg` reads from `cpu.xregs[r]`
-//! but writes nothing; dropping it just skips a wasted ldr.) The
-//! liveness sweep can therefore treat the entire IR uniformly. When
-//! `Load`/`Store` variants land in M8.3.2, they carry an
-//! observable side effect (a guest-visible memory access + possible
-//! fault) and must be pinned live regardless of consumer reach —
-//! that work belongs to that sub-step, not this one.
-//!
-//! ## What it actually catches
-//!
-//! Guest compilers (LLVM/GCC) already DCE before they emit RISC-V,
-//! so the inbound code is mostly tight. The wins surface from our
-//! own lowering: chained writes to the same guest reg (`addi rd,
-//! _, a; addi rd, _, b` — the first addi's value is dead),
-//! statically-inlined JAL-with-link chains where the link reg is
-//! never read again in the block, and `ConstI64`s materialized for
-//! x0 reads that subsequently fold away.
+//! This removes intermediate register values superseded by later guest writes
+//! while preserving stores and memory faults.
 
 use crate::ir::{Block, IrOp, Terminator, ValueId};
 
@@ -158,7 +134,7 @@ fn remap_op(op: IrOp, remap: &[Option<ValueId>]) -> IrOp {
             retired_before,
         },
 
-        // M10.7 ALU completion: shifts (imm + reg, 64- and 32-bit),
+        // ALU completion: shifts (imm + reg, 64- and 32-bit),
         // W-form ALU, M-extension.
         IrOp::Sll(a, b) => IrOp::Sll(r(a), r(b)),
         IrOp::Srl(a, b) => IrOp::Srl(r(a), r(b)),

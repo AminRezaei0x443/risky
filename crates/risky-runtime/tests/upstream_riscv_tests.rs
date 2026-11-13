@@ -172,7 +172,7 @@ fn upstream_rv64ud() {
     run_corpus("rv64ud", "rv64ud-p-", &[]);
 }
 
-// ---- same suites, but driven through the M2 fast predecoded interpreter.
+// ---- same suites, but driven through the fast predecoded interpreter.
 
 #[test]
 fn upstream_rv64ui_fast() {
@@ -200,7 +200,7 @@ fn upstream_rv64ud_fast() {
     run_corpus_with("rv64ud[fast]", "rv64ud-p-", &[], Engine::Fast);
 }
 
-// ---- M11.7: independent JIT conformance pass. Previously the JIT was only
+// ---- independent JIT conformance pass. Previously the JIT was only
 // checked indirectly by the differential diff (jit-vs-ref); these run the full
 // rv64u* corpus *through the JIT* and assert the HTIF `tohost == 1` pass
 // signal directly, so a JIT regression fails conformance on its own.

@@ -1,11 +1,6 @@
-//! M17 CoW micro-benchmarks.
+//! Measure copy-on-write instance creation and first-write overhead.
 //!
-//! - `cow/clone_256_pages` — cost of `SparsePages::cow_clone` for a
-//!   1 MiB (256-page) image: the per-instance spawn cost at the memory
-//!   layer. No page bytes are copied.
-//! - `cow/write_fault_4k` — cost of the first write to a shared page:
-//!   `Arc::make_mut` copy of 4 KiB + JIT page-cache invalidation. The
-//!   M17 target is < 10 µs per page.
+//! Build the required guest fixtures before running this benchmark.
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use risky_core::{GuestMemory, Perm};

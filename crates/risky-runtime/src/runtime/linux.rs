@@ -13,7 +13,7 @@ impl Runtime<LinuxLike, SparsePages> {
         Self::instantiate_sparse_with(module, cfg, LinuxLike::new())
     }
 
-    /// M17.3: spawn a fresh Runtime from `template`, sharing its memory
+    /// spawn a fresh Runtime from `template`, sharing its memory
     /// image **copy-on-write**. No page bytes are copied and `load_into`
     /// does not re-run — the new instance holds the same page buffers
     /// (via [`SparsePages::cow_clone`]) and the first write to any

@@ -1,4 +1,4 @@
-//! M24 — differential test for the Cranelift tier-2 backend.
+//! Differential test for the Cranelift tier-2 backend.
 //! Only built with `--features cranelift` on x86_64.
 #![cfg(all(feature = "cranelift", target_arch = "x86_64"))]
 

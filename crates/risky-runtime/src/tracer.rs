@@ -116,9 +116,9 @@ pub trait Tracer: Send + Sync {
     }
 
     /// The guest executed `ECALL`; `nr` is the syscall number in `a7`,
-    /// and `args` are the six argument registers `a0..a5` (M12.10). Fires
+    /// and `args` are the six argument registers `a0..a5`. Fires
     /// before the handler runs, under every engine. Surfacing the args lets
-    /// the capability layer (M13) audit or deny by argument — e.g. which path
+    /// the capability layer audit or deny by argument — e.g. which path
     /// an `openat` targets — not just by opcode.
     fn on_syscall(&self, nr: u64, args: &[u64; 6]) {
         let _ = (nr, args);
@@ -133,13 +133,13 @@ pub trait Tracer: Send + Sync {
     }
 
     /// The capability [`Mediator`](crate::Mediator) was consulted for
-    /// an operation (M13.2). Fires for `Allow`, `Deny`, and `Halt`
+    /// an operation. Fires for `Allow`, `Deny`, and `Halt`
     /// decisions, before the gated operation runs. Use this to build
     /// an audit log of every capability a plugin touches.
     ///
     /// Fire sites: [`Runtime::host_alloc`](crate::Runtime::host_alloc)
-    /// (M13.2) and every boundary-crossing syscall (M13.5/M13.7 —
-    /// file/net/clock/rng/spawn), including the M13.7 `openat`
+    /// and every boundary-crossing syscall (
+    /// file/net/clock/rng/spawn), including the `openat`
     /// path-scope check. When
     /// [`halt_on_cap_deny`](crate::RuntimeConfig::halt_on_cap_deny)
     /// escalates a denial, the hook sees the final `Halt` decision.

@@ -1,23 +1,12 @@
-//! Guest `Instr` → IR lowering (M8.3 ALU subset).
+//! Lower guest instructions into the optimizer IR.
 //!
-//! The caller pre-parses the block's terminator op (branch / Jal) into
-//! a [`TerminatorSpec`], hands the body and terminator to
-//! [`lower_to_ir`], and gets back an [`crate::ir::Block`] — or `None`
-//! if any op is outside the current IR subset.
+//! [`lower_to_ir`] accepts decoded body instructions and a [`TerminatorSpec`].
+//! Supported integer arithmetic, memory operations, and direct control flow are
+//! represented by [`crate::ir::Block`]. Unsupported instructions return `None`
+//! so the caller can use direct code generation or interpretation.
 //!
-//! Coverage:
-//! - **Body ops:** `Lui`, `Auipc`, `FusedLuiAddi`, `FusedAuipcAddi`,
-//!   `Addi/Slti/Sltiu/Xori/Ori/Andi`, `Add/Sub/And/Or/Xor`. Anything
-//!   else (memory, JALR, fused jumps, multiply, shifts, etc.) fails
-//!   the lowering — the caller falls back to direct codegen.
-//! - **Terminators:** direct conditional branch (`Beq/Bne/Blt/Bge/
-//!   Bltu/Bgeu`) and direct jump (`Jal`, with optional link-reg
-//!   write).
-//!
-//! Constant folding happens inline: `lui`/`auipc`/`FusedLuiAddi`/
-//! `FusedAuipcAddi` produce a single `ConstI64`, and `add` with one
-//! x0 operand folds to a `mov`. CSE/DCE are deferred to subsequent
-//! M8.3 sub-steps.
+//! Constant folding occurs during lowering. Common-subexpression elimination
+//! and dead-code elimination are separate passes.
 
 use crate::ir::{Block, Cond, IrOp, LoadKind, StoreSize, Terminator, ValueId};
 use risky_core::decode::Instr;
@@ -83,7 +72,7 @@ impl Lowering {
     /// Look up the current SSA value of guest reg `r`, inserting a
     /// `ReadXreg` op if this is the first reference. `x0` is wired to
     /// zero and synthesizes a fresh `ConstI64(0)` each time (future
-    /// CSE pass will dedupe).
+    /// common-subexpression elimination can deduplicate).
     fn read_reg(&mut self, r: u8) -> ValueId {
         if r == 0 {
             return self.block.push(IrOp::ConstI64(0));
@@ -121,7 +110,7 @@ impl Lowering {
 }
 
 /// Try to lower a basic block body + terminator spec to IR. Returns
-/// `None` if any body op or terminator detail is outside the M8.3 IR
+/// `None` if any body op or terminator detail is outside the IR
 /// subset.
 #[must_use]
 pub fn lower_to_ir(
@@ -280,7 +269,7 @@ fn lower_instr(
             lr.write_reg(rd, v);
         }
 
-        // ---- M10.7 ALU completion in IR (mirrors M10.1 direct codegen).
+        // ---- ALU completion in IR (mirrors direct codegen).
         //
         // Shifts (imm + reg, 64- and 32-bit), Slt/Sltu register form,
         // W-form ALU, M-extension. Every variant is pure modulo its
@@ -355,7 +344,7 @@ fn lower_instr(
         Instr::Sw { rs1, rs2, imm } => lower_store(lr, pc, retired_before, rs1, rs2, imm, StoreSize::W),
         Instr::Sd { rs1, rs2, imm } => lower_store(lr, pc, retired_before, rs1, rs2, imm, StoreSize::D),
 
-        // Outside the M8.3 subset — bail.
+        // Outside the subset — bail.
         _ => return false,
     }
     true
@@ -520,9 +509,8 @@ mod tests {
 
     #[test]
     fn unsupported_instr_returns_none() {
-        // Csrrw is still outside the IR subset (M10.5 CSR ops route
-        // through direct codegen only). Picking it instead of `Mul`
-        // (which became part of the IR subset in M10.7) keeps the
+        // Csrrw is still outside the IR subset (CSR ops route
+        // through direct codegen only). Using it keeps the
         // "lowering bails out cleanly" check on a stable target.
         let body = [
             (0x1000, Instr::Csrrw { rd: 5, rs1: 1, csr: 0x340 }, 4),

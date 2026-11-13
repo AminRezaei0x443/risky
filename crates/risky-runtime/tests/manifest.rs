@@ -1,7 +1,7 @@
-//! M13.4 + M13.8 — Manifest validation. Plugins declare required caps;
+//! Manifest validation. Plugins declare required caps;
 //! the host's granted caps are checked at instantiate. Missing kinds
 //! fail fast with `Unsatisfied`; granted-but-narrower scopes fail with
-//! `OutOfScope` (M13.8 subsumption).
+//! `OutOfScope` (subsumption).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -47,7 +47,7 @@ fn manifest_missing_cap_fails() {
 
 #[test]
 fn manifest_scope_mismatch_fails_out_of_scope() {
-    // M13.8: a required File-with-/tmp/safe is NOT satisfied by a File
+    // a required File-with-/tmp/safe is NOT satisfied by a File
     // grant with a different path — the scope check now bites.
     let m = Manifest::empty().requires(Cap::File {
         paths: vec![PathPattern::Prefix("/tmp/safe/".into())],
@@ -221,7 +221,7 @@ fn instantiate_succeeds_when_manifest_satisfied() {
         read: 0..1024,
         write: 0..1024,
     });
-    // M13.6: default caps are now empty, so the granted set must satisfy the
+    // default caps are now empty, so the granted set must satisfy the
     // manifest explicitly (here, via permissive_legacy which includes Mem).
     let _rt = Runtime::builder()
         .caps(Caps::permissive_legacy())
@@ -232,7 +232,7 @@ fn instantiate_succeeds_when_manifest_satisfied() {
 
 #[test]
 fn manifest_default_is_empty_and_doesnt_block_existing_callers() {
-    // Pre-M13 callers don't declare a manifest. Default = empty,
+    // Existing callers don't declare a manifest. Default = empty,
     // validation is vacuous. Build still succeeds.
     let Some(module) = load_callable() else { return };
     let _rt = Runtime::builder().caps(Caps::empty()).build(&module).unwrap();

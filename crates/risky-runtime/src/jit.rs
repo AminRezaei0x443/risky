@@ -10,7 +10,7 @@
 //! Negative caching: the `Option` slot records "compile attempted, no
 //! useful output" so we don't retry on every iteration.
 //!
-//! ## Block linking (M7)
+//! ## Block linking
 //!
 //! When the JIT compiles a block whose terminator targets a constant
 //! PC, codegen emits a tail-call sequence with an 8-byte pool entry
@@ -101,7 +101,7 @@ pub(crate) struct OnDiskCache {
 }
 
 /// One row of the per-Module JIT block cache stats — describes a
-/// compiled block for diagnostic dumps (used by the M8 profiling
+/// compiled block for diagnostic dumps (used by the profiling
 /// spike to inspect host-ops-per-guest-op ratios). Retrieve a list
 /// of these via [`Module::jit_stats`](crate::Module::jit_stats).
 #[derive(Clone, Debug)]
@@ -208,7 +208,7 @@ impl JitBlockCache {
     }
 
     /// Snapshot the cache as a list of [`BlockStat`] rows. Diagnostic
-    /// surface for the M8 profiling spike — useful for understanding
+    /// surface for the profiling spike — useful for understanding
     /// per-block host-bytes / guest-ops ratios and link-site counts.
     /// Negative entries (compile-failed PCs) are omitted.
     pub(crate) fn stats(&self) -> Vec<BlockStat> {

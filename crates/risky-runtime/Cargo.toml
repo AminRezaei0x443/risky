@@ -92,7 +92,7 @@ name = "cow_runtime"
 required-features = ["linux", "jit", "sparse", "snapshot"]
 
 [[test]]
-name = "cpython_m25"
+name = "cpython"
 required-features = ["linux"]
 
 [[test]]
@@ -214,3 +214,11 @@ required-features = ["linux", "jit", "audit", "cranelift"]
 [[example]]
 name = "cpython_bench"
 required-features = ["linux", "jit", "audit"]
+
+[[example]]
+name = "python"
+required-features = ["linux"]
+
+[[example]]
+name = "javascript"
+required-features = ["linux"]

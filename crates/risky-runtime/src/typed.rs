@@ -61,7 +61,7 @@ pub enum TypedCallResult<T> {
     Trapped(Trap),
     /// Hit a resource limit before returning.
     LimitReached(&'static str),
-    /// The capability layer hard-aborted the call (M12.11) — see
+    /// The capability layer hard-aborted the call — see
     /// [`RunOutcome::Halted`](crate::RunOutcome::Halted).
     Halted(crate::DenyReason),
 }

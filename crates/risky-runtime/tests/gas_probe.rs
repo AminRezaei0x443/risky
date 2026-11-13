@@ -1,22 +1,7 @@
-//! Gas/metering probe (M23 groundwork): what the instruction-limit
-//! machinery guarantees today, demonstrated as tests.
+//! Compare instruction-budget behavior across execution engines.
 //!
-//! Established properties:
-//! 1. **Counting is exact and engine-independent** — a program that
-//!    runs to completion retires the identical `instret` on
-//!    ref/fast/jit (and, per the showdown report, matches libriscv
-//!    within startup bookkeeping).
-//! 2. **Enforcement is lazy** — the run stops *at or after* the limit:
-//!    per-instruction on ref (exact), per-256-batch on fast, and per
-//!    dispatch on the JIT — where a warm, linked block chain can retire
-//!    up to JIT_LINK_BUDGET × max-block-size instructions between
-//!    checks.
-//! 3. **Same-configuration runs are deterministic**, but the JIT's
-//!    abort point *depends on cache warmth* (cold vs warm runs of the
-//!    same module can stop at different retired counts past the
-//!    limit). A consensus-grade gas scheme must therefore either pin
-//!    the engine + cache state or use exact (fuel-style) enforcement —
-//!    the M23 plan.
+//! The probes document checkpoint-based accounting and cold/warm JIT behavior.
+//! They do not establish an instruction-exact budget for native execution.
 
 use risky_runtime::{Limits, Module, ModuleConfig, RunOutcome, Runtime, RuntimeConfig};
 
@@ -160,6 +145,6 @@ fn jit_abort_point_depends_on_cache_warmth() {
     let (_, warm) = run_with_limit(&cold_module, &Eng::Jit, LIMIT);
     println!("jit abort instret: cold={cold} warm={warm} (limit {LIMIT})");
     // Both must be within the documented bound; equality is NOT
-    // guaranteed — that's exactly why M23 plans fuel-exact enforcement.
+    // guaranteed by checkpoint-based native execution.
     assert!(cold >= LIMIT && warm >= LIMIT);
 }

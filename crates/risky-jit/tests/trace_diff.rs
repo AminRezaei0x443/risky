@@ -1,4 +1,4 @@
-//! M24.5 — trace JIT correctness. Only with `--features cranelift` on x86_64.
+//! Trace JIT correctness. Only with `--features cranelift` on x86_64.
 //!
 //! Hand-builds a recorded hot loop (a memory-sum: `for k in 0..n { acc +=
 //! mem[p]; p += 8; n -= 1 }`), compiles it, runs it against a real

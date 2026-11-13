@@ -75,7 +75,7 @@ pub extern "C" fn square_impl() -> ! {
 }
 
 /// Sums the bytes at (a0=ptr, a1=len). Returns the sum in a0. Used to
-/// exercise the M12.6 host-driven buffer ABI — the host writes a
+/// exercise the host-driven buffer ABI — the host writes a
 /// payload, hands us (ptr, len), we read it back.
 #[unsafe(naked)]
 #[unsafe(no_mangle)]

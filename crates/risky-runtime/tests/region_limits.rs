@@ -1,4 +1,4 @@
-//! End-to-end verification of M26.4 multi-exit-region formation and fuel.
+//! End-to-end verification of multi-exit-region formation and fuel.
 #![cfg(all(feature = "cranelift", target_arch = "x86_64"))]
 
 use risky_runtime::{Limits, Module, ModuleConfig, RunOutcome, Runtime, RuntimeConfig};

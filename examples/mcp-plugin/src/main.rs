@@ -1,12 +1,11 @@
-//! Embedding `risky` as a safeMCP-style plugin host.
+//! Embed Risky as a host for compiled tool plugins.
 //!
 //! The story: an agentic framework wants to run *untrusted* tool
 //! plugins. Each plugin is an ordinary program compiled to RISC-V
 //! (RV64GC) — no special SDK, no syscalls required for pure compute.
-//! The host loads the plugin, hands it arguments, runs it under a
-//! sandbox with hard resource limits, and reads back the result. A
-//! runaway or malicious plugin can only burn its instruction budget;
-//! it never escapes the guest address space.
+//! The host loads the plugin, supplies arguments, runs it with checked guest
+//! memory and an instruction budget, and reads back the result. Budget checks
+//! occur at engine checkpoints; host adapters remain part of the trust boundary.
 //!
 //! This example uses the `callable` fixture (exports `add_one` and
 //! `square`) as a stand-in plugin. Run with:
@@ -40,7 +39,7 @@ declare_calls! {
 /// A `Tracer` that meters plugin activity — the kind of thing a host
 /// uses to bill compute or enforce policy. Counts JIT block compiles
 /// (cold-start work), syscalls (host-touchpoint surface), and
-/// capability checks (the M13.2/M13.3 audit trail).
+/// capability checks (the audit trail).
 #[derive(Default)]
 struct Metering {
     compiles: AtomicU64,
@@ -109,7 +108,7 @@ fn main() -> ExitCode {
     //    the payload in, and hands the guest (ptr, len) — exactly
     //    as if the guest had called mmap itself.
     {
-        // M13.6: caps now default-deny, so the host buffer alloc behind a
+        // caps now default-deny, so the host buffer alloc behind a
         // `&[u8]` arg needs an explicit Cap::Mem grant. Grant exactly that.
         let mut rt = Runtime::builder()
             .engine(Engine::best())

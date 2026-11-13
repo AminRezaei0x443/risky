@@ -1,19 +1,12 @@
-//! Minimal per-block SSA IR for the JIT optimizer tier (M8.3).
+//! Per-block SSA intermediate representation.
 //!
-//! Each block is a linear list of [`IrOp`]s followed by a [`Terminator`].
-//! A `ValueId` is just the index of the op that produces it — no
-//! separate value table, no phi nodes (basic blocks are linear). Future
-//! passes (DCE, CSE, load-fwd) walk `Block::ops` and rewrite in place.
+//! Each block contains [`IrOp`] values and a [`Terminator`]. A [`ValueId`] names
+//! its producing operation. Arithmetic, loads, and stores are represented here;
+//! optimization passes must preserve faults and other observable side effects.
 //!
-//! The IR currently covers the *pure ALU* subset of RV64I — enough to
-//! exercise the lowering and codegen architecture end-to-end. Memory,
-//! JALR, fused jumps, and the self-loop shape extend the surface in
-//! follow-up sub-steps.
-//!
-//! Naming convention: variants named after the host operation (`Add`,
-//! `Sub`, `SltS`, …), not the guest mnemonic. The lowering pass
-//! [`crate::lower`] maps RISC-V `Instr` → IR; the backend `compile_ir`
-//! maps IR → host asm. Both sides reason in terms of `IrOp`.
+//! [`crate::lower`] translates supported guest instructions into this IR.
+//! Common-subexpression elimination, load forwarding, and dead-code elimination
+//! rewrite it before the native backend emits code.
 
 /// Architecture-neutral branch condition codes used by the IR.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -118,7 +111,7 @@ pub enum IrOp {
     SltIS(ValueId, i64),
     SltIU(ValueId, i64),
 
-    // ---- M10.7 ALU completion in IR (mirrors the M10.1 direct-emit
+    // ---- ALU completion in IR (mirrors the direct-emit
     // surface). Shifts, W-form ALU, M-extension. All are pure.
     //
     /// 64-bit shift left by register (low 6 bits of `b` are the shamt).
@@ -202,11 +195,11 @@ impl IrOp {
     /// produced value. DCE may drop pure ops with no consumer; impure
     /// ops are pinned live regardless (a `Store` writes guest memory;
     /// a `Load` may fault; a `ReadXreg` is technically pure but kept
-    /// out of "purely droppable" to keep the M8.3 DCE simple).
+    /// out of "purely droppable" to keep the DCE simple).
     ///
     /// Note: a future pass may want to distinguish `ReadXreg`
     /// (DCE-able, no fault) from `Load` (potential fault) and
-    /// `Store` (observable state change). For M8.3.1 onward, we only
+    /// `Store` (observable state change). This pass only
     /// need a yes/no flag.
     #[must_use]
     pub fn is_pure(self) -> bool {

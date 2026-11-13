@@ -1,6 +1,6 @@
 //! Multi-instance stress: many threads, one shared `Module`.
 //!
-//! Demonstrates the M12.3 threading contract:
+//! Demonstrates the threading contract:
 //!   * `Module` is shareable (`Arc<Module>` across threads).
 //!   * Each thread instantiates its own `Runtime` from the shared
 //!     module (a `Runtime` is `Send` but not `Sync`).

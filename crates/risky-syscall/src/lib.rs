@@ -1,6 +1,6 @@
-//! risky-syscall: `SyscallHandler` contract + Linux-like userspace ABI.
+//! Risky-syscall: `SyscallHandler` contract + Linux-like userspace ABI.
 //!
-//! M1 covers what static musl needs to start, print, and exit cleanly:
+//! Supports the syscalls static musl needs to start, print, and exit cleanly:
 //! `write`/`writev`, `brk`, `mmap`/`munmap`/`mprotect` (arena-carved),
 //! TTY-aware `fstat`/`ioctl`, deterministic `clock_gettime`/`getrandom`,
 //! `uname`, the `getuid` family, and a batch of accept-and-ignore stubs
@@ -197,7 +197,7 @@ impl SyscallHandler for LinuxLike {
                 args[5] as i64,
             ),
             nr::MUNMAP => self.sys_munmap(args[0], args[1]),
-            nr::MPROTECT => 0, // accept; arena doesn't enforce per-page perms in M1
+            nr::MPROTECT => 0, // compatibility stub; does not change mapped permissions
             nr::MADVISE => 0,
 
             nr::CLOCK_GETTIME => self.sys_clock_gettime(mem, args[0], args[1]),
@@ -285,7 +285,7 @@ impl LinuxLike {
                 self.write_to_fd(fd, &bytes);
                 len as i64
             }
-            // M18: route real fds through the VFS (write to a HostDirFs
+            // route real fds through the VFS (write to a HostDirFs
             // file, etc). The fd's rights were frozen at open.
             _ => {
                 let bytes = match read_bytes(mem, buf, len.min(1 << 20) as usize) {
@@ -300,7 +300,7 @@ impl LinuxLike {
         }
     }
 
-    /// M18: path-based stat via the VFS mount (`newfstatat` with a real
+    /// path-based stat via the VFS mount (`newfstatat` with a real
     /// path argument; `AT_EMPTY_PATH` fd-stat falls back to `fstat`).
     fn sys_newfstatat(
         &mut self,
@@ -331,7 +331,7 @@ impl LinuxLike {
         0
     }
 
-    /// M18: `getdents64` — serialize the VFS directory listing into the
+    /// `getdents64` — serialize the VFS directory listing into the
     /// Linux `struct linux_dirent64` layout the guest expects.
     fn sys_getdents64(
         &mut self,
@@ -402,7 +402,7 @@ impl LinuxLike {
         cwd.len() as i64
     }
 
-    /// M18: `unlinkat` via the VFS mount.
+    /// `unlinkat` via the VFS mount.
     fn sys_unlinkat(&mut self, mem: &mut dyn GuestMemory, dirfd: i32, path_ptr: u64) -> i64 {
         let path = match read_cstr(mem, path_ptr) {
             Ok(p) => p,
@@ -483,11 +483,11 @@ impl LinuxLike {
         const MAP_FIXED: i64 = 0x10;
         const MAP_ANONYMOUS: i64 = 0x20;
         if fd != -1 && (flags & MAP_ANONYMOUS) == 0 {
-            // M1 doesn't back mmap with files.
+            // File-backed mmap is unsupported.
             return -ENOSYS;
         }
         if (flags & MAP_FIXED) != 0 && addr != 0 {
-            // We don't honor MAP_FIXED in M1 (would require carving at a
+            // MAP_FIXED is unsupported (would require carving at a
             // specific address; the arena doesn't track that).
             return -EINVAL;
         }
@@ -562,7 +562,7 @@ impl LinuxLike {
     }
 
     fn sys_ioctl(&mut self, _fd: u64, _request: u64) -> i64 {
-        // M1: pretend nothing is a TTY. musl's isatty() reads as false; OK.
+        // pretend nothing is a TTY. musl's isatty() reads as false; OK.
         -ENOTTY
     }
 
@@ -636,7 +636,7 @@ impl LinuxLike {
 
     fn sys_read(&mut self, mem: &mut dyn GuestMemory, fd: i32, buf_ptr: u64, count: u64) -> i64 {
         if fd == 0 {
-            // No stdin in M3.
+            // Stdin is not connected to the host.
             return -EAGAIN;
         }
         let mut tmp = vec![0u8; count.min(1 << 20) as usize];

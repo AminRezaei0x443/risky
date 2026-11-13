@@ -1,9 +1,9 @@
-//! M31.2/3 — deterministic record & replay.
+//! Deterministic record and replay.
 //!
 //! [`record`] runs a guest once and captures a [`Recording`]: its output,
-//! retired-instruction count, and the tamper-evident audit-chain head (M31.1).
+//! retired-instruction count, and the tamper-evident audit-chain head.
 //! [`replay`] re-runs the same guest and asserts it reproduces that recording
-//! bit-for-bit. For a deterministic configuration (a seeded [`RngSource`], no
+//! bit-for-bit. For a deterministic configuration (a seeded [`RngSource`](crate::RngSource), no
 //! wall-clock reads) this is exact — which is exactly the re-execution a
 //! blockchain validator performs, and the "replay the exact run in front of the
 //! security team" property the capsule product promises.

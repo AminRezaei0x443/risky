@@ -1,5 +1,5 @@
 --------------------------- MODULE FutexMutexRR ---------------------------
-\* M19 futex mutex UNDER the round-robin scheduler. Same protocol as
+\* Experimental futex mutex under the round-robin scheduler. Same protocol as
 \* FutexMutex, but a global `turn` selects which thread may move, in a
 \* fixed rotation, skipping threads with no enabled action (blocked, or
 \* whose turn hasn't come). This models sched.rs's round-robin run queue,

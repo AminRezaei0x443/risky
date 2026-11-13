@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M28.1 — QuickJS solidity matrix.
+# QuickJS solidity matrix.
 # Runs a broad set of real-world JS workloads (JSON, regex, strings, typed
 # arrays, sort, closures, exceptions, Map/Set, BigInt, Math/FP) as the qjs
 # RV64 guest under risky-jit, and validates each result bit-exact against the
@@ -10,7 +10,7 @@ set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 QJS="$here/qjs"
-SHOW="$root/target/release/examples/runtime_showdown"
+SHOW="$root/lab/runtime-comparisons/target/release/examples/runtime_showdown"
 MEM=805306368
 QEMU=qemu-riscv64-static
 

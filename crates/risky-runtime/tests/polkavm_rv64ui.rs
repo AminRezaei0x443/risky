@@ -1,21 +1,7 @@
-//! Run the rv64ui test binaries that PolkaVM ships in
-//! `.local/polkavm/guest-programs/riscv-tests/output/rv64ui/`.
+//! Run available RV64 integer fixtures from the PolkaVM test corpus.
 //!
-//! These are riscv-tests sources rebuilt with a custom convention:
-//! - `RVTEST_PASS` ⇒ `j _finish; li ra, 0xffff0000; ret`. The CPU ends up
-//!   trying to fetch from `0xffff0000`, which is unmapped — we treat
-//!   `InstructionFault { pc: 0xffff0000 }` as PASS.
-//! - `RVTEST_FAIL` ⇒ `unimp`. Any `IllegalInstruction` trap is FAIL.
-//!
-//! Skipped (by upstream `build.rb` and/or risky M0 scope):
-//! - `fence_i` (self-modifying), `auipc` (addend relocs), `lrsc` (multi-hart),
-//! - M-extension and A-extension tests live in separate subdirs.
-//!
-//! Known-skip in risky M0:
-//! - `ma_data.elf` — exercises misaligned data accesses. Per DESIGN-v1
-//!   `ContigArena` traps on misaligned access (the spec permits this).
-//!   When a sparse-pages backend with misalignment support lands, this
-//!   skip should be removed.
+//! The corpus is optional. Misaligned-memory and unsupported-environment tests
+//! are excluded; inspect the skip list for the exact test selection.
 
 const SKIPPED: &[&str] = &["ma_data.elf"];
 

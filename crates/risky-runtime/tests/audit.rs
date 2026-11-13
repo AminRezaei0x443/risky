@@ -1,4 +1,4 @@
-//! M16: the SyscallAudit tracer discovers what a plugin reaches.
+//! The SyscallAudit tracer discovers what a plugin reaches.
 
 use risky_runtime::{Caps, Module, ModuleConfig, Runtime, RuntimeConfig, SyscallAudit};
 use std::path::PathBuf;

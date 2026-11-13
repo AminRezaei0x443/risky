@@ -1,30 +1,12 @@
-//! M24.5 — trace JIT (feature `cranelift`).
+//! Experimental compilation of recorded guest loops and regions.
 //!
-//! The per-block Cranelift tier can't beat risky's stack-slot JIT on
-//! CPython (see `docs/bench/m24-cranelift-pushed.md`): CPython's hot path is
-//! many tiny blocks joined by *indirect dispatch*, so per-block boundary
-//! reload/spill dominates and there's no straight-line region for an
-//! optimiser to work over. The whole-program AOT lab showed the fix — give
-//! Cranelift the whole loop as one function so registers stay in host
-//! registers across iterations (≈4×). This module brings that to a running
-//! guest: a **recorded hot trace** (a linear path through the loop,
-//! *including through the indirect dispatch*, captured by the runtime
-//! recorder) is compiled into ONE Cranelift function with:
+//! Compiles recorded instructions into a Cranelift function, carrying guest
+//! registers across iterations. Guards side-exit when control flow or memory
+//! access leaves the compiled assumptions; the exit restores guest state for
+//! the dispatcher. Execution uses an explicit iteration budget.
 //!
-//! - all 32 xregs as loop-carried SSA `Variable`s (host registers across
-//!   the whole loop; Cranelift inserts the phis),
-//! - every recorded conditional branch / indirect jump lowered to a
-//!   **guard**: if control would leave the recorded path, side-exit
-//!   (flush precise state, set pc, return to the dispatcher),
-//! - inline `ContigArena` fast-window loads/stores (a window miss is a
-//!   precise side-exit, exactly like the per-block memory path),
-//! - a loop back-edge and an iteration budget so limits/tohost stay
-//!   checkable.
-//!
-//! Entered via the trace ABI
-//! `extern "C" fn(*mut Cpu64, *mut M, iteration_budget: u64) -> u64`;
-//! the trace manages `cpu.instret` itself and returns a STOP code with
-//! `cpu.pc` at the resume point.
+//! The trace ABI is `extern "C" fn(*mut Cpu64, *mut M, u64) -> u64`.
+//! The runtime owns recording, selection, dispatch, and fallback decisions.
 
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;

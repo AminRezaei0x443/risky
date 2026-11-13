@@ -1,9 +1,8 @@
-//! risky-elf: ELF64 RISC-V loader.
+//! Risky-elf: ELF64 RISC-V loader.
 //!
-//! M0: parse ELF64 LSB, validate machine/class/endian, map `PT_LOAD`
-//! segments into a `ContigArena` (from `risky-memory`), surface entry
-//! point and a symbol map (for riscv-tests `tohost`/`fromhost`
-//! detection).
+//! Parses little-endian ELF64, validates the target, and loads `PT_LOAD`
+//! segments through the guest memory interface. Exposes entry points and
+//! symbols for runtime setup and guest inspection.
 //!
 //! Enable `linux` for Linux-style argv/envp/auxv stack setup.
 //! The default loader maps guest segments without a Linux process environment.

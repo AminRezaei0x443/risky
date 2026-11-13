@@ -1,4 +1,4 @@
-//! Mutable instance state and the M0 run loop.
+//! Mutable instance state and the run loop.
 
 use crate::caps::{
     CapCheck, CapDecision, CapMediator, Caps, DenyReason, Manifest, ManifestError, Mediator,
@@ -45,7 +45,7 @@ pub enum RunOutcome {
         /// Raw `tohost` payload — encoded `(failcode << 1) | 1`; 1 == pass.
         raw: u64,
     },
-    /// M12.11: the capability layer requested a hard abort — a gate
+    /// the capability layer requested a hard abort — a gate
     /// returned [`CapDecision::Halt`] (e.g.
     /// [`RuntimeConfig::halt_on_cap_deny`] escalating a denial). The
     /// guest did **not** execute the offending syscall and the run
@@ -130,24 +130,23 @@ pub struct RuntimeConfig {
     pub mode: RunMode,
     /// Execution engine for the ergonomic [`Runtime::run`] /
     /// [`Runtime::call`] entry points. Default: [`Engine::best`]
-    /// (Jit on aarch64, Fast elsewhere).
+    /// (JIT when compiled for a supported host, otherwise the fast interpreter).
     pub engine: Engine,
     /// Optional observability sink. `None` (default) means no tracing
     /// overhead. Set via [`RuntimeConfig::with_tracer`].
     pub tracer: Option<Arc<dyn Tracer>>,
     /// Capabilities granted to the guest. **Default is [`Caps::empty`] —
-    /// secure-by-default (M13.6)**: `host_alloc` and boundary-crossing
+    /// default-deny**: `host_alloc` and boundary-crossing
     /// syscalls (openat/connect/getrandom/…) are denied unless explicitly
-    /// granted. Pre-M13 callers opt back into the old behavior with
-    /// [`Caps::permissive_legacy`]; the conformance suite and bench fixtures
-    /// do exactly that.
+    /// granted. [`Caps::permissive_legacy`] explicitly grants broad access
+    /// for trusted workloads.
     pub caps: Caps,
     /// Plugin manifest — declares the capabilities the plugin requires.
     /// Validated against `caps` at instantiate time; mismatches fail
     /// fast with [`RuntimeError::ManifestUnsatisfied`]. Default is
     /// [`Manifest::empty`] (no requirements, no validation).
     pub manifest: Manifest,
-    /// M12.11: escalate capability denials to a hard run abort. When
+    /// Escalate capability denials to a hard run abort. When
     /// `true`, a syscall the mediator denies ends the run with
     /// [`RunOutcome::Halted`] instead of returning `-EPERM` to the
     /// guest and continuing. Default `false` (soft-deny) — the guest
@@ -220,7 +219,7 @@ impl RuntimeConfig {
     }
 
     /// Fluent setter for the granted [`Caps`]. Default:
-    /// [`Caps::permissive_legacy`] (M13.1; enforcement lands in M13.2).
+    /// [`Caps::empty`]; grant only the capabilities the guest needs.
     #[must_use]
     pub fn with_caps(mut self, caps: Caps) -> Self {
         self.caps = caps;
@@ -236,8 +235,8 @@ impl RuntimeConfig {
         self
     }
 
-    /// Fluent setter for [`halt_on_cap_deny`](Self::halt_on_cap_deny)
-    /// (M12.11). `true` turns capability denials into hard run aborts.
+    /// Fluent setter for [`halt_on_cap_deny`](Self::halt_on_cap_deny).
+    /// `true` turns capability denials into hard run aborts.
     #[must_use]
     pub fn with_halt_on_cap_deny(mut self, halt: bool) -> Self {
         self.halt_on_cap_deny = halt;
@@ -384,10 +383,7 @@ impl RuntimeBuilder {
         self
     }
 
-    /// Grant capabilities. Default (M13.1):
-    /// [`Caps::permissive_legacy`]; new code should construct via
-    /// [`Caps::empty`] and grant explicitly. Enforcement lands in
-    /// M13.2.
+    /// Grant capabilities. The default is [`Caps::empty`].
     #[must_use]
     pub fn caps(mut self, caps: Caps) -> Self {
         self.cfg.caps = caps;
@@ -404,7 +400,7 @@ impl RuntimeBuilder {
         self
     }
 
-    /// M12.11: escalate capability denials to a hard run abort
+    /// Escalate capability denials to a hard run abort
     /// ([`RunOutcome::Halted`]) instead of a guest-visible `-EPERM`.
     /// Default: off (soft-deny).
     #[must_use]
@@ -487,8 +483,7 @@ pub struct Runtime<H: SyscallHandler = DefaultHandler, M: LoaderMemory = ContigA
     /// [`Runtime::reset`].
     limit_state: LimitState,
     /// Capability mediator built from [`RuntimeConfig::caps`] at
-    /// instantiate time. Consulted by [`Runtime::host_alloc`] (M13.2);
-    /// future M13.x will also gate syscalls through it.
+    /// instantiation. Consulted for host allocation and guest syscall dispatch.
     mediator: Arc<dyn Mediator>,
     /// Shared predecoded ops; cloned cheaply (Arc) per instance.
     predecoded: Arc<Predecoded>,
@@ -503,8 +498,7 @@ pub struct Runtime<H: SyscallHandler = DefaultHandler, M: LoaderMemory = ContigA
     /// dispatch for a PC pays the shared cache's `RwLock` cost; later
     /// dispatches in this Runtime hit the local map directly. Stores
     /// the raw `fn` pointer for one-load dispatch + an Arc to keep the
-    /// backing JitEntry alive past any shared-cache evictions (we
-    /// never evict in M6, but this is the safe pattern).
+    /// backing JitEntry alive independently of the shared cache.
     #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     jit_local: std::collections::HashMap<u64, Option<JitLocalEntry>>,
     /// Module-shared hybrid AOT image. Only ContigArena dispatches it;
@@ -588,7 +582,7 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
             RunMode::Userspace => None,
         };
 
-        // M25.1: configure the handler's brk/mmap region for EVERY
+        // configure the handler's brk/mmap region for EVERY
         // construction path (not just the LinuxLike-default `instantiate`).
         // Without this a custom handler saw `mmap_top = 0` and returned
         // `-4096` from guest `mmap` — which glibc-static uses as a valid
@@ -673,7 +667,7 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
             cfg,
             limit_state: LimitState::new(),
             predecoded: module.predecoded.clone(),
-            // SparsePages JIT (M10.6 → M11.9): use the Module's dedicated
+            // SparsePages JIT : use the Module's dedicated
             // SparsePages cache (`jit_cache_sparse`), compiled for
             // `BackendKind::SparsePages`. It is kept separate from the
             // ContigArena cache so a backend mismatch can never dispatch
@@ -701,7 +695,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     /// longer needed. LIFO frees fully reclaim the address space; out-
     /// of-order frees leak until the runtime is reset.
     ///
-    /// **M13.2 gating:** consults the capability [`Mediator`] before
+    /// **Capability gating:** consults the capability [`Mediator`] before
     /// allocating. Returns [`AllocError::Denied`] when `Cap::Mem` is
     /// not granted by the runtime's [`Caps`].
     ///
@@ -716,7 +710,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
         match decision {
             CapDecision::Allow => self.syscalls.host_alloc(len),
             // Halt degrades to a deny here: host_alloc happens outside a
-            // run, so there is nothing to abort (M12.11).
+            // run, so there is nothing to abort.
             CapDecision::Deny(_) | CapDecision::Halt(_) => Err(AllocError::Denied),
         }
     }
@@ -861,11 +855,11 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
         }
     }
 
-    /// M13.5/M13.7: consult the capability mediator before a boundary-crossing
+    /// Consult the capability mediator before a boundary-crossing
     /// syscall, firing the `on_cap_check` audit hook for the (single) final
-    /// decision. M13.7 adds `openat` path-scope: even when the `File` *kind*
+    /// decision. Also checks `openat` path scope: even when the `File` *kind*
     /// is granted, the target path must match a granted `Cap::File` pattern.
-    /// M12.11: when [`RuntimeConfig::halt_on_cap_deny`] is set, a `Deny` from
+    /// When [`RuntimeConfig::halt_on_cap_deny`] is set, a `Deny` from
     /// either check escalates to `Halt` — the audit hook sees the final
     /// (escalated) decision.
     fn gate_syscall(&self, nr: u64, args: &[u64; 6]) -> CapDecision {
@@ -924,7 +918,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                 return None;
             }
             CapDecision::Halt(reason) => {
-                // M12.11 hard abort: the syscall does not execute; PC stays
+                // hard abort: the syscall does not execute; PC stays
                 // at the ecall so the halt site is inspectable.
                 self.finalize_run_state(state);
                 return Some(RunOutcome::Halted(reason));
@@ -1239,7 +1233,7 @@ pub enum CallResult {
     Trapped(Trap),
     /// Hit a resource limit before returning.
     LimitReached(&'static str),
-    /// The capability layer hard-aborted the call (M12.11) — see
+    /// The capability layer hard-aborted the call — see
     /// [`RunOutcome::Halted`].
     Halted(DenyReason),
 }

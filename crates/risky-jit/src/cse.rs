@@ -1,4 +1,4 @@
-//! Intra-block CSE + load forwarding (M8.4).
+//! Intra-block CSE + load forwarding.
 //!
 //! Runs over a single IR block. Two passes are fused into one walk:
 //!
@@ -39,7 +39,7 @@
 //!
 //! - **Size-exact forwarding only.** A `sd` followed by `lw` returns
 //!   the sign-extended low 32 bits of the stored value, which we
-//!   could materialize with an `Sxtw`-equivalent op. M8.4 ships the
+//! could materialize with an `Sxtw`-equivalent op. This pass handles the
 //!   exact-size case (`sd`→`ld`, `sw`→`lw`/`lwu`, etc.) since that's
 //!   the push-pop pattern. Mixed widths fall through.
 
@@ -156,7 +156,7 @@ pub fn run(block: &mut Block) {
 }
 
 /// Are a Store of `stored` and a Load of `loaded` the exact-same
-/// width? M8.4 only forwards exact-size matches; mixed widths fall
+/// width? The pass only forwards exact-size matches; mixed widths fall
 /// through to the helper.
 fn load_matches_store(stored: StoreSize, loaded: LoadKind) -> bool {
     matches!(
@@ -201,7 +201,7 @@ fn remap_op(op: IrOp, remap: &[ValueId]) -> IrOp {
             retired_before,
         },
 
-        // M10.7 ALU completion.
+        // ALU completion.
         IrOp::Sll(a, b) => IrOp::Sll(r(a), r(b)),
         IrOp::Srl(a, b) => IrOp::Srl(r(a), r(b)),
         IrOp::Sra(a, b) => IrOp::Sra(r(a), r(b)),
@@ -263,7 +263,7 @@ mod tests {
         assert_eq!(canonical_for_a, canonical_for_c);
     }
 
-    /// M10.7: shifts in the IR get the same CSE treatment as adds.
+    /// shifts in the IR get the same CSE treatment as adds.
     /// Two `SrlI(x, 12)` ops with the same SSA source canonicalize
     /// to a single value.
     #[test]
@@ -278,7 +278,7 @@ mod tests {
         assert_eq!(b.live_out[0].1, b.live_out[1].1);
     }
 
-    /// M10.7: multiply by the same register pair dedupes.
+    /// multiply by the same register pair dedupes.
     #[test]
     fn cse_dedupes_equivalent_mul() {
         let mut b = empty_block();

@@ -1,7 +1,9 @@
-//! risky-core: CPU state, decode, reference interpreter, traps, memory contract.
+//! RISC-V CPU state, decoding, interpreters, and guest memory contracts.
 //!
-//! v0 ships [`Xlen64`] and [`Cpu64`]. The [`Xlen`] trait exists so future
-//! width profiles slot in without refactor.
+//! [`Cpu64`] represents one RV64 guest hart. [`step`] fetches and executes an
+//! instruction; [`step_with_instr`] executes an already decoded instruction.
+//! The host-call contract lives in [`host`], independently of Linux adapters.
+//! Native dispatch metadata is included only with the `jit` feature.
 
 #![no_std]
 extern crate alloc;

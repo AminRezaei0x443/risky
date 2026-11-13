@@ -1,0 +1,71 @@
+{
+  "recorded_at_utc": "2026-11-13T17:55:38.073344+00:00",
+  "source_commit": "26257e862f173c5f4f31377f5057d9c87bddf9fe",
+  "source_dirty": true,
+  "source_sha256": "7ee13603c1a898f3872af08a21a0c6c7ad113ac24799110378ae55c27bd05dd3",
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "platform": "Linux-6.8.0-90-generic-x86_64-with-glibc2.39",
+  "cpu": "AMD Ryzen 5 3600 6-Core Processor",
+  "guest_sha256": {
+    "python": "b7564a8b0df46332019ae133cf71fafc007ccf8e5fb492886cd749a1b8436d29",
+    "javascript": "537c3b1ea53b3fee716b8299f0bcaed8003e2c3afe13a6b06c0447b695f53be6"
+  },
+  "measurement": "fresh-process wall time including ELF read/decode, arena setup, language startup, report, and exit; build excluded",
+  "warmup_processes_per_configuration": 1,
+  "cpu_pinned": false,
+  "persistent_native_cache": false,
+  "results": [
+    {
+      "language": "python",
+      "engine": "fast",
+      "features": "linux",
+      "samples_ms": [
+        7054.981,
+        7031.544,
+        7023.773,
+        7058.971,
+        7083.727
+      ],
+      "median_ms": 7054.981
+    },
+    {
+      "language": "javascript",
+      "engine": "fast",
+      "features": "linux",
+      "samples_ms": [
+        59.505,
+        56.965,
+        59.865,
+        59.395,
+        59.544
+      ],
+      "median_ms": 59.505
+    },
+    {
+      "language": "python",
+      "engine": "jit",
+      "features": "linux,jit",
+      "samples_ms": [
+        3387.706,
+        3378.316,
+        3365.084,
+        3394.681,
+        3366.865
+      ],
+      "median_ms": 3378.316
+    },
+    {
+      "language": "javascript",
+      "engine": "jit",
+      "features": "linux,jit",
+      "samples_ms": [
+        169.75,
+        166.781,
+        165.927,
+        165.785,
+        168.313
+      ],
+      "median_ms": 166.781
+    }
+  ]
+}

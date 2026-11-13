@@ -1,10 +1,10 @@
-//! M30 — host policy engine + capability drift.
+//! Host policy engine + capability drift.
 //!
 //! A capsule *declares* a [`ManifestSpec`]; the host *decides* a [`Policy`]
 //! (its grant ceiling). The effective grant is `manifest ∩ policy`: the host
 //! can only ever **narrow**, never widen. [`Policy::restrict`] computes it, and
 //! the whole thing rests on [`subsumes`], the capability-subsumption relation
-//! (the capsule-grammar analogue of the runtime's M13.8 scope checks).
+//! (the capsule-grammar analogue of the runtime's scope checks).
 //!
 //! [`manifest_diff`] reports capability drift between two capsule versions — the
 //! review artifact that gates an upgrade.

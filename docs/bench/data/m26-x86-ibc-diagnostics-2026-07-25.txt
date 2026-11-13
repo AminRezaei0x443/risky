@@ -1,5 +1,0 @@
-suite=cpython workload=startup sample=diagnostic RESULT engine=ibc-stats load_ms=80.4 instantiate_ms=7.9 wall_ms=693.1 total_ms=781.4 instr=62139209 mips=89.7 ok=true outcome=Exited(0) out="42" ibc_hits=1142044 ibc_misses=551479 ibc_budget_exits=32
-suite=cpython workload=sum2m sample=diagnostic RESULT engine=ibc-stats load_ms=81.7 instantiate_ms=7.7 wall_ms=1393.1 total_ms=1482.6 instr=530148925 mips=380.5 ok=true outcome=Exited(0) out="1999999000000" ibc_hits=21133344 ibc_misses=555865 ibc_budget_exits=3767
-suite=cpython workload=sort100k sample=diagnostic RESULT engine=ibc-stats load_ms=81.2 instantiate_ms=7.8 wall_ms=1176.3 total_ms=1265.4 instr=273248227 mips=232.3 ok=true outcome=Exited(0) out="0 999983" ibc_hits=7772365 ibc_misses=2568781 ibc_budget_exits=616
-suite=micropython workload=fib25 sample=diagnostic RESULT engine=risky-jit wall_ms=493.8 instr=226459605 exit=ok out="75025" ibc_hits=5222506 ibc_misses=729522 ibc_budget_exits=0
-suite=qjs workload=loop_sum2m sample=diagnostic RESULT engine=risky-jit wall_ms=1309.9 instr=880406800 exit=ok out="1999999000000" ibc_hits=34030267 ibc_misses=4014991 ibc_budget_exits=0

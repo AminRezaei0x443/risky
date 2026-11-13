@@ -1,4 +1,4 @@
-//! M31.2/3 — deterministic record & replay.
+//! Deterministic record and replay tests.
 
 use risky_runtime::{
     Engine, Module, ModuleConfig, ReplayVerdict, RuntimeConfig, record, replay,

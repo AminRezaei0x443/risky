@@ -1,8 +1,11 @@
-//! RV64I decoder. Pure function: `u32 -> Instr` (or `Illegal`).
+//! Decode 32-bit RISC-V instruction encodings.
 //!
-//! v0 covers the unprivileged RV64I base. M/A/F/D/C land in M1.
+//! The decoder recognizes the supported RV64 integer, multiply/divide, atomic,
+//! floating-point, and CSR instructions. Compressed instructions are expanded by
+//! [`crate::rvc::decompress`] before decoding. Unsupported encodings become
+//! [`Instr::Illegal`].
 
-/// Decoded RV64I instruction. Field naming matches the ISA manual.
+/// Decoded RISC-V instruction. Field naming matches the ISA manual.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Instr {
     // ---- U-type
@@ -90,7 +93,7 @@ pub enum Instr {
     Remuw { rd: u8, rs1: u8, rs2: u8 },
 
     // ---- A extension (aq/rl are accepted but currently behave as barriers
-    // in single-hart mode; we don't carry them per-Instr in M1).
+    // in single-hart mode; they are not retained in `Instr`).
     LrW { rd: u8, rs1: u8 },
     LrD { rd: u8, rs1: u8 },
     ScW { rd: u8, rs1: u8, rs2: u8 },
@@ -137,7 +140,7 @@ pub enum Instr {
     Fsw { rs1: u8, rs2: u8, imm: i64 },
     Fsd { rs1: u8, rs2: u8, imm: i64 },
 
-    // ---- F: arithmetic (rm in funct3; we ignore it for M1 and use Rust default RNE)
+    // ---- F: arithmetic (rounding-mode handling is delegated to the interpreter).
     FaddS { rd: u8, rs1: u8, rs2: u8 },
     FsubS { rd: u8, rs1: u8, rs2: u8 },
     FmulS { rd: u8, rs1: u8, rs2: u8 },
@@ -209,7 +212,7 @@ pub enum Instr {
     FleD { rd: u8, rs1: u8, rs2: u8 },
     FclassD { rd: u8, rs1: u8 },
 
-    // ---- M2 macro-op fusion. Each variant covers a fixed-length pair of
+    // ---- macro-op fusion. Each variant covers a fixed-length pair of
     // original instructions; the predecoder marks the slot with `length`
     // equal to the sum of the original lengths (typically 8). If a branch
     // targets the second of the pair directly, that slot still holds the
@@ -230,7 +233,7 @@ pub enum Instr {
 }
 
 /// Decode one 32-bit RV64I word. Returns [`Instr::Illegal`] for anything
-/// outside RV64I (M/A/F/D/C land in M1).
+/// outside the supported instruction set.
 #[inline]
 pub fn decode(raw: u32) -> Instr {
     let opcode = raw & 0x7f;
@@ -539,7 +542,7 @@ fn decode_op_fp(_raw: u32, rd: u8, rs1: u8, rs2: u8, funct3: u8, funct7: u8) -> 
 }
 
 fn decode_amo(raw: u32, rd: u8, rs1: u8, rs2: u8, funct3: u8) -> Instr {
-    // funct7 is split: bits [31:27] = funct5, [26:25] = aq/rl (ignored in M1).
+    // funct7 is split: bits [31:27] = funct5, [26:25] = aq/rl (ignored in the single-hart model).
     let funct5 = ((raw >> 27) & 0x1f) as u8;
     match (funct3, funct5) {
         (0b010, 0b00010) if rs2 == 0 => Instr::LrW { rd, rs1 },

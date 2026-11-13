@@ -1,8 +1,4 @@
-//! Drive the reference interpreter directly against SparsePages to prove
-//! the backend is integration-ready. Runtime-level wiring (so the
-//! upstream conformance corpus runs on SparsePages too) is M4 work, but
-//! this test demonstrates GuestMemory parity at the interpreter
-//! interface.
+//! Exercise instruction interpretation with sparse guest memory.
 
 use risky_core::{Cpu64, StepOutcome, Trap, step};
 use risky_memory::{Perm, SparsePages};

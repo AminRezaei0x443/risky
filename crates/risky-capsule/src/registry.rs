@@ -1,8 +1,8 @@
-//! M35 — signed capsule registry with a pull-time policy gate.
+//! Signed capsule registry with a pull-time policy gate.
 //!
 //! A filesystem-backed registry stores signed capsules. `push` verifies the
 //! signature before storing; `pull` re-verifies against a trusted signer set
-//! **and refuses any capsule whose manifest exceeds local policy** (M30
+//! **and refuses any capsule whose manifest exceeds local policy** (
 //! [`Policy::admits`]). That is the supply-chain control point: an
 //! over-privileged or untrusted capsule never reaches the runtime.
 

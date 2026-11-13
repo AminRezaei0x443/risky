@@ -1,4 +1,4 @@
-//! M15: a *tiny script-language runtime* — a real, if minimal, guest
+//! A *tiny script-language runtime* — a real, if minimal, guest
 //! interpreter that validates the full embedding stack end-to-end. The host
 //! stages an expression string into guest memory and calls `eval_expr`; the
 //! guest parses and evaluates it (a recursive-descent integer calculator with
@@ -6,7 +6,7 @@
 //!
 //! This is deliberately a calculator, not a JS/Python port — but it is a
 //! genuine guest-side language runtime exercising parse → eval → host-return,
-//! which is exactly the M15 "validate the whole stack" goal.
+//! including parsing, evaluation, and return-value handling.
 #![no_std]
 #![no_main]
 

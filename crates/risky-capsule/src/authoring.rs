@@ -1,7 +1,7 @@
-//! M33 — the authoring bridge: a friendly JSON manifest (emitted by the Python
+//! The authoring bridge: a friendly JSON manifest (emitted by the Python
 //! SDK's `@tool` decorator) parsed into a [`ManifestSpec`].
 //!
-//! The signed wire format is `postcard` (M29); this module is the *authoring*
+//! The signed wire format is `postcard`; this module is the *authoring*
 //! surface, so tool authors never hand-write postcard or serde's
 //! externally-tagged enums. A `@tool(...)` decorator emits `ToolManifest` JSON;
 //! `capsule build` parses it here and produces the signed capsule.

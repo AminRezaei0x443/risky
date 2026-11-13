@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# M28.1.2 — quickjs-ng MODERN-feature solidity.
-# The M28.1 matrix stressed compute; this one stresses the ng-era JS surface
+# quickjs-ng MODERN-feature solidity.
+# The matrix stressed compute; this one stresses the ng-era JS surface
 # (async/await, generators, Proxy, classes, destructuring/spread, Symbol/WeakMap,
 # optional chaining/nullish, BigInt64Array) — proving quickjs-ng's modern
 # language features run correctly under risky, bit-exact vs qemu-riscv64.
@@ -8,7 +8,7 @@ set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 QJS="$here/qjs"
-SHOW="$root/target/release/examples/runtime_showdown"
+SHOW="$root/lab/runtime-comparisons/target/release/examples/runtime_showdown"
 MEM=268435456
 QEMU=qemu-riscv64-static
 

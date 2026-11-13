@@ -1,4 +1,4 @@
-//! M31.1 — tamper-evident, hash-chained audit log.
+//! Tamper-evident, hash-chained audit log.
 //!
 //! [`AuditLog`] is a [`Tracer`] that records every syscall, capability
 //! decision, and limit trip as an append-only chain: each [`AuditRecord`]

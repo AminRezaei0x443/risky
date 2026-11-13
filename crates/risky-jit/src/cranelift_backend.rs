@@ -1,23 +1,9 @@
-//! M24 — experimental Cranelift optimizing tier (feature `cranelift`).
+//! Experimental Cranelift compilation, enabled by the `cranelift` feature.
 //!
-//! Translates risky's per-block IR ([`crate::ir::Block`]) through
-//! Cranelift instead of the hand-written stack-slot emitter. Two wins
-//! over the baseline x86_64 `compile_ir` (measured in
-//! `docs/bench/cranelift-draft.md` and `-cranelift-tier.md`):
-//!
-//! - **Coverage** — compiles the `Div`/`Rem`/`Mulh*` (and full-width
-//!   shift) IR shapes the stack-slot backend bails on (`compile_ir`
-//!   returns `None` for them).
-//! - **Quality** — register-allocates instead of spilling every SSA
-//!   value; ~4× faster exec, ~8× smaller code.
-//!
-//! Cost: ~140× slower compile, so this is a **tier-2** promoted for hot
-//! blocks, never the cold-start default (see `docs/roadmap-m22-m24.md`
-//! M24). This module produces raw machine-code bytes in risky's own
-//! [`CompiledBlock`] shape. M24.3: blocks are **link-capable** — the
-//! Cranelift body is wrapped in the standard linked-exit shell
-//! (`x86_64::wrap_linked_body`), so hot chains tail-jump between blocks
-//! instead of round-tripping through the dispatch loop per block.
+//! Translates supported guest blocks through Cranelift and returns native bytes
+//! in [`CompiledBlock`] form. Linked block exits use the baseline dispatcher ABI.
+//! Compilation is selective; unsupported operations fall back to the baseline
+//! backend. See the selection predicates for supported block shapes.
 
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,7 +18,7 @@ use crate::ir::{self, Block, IrOp, Terminator, ValueId};
 use crate::x86_64::CompiledBlock;
 use risky_core::Instr;
 
-/// Coverage counters (M24 measurement): how many IR blocks the JIT
+/// Coverage counters (measurement): how many IR blocks the JIT
 /// lowered, and how many the cranelift tier compiled (the rest bail to
 /// the stack-slot backend — memory-op / indirect / unsupported shapes).
 static BLOCKS_SEEN: AtomicU64 = AtomicU64::new(0);
@@ -52,7 +38,7 @@ pub fn coverage() -> (u64, u64) {
     (BLOCKS_HIT.load(Ordering::Relaxed), BLOCKS_SEEN.load(Ordering::Relaxed))
 }
 
-/// M24.3 selectivity gate: only blocks with at least this many guest
+/// selectivity gate: only blocks with at least this many guest
 /// instructions route through Cranelift. Tiny blocks can't amortize the
 /// wrapper call + register reload/spill at the block boundary (or the
 /// ~140× compile cost), and measured *slower* than the stack-slot backend
@@ -197,7 +183,7 @@ impl Tr<'_> {
 }
 
 // ---------------------------------------------------------------------------
-// M24.3b — direct (Instr-level) translation with guest memory support.
+// direct (Instr-level) translation with guest memory support.
 //
 // Unlike `compile_ir_cranelift` (which consumes the post-CSE IR and must
 // bail on memory ops because the IR does not carry per-instruction
@@ -400,7 +386,7 @@ pub(crate) fn direct_supported(i: &Instr) -> bool {
     )
 }
 
-/// M24.3b: direct Instr→CLIF translation of one block, including guest
+/// direct Instr→CLIF translation of one block, including guest
 /// loads/stores via the ContigArena fast windows. Returns a link-capable
 /// [`CompiledBlock`] (wrapped by `wrap_linked_body`), or `None` when the
 /// block contains an unsupported instruction or an indirect terminator.

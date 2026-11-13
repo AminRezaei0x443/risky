@@ -1,4 +1,4 @@
-//! M27 hybrid-AOT runtime integration: artifact -> W^X image -> fallback
+//! Hybrid-AOT runtime integration: artifact -> W^X image -> fallback
 //! dispatcher, including the exact-fuel terminal path.
 
 #![cfg(all(feature = "cranelift", target_arch = "x86_64"))]

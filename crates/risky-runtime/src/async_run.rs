@@ -132,7 +132,7 @@ where
     }
     let saved = rt.cfg.limits.instruction_limit;
     // `instruction_limit` caps cumulative retired across the Runtime's
-    // lifetime (M12.7). Bound this slice's cumulative cap to the
+    // lifetime. Bound this slice's cumulative cap to the
     // smaller of the user's overall cap and "current retired + slice
     // budget."  `0` means "unlimited" in `Limits`.
     let cumulative_now = rt.limit_state().retired;

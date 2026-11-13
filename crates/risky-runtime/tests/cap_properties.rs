@@ -1,4 +1,4 @@
-//! M22 assurance groundwork: capability-logic soundness as randomized
+//! Assurance groundwork: capability-logic soundness as randomized
 //! property tests. These are the concrete first artifacts of the
 //! formal-verification track — each is a property a later Kani/creusot
 //! proof would discharge exhaustively; here we check it against a large

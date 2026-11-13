@@ -1,4 +1,4 @@
-//! `capsule` — sign, verify, and inspect capsules (M29.3).
+//! `capsule` — sign, verify, and inspect capsules.
 //!
 //! ```text
 //! capsule keygen  <key-file>

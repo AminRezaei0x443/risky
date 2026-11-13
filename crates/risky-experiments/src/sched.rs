@@ -1,4 +1,4 @@
-//! M19 — deterministic green-thread scheduler.
+//! Deterministic green-thread scheduler.
 //!
 //! Guest threads (`clone`-spawned, pthread-shaped) are multiplexed on
 //! **one host thread**, preempted at a fixed instruction quantum — the
@@ -10,7 +10,7 @@
 //!
 //! This module is the scheduler **protocol**, modeled independently of
 //! CPU execution so it is exhaustively testable (and is the artifact
-//! the M22 TLA+ spec mirrors). A thread's behavior is a script of
+//! the TLA+ spec mirrors). A thread's behavior is a script of
 //! [`Action`]s; [`Scheduler::run`] interprets them against a shared
 //! futex word-map, producing a deterministic trace. In the full runtime
 //! each `Action` corresponds to a slice of real guest execution

@@ -12,7 +12,7 @@
 //!     .engine(Engine::best())
 //!     .limits(Limits { instruction_limit: 10_000_000, ..Limits::default() })
 //!     .build(&module)?;
-//! let outcome = rt.run();
+//! let outcome = rt.run_engine();
 //! println!("{outcome:?}");
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
@@ -26,10 +26,9 @@
 //! Optional features: `linux` supplies LinuxLike and the Linux initial stack;
 //! `jit` enables the native baseline JIT; `sparse`, `snapshot`, `typed`,
 //! `audit`, and `image-cache` add their respective APIs. `cranelift` and
-//! `experimental-async` remain experimental. See `docs/REHAUL.md` for migration.
+//! `experimental-async` remain experimental.
 //!
-//! This release line changes feature defaults and module locations. The stable
-//! target is the small embedding surface: [`Module`], [`Runtime`], checked
+//! The embedding surface consists of: [`Module`], [`Runtime`], checked
 //! memory, host calls, limits, and capability mediation. Optional APIs are
 //! available only when their feature is enabled.
 //!
@@ -168,7 +167,7 @@ pub use risky_core::{ExitReason, Trap};
 #[cfg(feature = "linux")]
 pub use risky_syscall::LinuxLike;
 
-/// Diagnostic surface for the JIT block cache — used by the M8
+/// Diagnostic surface for the JIT block cache — used by the
 /// profiling spike to inspect per-block host-bytes/guest-ops ratios.
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub use jit::BlockStat;

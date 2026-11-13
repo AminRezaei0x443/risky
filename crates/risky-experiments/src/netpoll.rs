@@ -1,15 +1,15 @@
-//! M21 — nonblocking I/O, polling, and mediated networking.
+//! Nonblocking I/O, polling, and mediated networking.
 //!
 //! Two independent pieces, both testable without a guest:
 //!
-//! - **In-sandbox plumbing** ([`Pipe`], [`EventFd`], [`Poller`]) — guest
-//!   -internal readiness primitives that need no capability (a guest
+//! - **Internal readiness** ([`Pipe`], [`EventFd`], [`Poller`]) —
+//!   primitives that need no capability (a guest
 //!   talking to itself). The poller is the core an `epoll`/`ppoll`
 //!   syscall maps onto, and its "nobody ready" result is the
-//!   [`Slice::IoWait`](crate::netpoll::PollResult::WouldBlock) shape the
+//!   [`PollResult::WouldBlock`] shape the
 //!   experimental async layer parks on.
 //! - **Mediated networking** ([`Dialer`], [`Resolver`], [`connect`]) —
-//!   every outbound connection is checked against [`Cap::Net`](crate::Cap::Net)
+//!   Every outbound connection is checked against [`Cap::Net`](risky_runtime::Cap::Net)
 //!   scope at *connect* time (the name, pre-resolution, so a resolver
 //!   can't smuggle a name-scoped grant past), then routed through an
 //!   embedder-supplied `Dialer`. The default `DenyDialer` denies all.

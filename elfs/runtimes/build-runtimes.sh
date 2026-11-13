@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M15/M16: build REAL language runtimes (MicroPython + QuickJS) as static
+# build REAL language runtimes (MicroPython + QuickJS) as static
 # RV64 Linux ELFs that run under risky's LinuxLike. Reproduces the binaries
 # checked into this directory (which are .gitignore'd because they're large).
 #

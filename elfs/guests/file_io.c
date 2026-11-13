@@ -1,4 +1,4 @@
-/* M18 end-to-end guest: read /data/in.txt, copy to /data/out.txt.
+/* End-to-end guest: read /data/in.txt, copy to /data/out.txt.
  * Freestanding — raw RV64 Linux syscalls, no libc. Built by build.sh;
  * exercised by crates/risky-runtime/tests/guest_file_io.rs. */
 static long sys(long n, long a0, long a1, long a2, long a3) {

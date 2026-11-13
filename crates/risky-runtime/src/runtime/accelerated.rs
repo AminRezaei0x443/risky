@@ -12,12 +12,11 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
     /// block to exit; the runtime then takes one interpreter step and
     /// re-enters the JIT lookup loop.
     ///
-    /// Native-JIT host + ContigArena only. Other backends should use
-    /// [`run_fast`](Self::run_fast) until their backend lands.
+    /// Available with the `jit` feature on x86_64 and AArch64 hosts.
     pub fn run_jit(&mut self) -> RunOutcome {
         let mut state = self.limit_state.clone();
         let pre = self.predecoded.clone();
-        // M24.5: the trace JIT (opt-in via RISKY_TRACE) records hot loops and
+        // the trace JIT (opt-in via RISKY_TRACE) records hot loops and
         // runs them as one Cranelift function. Engine state is a run-local so
         // this needs no struct/constructor changes.
         #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
@@ -186,9 +185,8 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[cfg(feature = "sparse")]
 impl<H: SyscallHandler> Runtime<H, SparsePages> {
-    /// M10.6: SparsePages-backed JIT. Uses a private (per-Runtime)
-    /// JIT cache compiled with `BackendKind::SparsePages`. Memory
-    /// ops route through helpers — no inline fast path until M10.6b.
+    /// Run native blocks compiled for sparse guest memory. Instances share
+    /// the module cache; memory-cache misses use checked helpers.
     ///
     /// Falls back to the interpreter on unsupported instructions
     /// (same shape as the `ContigArena` flavor).

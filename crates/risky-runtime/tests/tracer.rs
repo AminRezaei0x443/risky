@@ -114,7 +114,7 @@ fn no_tracer_by_default() {
         .expect("add_one(7) should return 8");
 }
 
-/// M12.10: the syscall hook now receives the argument registers, not just the
+/// the syscall hook now receives the argument registers, not just the
 /// number — so the capability layer can gate by argument. The `hello` fixture
 /// does `write(fd=1, buf, len=17)`; assert the tracer observes those args.
 #[test]

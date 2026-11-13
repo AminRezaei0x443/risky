@@ -1,10 +1,10 @@
 ---------------------------- MODULE FutexMutex ----------------------------
-\* M22 formal model of the M19 futex wait/wake protocol
-\* (risky-runtime::sched). Threads contend for a mutex built on a futex,
+\* Finite model of the experimental futex wait/wake protocol
+\* (risky_experiments::sched). Threads contend for a mutex built on a futex,
 \* using EXACTLY the scheduler's semantics:
 \*   - acquire: if the futex word is 0 (free), atomically take it (0->1)
 \*     and enter the critical section; else FUTEX_WAIT — block, appending
-\*     to the waiter QUEUE. The check-and-block atomicity is the M19
+\*     to the waiter QUEUE. The check-and-block atomicity is the
 \*     lost-wakeup guard ("block only if mem[addr] still == expected").
 \*   - release: store 0, then FUTEX_WAKE the HEAD of the waiter queue —
 \*     FIFO / tid-order wake, exactly as the scheduler wakes waiters in a

@@ -1,5 +1,5 @@
 //! Tiny RV64I program: writes "hello from risky\n" via the write(2) syscall,
-//! then exits 0. Validates the M1 syscall path end-to-end (no libc).
+//! then exits 0. Validates the syscall path end-to-end (no libc).
 
 #![no_std]
 #![no_main]

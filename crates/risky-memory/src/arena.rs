@@ -219,7 +219,7 @@ impl ContigArena {
         Ok(())
     }
 
-    /// Change permissions on a previously mapped exact range. M0 keeps this
+    /// Change permissions on a previously mapped exact range. Keeps this
     /// strict — partial overlap is rejected.
     pub fn protect(&mut self, addr: u64, len: usize, perm: Perm) -> Result<(), MemFault> {
         let end = addr.wrapping_add(len as u64);
