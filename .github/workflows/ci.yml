@@ -121,3 +121,10 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y gcc-riscv64-linux-gnu
       - run: bash scripts/build-riscv-tests.sh
       - run: cargo test --locked -p risky-runtime --features linux,jit --test upstream_riscv_tests -- --nocapture
+      - name: Compare integer execution with Sail
+        if: matrix.runner == 'ubuntu-24.04'
+        run: |
+          curl --fail --location --retry 3 https://github.com/riscv/sail-riscv/releases/download/0.16/sail-riscv-Linux-x86_64.tar.gz -o "$RUNNER_TEMP/sail.tar.gz"
+          echo "f9bb8a32b8f3eddbdf69b3a29d96dff4ba1e77f45877165e0478418367da6bee  $RUNNER_TEMP/sail.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/sail.tar.gz" -C "$RUNNER_TEMP"
+          SAIL_RISCV="$RUNNER_TEMP/sail-riscv-Linux-x86_64/bin/sail_riscv_sim" bash scripts/check-sail-integer.sh
