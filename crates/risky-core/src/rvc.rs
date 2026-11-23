@@ -1,14 +1,41 @@
-//! RVC (compressed) decoder. Each compressed instruction maps to a
-//! canonical 32-bit RV64IMC form per the spec; we emit that form and
-//! let the existing `decode` fn handle execution semantics.
+//! Expansion of 16-bit compressed (RVC) instructions.
 //!
-//! Returns `0` for reserved/illegal encodings — `0` is `Illegal` to the
-//! base decoder.
+//! [`decompress`] maps each RV64C instruction to its equivalent 32-bit
+//! encoding, which [`decode`](crate::decode()) then decodes. A compressed
+//! instruction behaves exactly like its expansion, except that it is 2 bytes
+//! long.
 
-/// Decompress one 16-bit RVC instruction to its canonical 32-bit form.
+/// Expand the 16-bit compressed instruction `c` to its equivalent 32-bit
+/// encoding.
 ///
-/// Returns `0` (illegal) for reserved encodings, FP-only instructions
-/// while F/D are unimplemented, and anything not in RV64C.
+/// Covers RV64C, including the double-precision loads and stores (`C.FLD`,
+/// `C.FSD`, `C.FLDSP`, `C.FSDSP`). Returns 0, which
+/// [`decode`](crate::decode()) treats as illegal, for:
+///
+/// - reserved encodings: the all-zero halfword, `C.ADDI4SPN`, `C.ADDI16SP`,
+///   or `C.LUI` (any `rd`) with a zero immediate, `C.ADDIW`, `C.LWSP`,
+///   `C.LDSP`, or `C.JR` with register `x0`, and the reserved opcode slots;
+/// - any `c` whose low two bits are `0b11`, which is not a compressed
+///   instruction.
+///
+/// HINT encodings expand to instructions with no architectural effect:
+/// `C.NOP` with a non-zero immediate, `C.LI`, `C.LUI`, `C.MV`, and `C.SLLI`
+/// with `rd` = `x0` become `addi x0, x0, 0`; `C.ADD` with `rd` = `x0` becomes
+/// `add x0, x0, rs2`; `C.ADDI` with a zero immediate and `C.SLLI`, `C.SRLI`,
+/// or `C.SRAI` with a zero shift amount become the same operation with a zero
+/// operand.
+///
+/// # Examples
+///
+/// ```
+/// use risky_core::{Instr, decode, rvc::decompress};
+///
+/// // c.li a0, -1  =>  addi a0, x0, -1
+/// assert_eq!(decompress(0x557d), 0xfff0_0513);
+/// assert_eq!(decode(decompress(0x557d)), Instr::Addi { rd: 10, rs1: 0, imm: -1 });
+/// // The all-zero halfword is reserved.
+/// assert_eq!(decompress(0x0000), 0);
+/// ```
 pub fn decompress(c: u16) -> u32 {
     let c = c as u32;
     let op = c & 0x3;
@@ -126,14 +153,15 @@ pub fn decompress(c: u16) -> u32 {
                 }
                 encode_i(0b0010011, REG_SP, 0b000, REG_SP, imm)
             } else {
-                // c.lui rd, nzimm  (rd != 0,2)
-                if rd == 0 {
-                    return encode_i(0b0010011, 0, 0b000, 0, 0); // HINT -> nop
-                }
+                // c.lui rd, nzimm  (rd != 0,2). nzimm == 0 is reserved for
+                // every rd; rd == 0 with nzimm != 0 is a HINT.
                 let imm6 = (bits(c, 12, 12) << 5) | bits(c, 6, 2);
                 let imm = sext18(imm6 << 12);
                 if imm == 0 {
                     return 0;
+                }
+                if rd == 0 {
+                    return encode_i(0b0010011, 0, 0b000, 0, 0); // HINT -> nop
                 }
                 encode_u(0b0110111, rd, imm)
             }
@@ -231,7 +259,10 @@ pub fn decompress(c: u16) -> u32 {
             let rd_rs1 = bits(c, 11, 7) as u8;
             let rs2 = bits(c, 6, 2) as u8;
             match (bit12, rd_rs1, rs2) {
-                (0, 0, _) => 0,
+                // c.jr x0 is reserved.
+                (0, 0, 0) => 0,
+                // c.mv x0, rs2 (rs2 != 0) is a HINT -> nop.
+                (0, 0, _) => encode_i(0b0010011, 0, 0b000, 0, 0),
                 (0, r, 0) => {
                     // c.jr rs1   (rs1 != 0): jalr x0, rs1, 0
                     encode_i(0b1100111, 0, 0b000, r, 0)

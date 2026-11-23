@@ -1,9 +1,11 @@
-//! Reference interpreter for RV64I.
+//! Reference interpreter for RV64GC user-mode code.
 //!
-//! One instruction per [`step`] call. Engines for whole-program execution
-//! live in `risky-runtime`; this stays a pure step function so the
-//! reference engine can be reused by tests, fuzzers, and differential
-//! harnesses.
+//! Each call to [`step`], [`step_fast`], or [`step_with_instr`] executes at
+//! most one instruction (or one fused pair). Run loops, limits, and syscall
+//! dispatch belong to the caller, such as `risky-runtime`, so tests, fuzzers,
+//! and differential harnesses can drive the same interpreter directly. See
+//! [`Instr`] for per-instruction semantics and implementation-defined
+//! behavior.
 
 use crate::cpu::{Cpu64, Reservation};
 use crate::decode::{Instr, decode};
@@ -12,18 +14,55 @@ use crate::predecode::Predecoded;
 use crate::rvc::decompress;
 use crate::trap::Trap;
 
-/// What happened in this step.
+/// Result of one interpreter step.
 #[derive(Clone, Debug)]
 pub enum StepOutcome {
-    /// Stepped one instruction; CPU state advanced.
+    /// The instruction completed: [`Cpu64::pc`] holds the address of the next
+    /// instruction and [`Cpu64::instret`] has been incremented.
     Ok,
-    /// Architectural trap. CPU PC points at the trapping instruction.
+    /// The instruction trapped. [`Cpu64::pc`] and [`Cpu64::instret`] are
+    /// unchanged.
     Trapped(Trap),
 }
 
-/// Step one instruction using the predecoded slot table. Falls back to
-/// [`step`] (full fetch + decode) if the PC is outside any predecoded
-/// region — useful for guest-modified pages once SMC is allowed.
+/// Execute the instruction at `cpu.pc` from its slot in `pre`, or fall back to
+/// [`step`] if `pre` has no slot there.
+///
+/// Executing a slot does not fetch from `mem`: execute permission is not
+/// checked, and writes to guest memory made after `pre` was built are not
+/// seen. The fallback to [`step`] happens when `cpu.pc` is outside every
+/// region, odd, or at a [`Slot::MID`](crate::Slot::MID) parcel (see
+/// [`Predecoded::slot`]). Otherwise the result and side effects are those of
+/// [`step`]; a fused slot advances `pc` by 8 and `instret` by 2.
+///
+/// # Examples
+///
+/// ```
+/// use risky_core::{Cpu64, Predecoded, PredecodedRegion, StepOutcome, step_fast};
+/// use risky_memory::{ContigArena, Perm};
+///
+/// let code: Vec<u8> = [
+///     0x1234_50b7u32, // lui  x1, 0x12345
+///     0x6780_8093,    // addi x1, x1, 0x678
+/// ]
+/// .iter()
+/// .flat_map(|w| w.to_le_bytes())
+/// .collect();
+///
+/// let mut mem = ContigArena::new(0, 0x10000);
+/// mem.map(0x1000, 0x1000, Perm::RX).unwrap();
+/// mem.write_bytes_unchecked(0x1000, &code).unwrap();
+///
+/// let mut pre = Predecoded::new();
+/// pre.push_region(PredecodedRegion::from_bytes(0x1000, &code));
+///
+/// let mut cpu = Cpu64::new();
+/// cpu.pc = 0x1000;
+/// // The LUI + ADDI pair was fused, so one step executes both.
+/// assert!(matches!(step_fast(&mut cpu, &mut mem, &pre), StepOutcome::Ok));
+/// assert_eq!(cpu.x(1), 0x1234_5678);
+/// assert_eq!((cpu.pc, cpu.instret), (0x1008, 2));
+/// ```
 #[inline]
 pub fn step_fast<M: GuestMemory>(
     cpu: &mut Cpu64,
@@ -38,10 +77,23 @@ pub fn step_fast<M: GuestMemory>(
     }
 }
 
-/// Execute an already-decoded instruction. The `length` parameter (2 or 4)
-/// is the PC-advance for fall-through; control-flow ops override it.
-/// `raw` is only consulted on `Illegal` traps — pass 0 from predecoded
-/// callers since the original bytes have been discarded.
+/// Execute `instr` as the instruction at address `pc`, which is normally
+/// `cpu.pc`.
+///
+/// `length` is the instruction's size in bytes: 2 or 4 for a decoded
+/// instruction, 8 for a fused variant. The fall-through address is
+/// `pc + length`, and `JAL`, `JALR`, and [`Instr::FusedAuipcJalr`] write that
+/// address as the link value.
+///
+/// On success, sets `cpu.pc` to the next instruction's address and adds 1 to
+/// `cpu.instret` (2 for a fused variant, regardless of `length`). On a trap,
+/// `cpu.pc` and `cpu.instret` are unchanged.
+///
+/// Memory is not read to fetch `instr`. The one exception is
+/// [`Instr::Illegal`]: to report the same [`Trap::IllegalInstruction`] value
+/// as [`step`], this function reads the encoding at `pc` from `mem` (with
+/// [`GuestMemory::fetch_u16`] and, for a 32-bit instruction,
+/// [`GuestMemory::fetch_u32`]). If that fetch fails, `raw` is 0.
 #[inline]
 pub fn step_with_instr<M: GuestMemory>(
     cpu: &mut Cpu64,
@@ -50,15 +102,71 @@ pub fn step_with_instr<M: GuestMemory>(
     instr: Instr,
     length: u64,
 ) -> StepOutcome {
+    if matches!(instr, Instr::Illegal) {
+        // Callers such as the predecoded engines no longer hold the raw
+        // bytes; read them back so the trap matches what `step` reports.
+        let raw = illegal_encoding(mem, pc);
+        return StepOutcome::Trapped(Trap::IllegalInstruction { pc, raw });
+    }
     execute(cpu, mem, pc, 0, instr, length)
 }
 
-/// Step one instruction (RV64I, optionally RVC compressed).
+/// Encoding reported as `raw` in [`Trap::IllegalInstruction`] for the
+/// instruction at `pc`: the 16-bit halfword zero-extended if its low two bits are not
+/// `0b11`, otherwise the 32-bit word, or 0 if the fetch fails.
+fn illegal_encoding<M: GuestMemory>(mem: &M, pc: u64) -> u32 {
+    match mem.fetch_u16(pc) {
+        Ok(lo) if (lo & 0b11) != 0b11 => u32::from(lo),
+        Ok(_) => mem.fetch_u32(pc).unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+/// Fetch, decode, and execute the instruction at `cpu.pc`.
 ///
-/// Fetches 16 bits to detect length. If the low two bits are not `0b11`
-/// the instruction is compressed: decompress to canonical 32-bit form,
-/// decode, execute, advance PC by 2. Otherwise fetch the full word,
-/// decode, execute, advance by 4.
+/// Fetches a 16-bit parcel with [`GuestMemory::fetch_u16`]. If its low two
+/// bits are not `0b11`, it is a compressed instruction: it is expanded with
+/// [`decompress`] and executed with a length of 2. Otherwise the 32-bit word is
+/// fetched with [`GuestMemory::fetch_u32`] and executed with a length of 4.
+///
+/// Returns [`StepOutcome::Ok`] if the instruction completed, with `cpu.pc` at
+/// the next instruction and `cpu.instret` incremented. Returns
+/// [`StepOutcome::Trapped`] otherwise, with `cpu.pc` and `cpu.instret`
+/// unchanged; every fetch failure, including a misaligned `pc`, is reported as
+/// [`Trap::InstructionFault`]. See [`Instr`] for the semantics of each
+/// instruction and the traps it can raise.
+///
+/// # Examples
+///
+/// ```
+/// use risky_core::{Cpu64, StepOutcome, Trap, step};
+/// use risky_memory::{ContigArena, Perm};
+///
+/// let program: Vec<u8> = [
+///     0x02a0_0093u32, // addi x1, x0, 42
+///     0x0000_0073,    // ecall
+/// ]
+/// .iter()
+/// .flat_map(|w| w.to_le_bytes())
+/// .collect();
+///
+/// let mut mem = ContigArena::new(0, 0x10000);
+/// mem.map(0x1000, 0x1000, Perm::RX).unwrap();
+/// mem.write_bytes_unchecked(0x1000, &program).unwrap();
+///
+/// let mut cpu = Cpu64::new();
+/// cpu.pc = 0x1000;
+/// assert!(matches!(step(&mut cpu, &mut mem), StepOutcome::Ok));
+/// assert_eq!(cpu.x(1), 42);
+/// assert_eq!(cpu.pc, 0x1004);
+///
+/// // ECALL traps without advancing `pc`; the caller services it.
+/// assert!(matches!(
+///     step(&mut cpu, &mut mem),
+///     StepOutcome::Trapped(Trap::EnvCall { pc: 0x1004 })
+/// ));
+/// assert_eq!((cpu.pc, cpu.instret), (0x1004, 1));
+/// ```
 pub fn step<M: GuestMemory>(cpu: &mut Cpu64, mem: &mut M) -> StepOutcome {
     let pc = cpu.pc;
     let Ok(lo) = mem.fetch_u16(pc) else {
@@ -66,9 +174,10 @@ pub fn step<M: GuestMemory>(cpu: &mut Cpu64, mem: &mut M) -> StepOutcome {
     };
     if (lo & 0b11) != 0b11 {
         // Compressed: decompress to canonical 32-bit form, execute, +2.
-        let raw = decompress(lo);
-        let instr = decode(raw);
-        execute(cpu, mem, pc, raw, instr, 2)
+        // `raw` is only reported for an illegal instruction, where it is
+        // the original halfword rather than the (zero) expansion.
+        let instr = decode(decompress(lo));
+        execute(cpu, mem, pc, u32::from(lo), instr, 2)
     } else {
         // Full 32-bit instruction.
         let Ok(raw) = mem.fetch_u32(pc) else {
@@ -430,7 +539,7 @@ fn execute<M: GuestMemory>(
                 Ok(v) => v,
                 Err(e) => return StepOutcome::Trapped(load_fault(pc, addr, e)),
             };
-            cpu.reservation = Some(Reservation { addr, size: 4 });
+            cpu.set_reservation(Reservation { addr, size: 4 });
             cpu.set_x(rd, v as i32 as i64 as u64);
         }
         Instr::LrD { rd, rs1 } => {
@@ -442,7 +551,7 @@ fn execute<M: GuestMemory>(
                 Ok(v) => v,
                 Err(e) => return StepOutcome::Trapped(load_fault(pc, addr, e)),
             };
-            cpu.reservation = Some(Reservation { addr, size: 8 });
+            cpu.set_reservation(Reservation { addr, size: 8 });
             cpu.set_x(rd, v);
         }
         Instr::ScW { rd, rs1, rs2 } => {
@@ -460,7 +569,7 @@ fn execute<M: GuestMemory>(
                 cpu.set_x(rd, 1);
             }
             // SC always clears the reservation, whether it succeeded or not.
-            cpu.reservation = None;
+            cpu.clear_reservation();
         }
         Instr::ScD { rd, rs1, rs2 } => {
             let addr = cpu.x(rs1);
@@ -476,7 +585,7 @@ fn execute<M: GuestMemory>(
             } else {
                 cpu.set_x(rd, 1);
             }
-            cpu.reservation = None;
+            cpu.clear_reservation();
         }
 
         // ---- A extension: AMO ops. Each loads old, computes new, stores new,
@@ -583,9 +692,9 @@ fn execute<M: GuestMemory>(
         //
         // Implementation note: we use Rust's native f32/f64 ops, which give
         // IEEE 754 round-to-nearest-even behavior matching the default rm.
-        // The `rm` field in funct3 is currently ignored — only the default
-        // rounding mode is honored. FCSR exception flags (NV, DZ, OF, UF,
-        // NX) are best-effort; full tracking comes with a softfloat backend.
+        // The `rm` field in funct3 is ignored — only round-to-nearest-even
+        // is honored. FCSR exception flags (NV, DZ, OF, UF, NX) are
+        // best-effort.
 
         Instr::Flw { rd, rs1, imm } => {
             let addr = cpu.x(rs1).wrapping_add(imm as u64);
@@ -701,14 +810,17 @@ fn execute<M: GuestMemory>(
         }
 
         // ---- F conversions (set NV on out-of-range/NaN; NX on inexact)
-        Instr::FcvtWS  { rd, rs1 } => { let v = f32::from_bits(cpu.read_f32_bits(rs1)); cpu.raise_fflags(fcvt_flags(v, i32::MIN as f64, i32::MAX as f64)); cpu.set_x(rd, f32_to_w(v) as i64 as u64); }
-        Instr::FcvtWuS { rd, rs1 } => { let v = f32::from_bits(cpu.read_f32_bits(rs1)); cpu.raise_fflags(fcvt_flags(v, 0.0, u32::MAX as f64)); cpu.set_x(rd, f32_to_wu(v) as i32 as i64 as u64); }
-        Instr::FcvtLS  { rd, rs1 } => { let v = f32::from_bits(cpu.read_f32_bits(rs1)); cpu.raise_fflags(fcvt_flags(v, i64::MIN as f64, i64::MAX as f64)); cpu.set_x(rd, f32_to_l(v) as u64); }
-        Instr::FcvtLuS { rd, rs1 } => { let v = f32::from_bits(cpu.read_f32_bits(rs1)); cpu.raise_fflags(fcvt_flags(v, 0.0, u64::MAX as f64)); cpu.set_x(rd, f32_to_lu(v)); }
-        Instr::FcvtSW  { rd, rs1 } => cpu.write_f32_bits(rd, (cpu.x(rs1) as i32 as f32).to_bits()),
-        Instr::FcvtSWu { rd, rs1 } => cpu.write_f32_bits(rd, ((cpu.x(rs1) as u32) as f32).to_bits()),
-        Instr::FcvtSL  { rd, rs1 } => cpu.write_f32_bits(rd, (cpu.x(rs1) as i64 as f32).to_bits()),
-        Instr::FcvtSLu { rd, rs1 } => cpu.write_f32_bits(rd, (cpu.x(rs1) as f32).to_bits()),
+        Instr::FcvtWS  { rd, rs1 } => { let v = f32::from_bits(cpu.read_f32_bits(rs1)); cpu.raise_fflags(fcvt_flags(f64::from(v), FCVT_W_RANGE)); cpu.set_x(rd, f32_to_w(v) as i64 as u64); }
+        Instr::FcvtWuS { rd, rs1 } => { let v = f32::from_bits(cpu.read_f32_bits(rs1)); cpu.raise_fflags(fcvt_flags(f64::from(v), FCVT_WU_RANGE)); cpu.set_x(rd, f32_to_wu(v) as i32 as i64 as u64); }
+        Instr::FcvtLS  { rd, rs1 } => { let v = f32::from_bits(cpu.read_f32_bits(rs1)); cpu.raise_fflags(fcvt_flags(f64::from(v), FCVT_L_RANGE)); cpu.set_x(rd, f32_to_l(v) as u64); }
+        Instr::FcvtLuS { rd, rs1 } => { let v = f32::from_bits(cpu.read_f32_bits(rs1)); cpu.raise_fflags(fcvt_flags(f64::from(v), FCVT_LU_RANGE)); cpu.set_x(rd, f32_to_lu(v)); }
+        // int -> float rounds to nearest-even (Rust `as`); NX when the
+        // integer is not exactly representable. Converting the rounded
+        // float back to i128 is exact, so a mismatch means inexact.
+        Instr::FcvtSW  { rd, rs1 } => { let v = i128::from(cpu.x(rs1) as i32); let f = v as f32; cpu.raise_fflags(int_cvt_nx(f as i128, v)); cpu.write_f32_bits(rd, f.to_bits()); }
+        Instr::FcvtSWu { rd, rs1 } => { let v = i128::from(cpu.x(rs1) as u32); let f = v as f32; cpu.raise_fflags(int_cvt_nx(f as i128, v)); cpu.write_f32_bits(rd, f.to_bits()); }
+        Instr::FcvtSL  { rd, rs1 } => { let v = i128::from(cpu.x(rs1) as i64); let f = v as f32; cpu.raise_fflags(int_cvt_nx(f as i128, v)); cpu.write_f32_bits(rd, f.to_bits()); }
+        Instr::FcvtSLu { rd, rs1 } => { let v = i128::from(cpu.x(rs1)); let f = v as f32; cpu.raise_fflags(int_cvt_nx(f as i128, v)); cpu.write_f32_bits(rd, f.to_bits()); }
 
         // ---- D arithmetic
         Instr::FaddD { rd, rs1, rs2 } => f64_arith(cpu, rd, rs1, rs2, FOp::Add),
@@ -795,23 +907,26 @@ fn execute<M: GuestMemory>(
         }
 
         // ---- D conversions
-        Instr::FcvtWD  { rd, rs1 } => { let v = f64::from_bits(cpu.read_f64_bits(rs1)); cpu.raise_fflags(fcvt_flags(v as f32, i32::MIN as f64, i32::MAX as f64)); cpu.set_x(rd, f64_to_w(v) as i64 as u64); }
-        Instr::FcvtWuD { rd, rs1 } => { let v = f64::from_bits(cpu.read_f64_bits(rs1)); cpu.raise_fflags(fcvt_flags(v as f32, 0.0, u32::MAX as f64)); cpu.set_x(rd, f64_to_wu(v) as i32 as i64 as u64); }
-        Instr::FcvtLD  { rd, rs1 } => { let v = f64::from_bits(cpu.read_f64_bits(rs1)); cpu.raise_fflags(fcvt_flags(v as f32, i64::MIN as f64, i64::MAX as f64)); cpu.set_x(rd, f64_to_l(v) as u64); }
-        Instr::FcvtLuD { rd, rs1 } => { let v = f64::from_bits(cpu.read_f64_bits(rs1)); cpu.raise_fflags(fcvt_flags(v as f32, 0.0, u64::MAX as f64)); cpu.set_x(rd, f64_to_lu(v)); }
+        Instr::FcvtWD  { rd, rs1 } => { let v = f64::from_bits(cpu.read_f64_bits(rs1)); cpu.raise_fflags(fcvt_flags(v, FCVT_W_RANGE)); cpu.set_x(rd, f64_to_w(v) as i64 as u64); }
+        Instr::FcvtWuD { rd, rs1 } => { let v = f64::from_bits(cpu.read_f64_bits(rs1)); cpu.raise_fflags(fcvt_flags(v, FCVT_WU_RANGE)); cpu.set_x(rd, f64_to_wu(v) as i32 as i64 as u64); }
+        Instr::FcvtLD  { rd, rs1 } => { let v = f64::from_bits(cpu.read_f64_bits(rs1)); cpu.raise_fflags(fcvt_flags(v, FCVT_L_RANGE)); cpu.set_x(rd, f64_to_l(v) as u64); }
+        Instr::FcvtLuD { rd, rs1 } => { let v = f64::from_bits(cpu.read_f64_bits(rs1)); cpu.raise_fflags(fcvt_flags(v, FCVT_LU_RANGE)); cpu.set_x(rd, f64_to_lu(v)); }
+        // 32-bit integers are always exact in f64; 64-bit ones may round.
         Instr::FcvtDW  { rd, rs1 } => cpu.write_f64_bits(rd, (cpu.x(rs1) as i32 as f64).to_bits()),
         Instr::FcvtDWu { rd, rs1 } => cpu.write_f64_bits(rd, ((cpu.x(rs1) as u32) as f64).to_bits()),
-        Instr::FcvtDL  { rd, rs1 } => cpu.write_f64_bits(rd, (cpu.x(rs1) as i64 as f64).to_bits()),
-        Instr::FcvtDLu { rd, rs1 } => cpu.write_f64_bits(rd, (cpu.x(rs1) as f64).to_bits()),
+        Instr::FcvtDL  { rd, rs1 } => { let v = i128::from(cpu.x(rs1) as i64); let f = v as f64; cpu.raise_fflags(int_cvt_nx(f as i128, v)); cpu.write_f64_bits(rd, f.to_bits()); }
+        Instr::FcvtDLu { rd, rs1 } => { let v = i128::from(cpu.x(rs1)); let f = v as f64; cpu.raise_fflags(int_cvt_nx(f as i128, v)); cpu.write_f64_bits(rd, f.to_bits()); }
         Instr::FcvtSD { rd, rs1 } => {
             let a_bits = cpu.read_f64_bits(rs1);
             let a = f64::from_bits(a_bits);
-            if is_snan_f64(a_bits) { cpu.raise_fflags(FFLAG_NV); }
-            let r = if a.is_nan() {
-                0x7fc0_0000 // canonical qNaN-S
+            let (r, flags) = if a.is_nan() {
+                // canonical qNaN-S; NV only for a signaling input
+                (CANONICAL_NAN_F32, if is_snan_f64(a_bits) { FFLAG_NV } else { 0 })
             } else {
-                (a as f32).to_bits()
+                let r = a as f32; // round to nearest-even
+                (r.to_bits(), f64_to_f32_flags(a, r))
             };
+            cpu.raise_fflags(flags);
             cpu.write_f32_bits(rd, r);
         }
         Instr::FcvtDS { rd, rs1 } => {
@@ -906,7 +1021,8 @@ fn f32_arith(cpu: &mut Cpu64, rd: u8, rs1: u8, rs2: u8, op: FOp) {
     };
     let mut flags = 0u32;
     if is_snan_f32(a_bits) || is_snan_f32(b_bits) { flags |= FFLAG_NV; }
-    if matches!(op, FOp::Div) && b == 0.0 && a != 0.0 && !a.is_nan() {
+    // Divide by zero: finite non-zero dividend, zero divisor (∞ / 0 is exact).
+    if matches!(op, FOp::Div) && b == 0.0 && a != 0.0 && a.is_finite() {
         flags |= FFLAG_DZ;
     }
     // Invalid operation: result is NaN but neither input was NaN.
@@ -948,13 +1064,16 @@ fn f64_arith(cpu: &mut Cpu64, rd: u8, rs1: u8, rs2: u8, op: FOp) {
     };
     let mut flags = 0u32;
     if is_snan_f64(a_bits) || is_snan_f64(b_bits) { flags |= FFLAG_NV; }
-    if matches!(op, FOp::Div) && b == 0.0 && a != 0.0 && !a.is_nan() {
+    // Divide by zero: finite non-zero dividend, zero divisor (∞ / 0 is exact).
+    if matches!(op, FOp::Div) && b == 0.0 && a != 0.0 && a.is_finite() {
         flags |= FFLAG_DZ;
     }
     if r.is_nan() && !a.is_nan() && !b.is_nan() {
         flags |= FFLAG_NV;
     }
-    if r.is_infinite() && a.is_finite() && b.is_finite() {
+    // Overflow: finite operands, infinite result. A finite non-zero value
+    // divided by zero is exactly infinite (DZ above), not an overflow.
+    if r.is_infinite() && a.is_finite() && b.is_finite() && !(matches!(op, FOp::Div) && b == 0.0) {
         flags |= FFLAG_OF | FFLAG_NX;
     }
     // NX detection via exact-error reconstruction. These tricks work
@@ -988,23 +1107,31 @@ fn f32_fma(cpu: &mut Cpu64, rd: u8, rs1: u8, rs2: u8, rs3: u8, neg: bool, sub: b
     let a_bits = cpu.read_f32_bits(rs1);
     let b_bits = cpu.read_f32_bits(rs2);
     let c_bits_raw = cpu.read_f32_bits(rs3);
+    // FNMADD is -(a*b) - c and FNMSUB is -(a*b) + c. Negating the
+    // operands, not the rounded result, gives the right sign for an exact
+    // zero result.
     let a = f32::from_bits(a_bits);
+    let a = if neg { -a } else { a };
     let b = f32::from_bits(b_bits);
-    let mut c = f32::from_bits(c_bits_raw);
-    if sub { c = -c; }
-    let mut r = libm::fmaf(a, b, c);
-    if neg { r = -r; }
+    let c = f32::from_bits(c_bits_raw);
+    let c = if sub != neg { -c } else { c };
+    let r = libm::fmaf(a, b, c);
     let mut flags = 0u32;
     if is_snan_f32(a_bits) || is_snan_f32(b_bits) || is_snan_f32(c_bits_raw) {
         flags |= FFLAG_NV;
     }
-    // 0 × ∞ in the multiply step is invalid.
+    // 0 × ∞ in the multiply step is invalid, even when the addend is a
+    // quiet NaN.
     if (a == 0.0 && b.is_infinite()) || (b == 0.0 && a.is_infinite()) {
+        flags |= FFLAG_NV;
+    }
+    // A NaN result from non-NaN operands is an invalid operation: 0 × ∞
+    // (above) or ∞ − ∞ in the addition step.
+    if r.is_nan() && !a.is_nan() && !b.is_nan() && !c.is_nan() {
         flags |= FFLAG_NV;
     }
     if !r.is_nan() && !a.is_nan() && !b.is_nan() && !c.is_nan() {
         let exact = libm::fma(a as f64, b as f64, c as f64);
-        let exact = if neg { -exact } else { exact };
         if (r as f64) != exact { flags |= FFLAG_NX; }
     }
     cpu.raise_fflags(flags);
@@ -1016,17 +1143,23 @@ fn f64_fma(cpu: &mut Cpu64, rd: u8, rs1: u8, rs2: u8, rs3: u8, neg: bool, sub: b
     let a_bits = cpu.read_f64_bits(rs1);
     let b_bits = cpu.read_f64_bits(rs2);
     let c_bits_raw = cpu.read_f64_bits(rs3);
+    // See `f32_fma`: negate the operands so an exact zero gets its sign
+    // from -(a*b) +/- c.
     let a = f64::from_bits(a_bits);
+    let a = if neg { -a } else { a };
     let b = f64::from_bits(b_bits);
-    let mut c = f64::from_bits(c_bits_raw);
-    if sub { c = -c; }
-    let mut r = libm::fma(a, b, c);
-    if neg { r = -r; }
+    let c = f64::from_bits(c_bits_raw);
+    let c = if sub != neg { -c } else { c };
+    let r = libm::fma(a, b, c);
     let mut flags = 0u32;
     if is_snan_f64(a_bits) || is_snan_f64(b_bits) || is_snan_f64(c_bits_raw) {
         flags |= FFLAG_NV;
     }
     if (a == 0.0 && b.is_infinite()) || (b == 0.0 && a.is_infinite()) {
+        flags |= FFLAG_NV;
+    }
+    // ∞ − ∞ in the addition step.
+    if r.is_nan() && !a.is_nan() && !b.is_nan() && !c.is_nan() {
         flags |= FFLAG_NV;
     }
     // NX detection: any rounding step that lost information.
@@ -1119,20 +1252,57 @@ fn fclass_f64(bits: u64) -> u64 {
     1u64 << bit
 }
 
-/// Flags to raise for FCVT-to-int (RTZ): NV if NaN or the truncated value
-/// falls outside the target type's range; else NX if there was a fractional
-/// part being discarded.
-fn fcvt_flags(v: f32, lo: f64, hi: f64) -> u32 {
-    if v.is_nan() { return FFLAG_NV; }
-    if v.is_infinite() { return FFLAG_NV; }
-    let truncated = libm::truncf(v) as f64;
-    if truncated < lo || truncated > hi { return FFLAG_NV; }
-    if v != libm::truncf(v) { FFLAG_NX } else { 0 }
+/// Representable range `[lo, hi)` of each FCVT-to-int target type. Every
+/// bound is a power of two (or zero), so it is exact in f64; the upper bound
+/// is exclusive because `MAX + 1` is the exact value, whereas `MAX as f64`
+/// rounds up to it for the 64-bit types.
+const FCVT_W_RANGE: (f64, f64) = (-2147483648.0, 2147483648.0);
+const FCVT_WU_RANGE: (f64, f64) = (0.0, 4294967296.0);
+const FCVT_L_RANGE: (f64, f64) = (-9223372036854775808.0, 9223372036854775808.0);
+const FCVT_LU_RANGE: (f64, f64) = (0.0, 18446744073709551616.0);
+
+/// Flags to raise for FCVT-to-int (RTZ): NV if `v` is NaN or infinite or
+/// its truncation falls outside `range`; else NX if a fractional part is
+/// discarded. `v` is the exact source value (f32 sources widen exactly).
+fn fcvt_flags(v: f64, range: (f64, f64)) -> u32 {
+    if v.is_nan() || v.is_infinite() { return FFLAG_NV; }
+    let truncated = libm::trunc(v);
+    if truncated < range.0 || truncated >= range.1 { return FFLAG_NV; }
+    if v != truncated { FFLAG_NX } else { 0 }
 }
 
-// ---- FCVT helpers. Clamp out-of-range values to the signed/unsigned
-// extrema per spec; NaN converts to the all-1s pattern (+max for unsigned,
-// 2^(N-1)-1 for signed).
+/// NX for an int -> float conversion: `rounded` is the converted float cast
+/// back to an integer (exact), `exact` the source integer.
+#[inline]
+fn int_cvt_nx(rounded: i128, exact: i128) -> u32 {
+    if rounded == exact { 0 } else { FFLAG_NX }
+}
+
+/// Flags for FCVT.S.D of a non-NaN `a` already rounded to `r`
+/// (nearest-even). NX when inexact; OF (with NX) when a finite input rounds
+/// to infinity; UF (with NX) when the result is tiny and inexact, with
+/// tininess detected after rounding as RISC-V specifies.
+fn f64_to_f32_flags(a: f64, r: f32) -> u32 {
+    if a.is_infinite() || f64::from(r) == a {
+        return 0;
+    }
+    if r.is_infinite() {
+        return FFLAG_OF | FFLAG_NX;
+    }
+    // Tiny after rounding: `a` rounded to 24 significant bits with an
+    // unbounded exponent lies below the smallest normal f32 (2^-126).
+    // Scaling by 2^64 is exact in f64 and moves values near 2^-126 into the
+    // f32 normal range, so the f32 cast rounds to 24 bits there.
+    const SCALE: f64 = 18446744073709551616.0; // 2^64
+    let m = a.abs();
+    let tiny = m < f64::from(f32::MIN_POSITIVE)
+        && ((m * SCALE) as f32) < f32::MIN_POSITIVE * (SCALE as f32);
+    if tiny { FFLAG_UF | FFLAG_NX } else { FFLAG_NX }
+}
+
+// ---- FCVT helpers. Truncate toward zero and clamp out-of-range values to
+// the target type's extrema per spec; NaN converts to the maximum value
+// (2^N-1 for unsigned, 2^(N-1)-1 for signed).
 fn f32_to_w(v: f32) -> i32 {
     if v.is_nan() { return i32::MAX; }
     if v >= i32::MAX as f32 { return i32::MAX; }
