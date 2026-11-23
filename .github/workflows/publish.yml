@@ -19,7 +19,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo package --locked --workspace --exclude risky-experiments --exclude mcp-plugin-example
+      - run: cargo check --locked --workspace --all-targets
+      - name: Check the contents of each release package
+        run: |
+          for crate in risky-core risky-memory risky-elf risky-syscall risky-jit risky-runtime risky-capsule risky-cli risky-gateway; do
+            cargo package --locked --list -p "$crate"
+          done
 
   publish:
     if: inputs.publish && github.ref_type == 'tag'

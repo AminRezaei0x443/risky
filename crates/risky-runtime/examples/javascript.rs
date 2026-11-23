@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     config.argv = [
         "qjs",
         "-e",
-        include_str!("../../../examples/javascript/report.js"),
+        include_str!("guests/report.js"),
     ]
     .iter()
     .map(|arg| arg.as_bytes().to_vec())

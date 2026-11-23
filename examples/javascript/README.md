@@ -1,6 +1,6 @@
 # JavaScript guest
 
-Run [report.js](report.js) using a static RISC-V QuickJS-NG interpreter embedded in
+Run [report.js](../../crates/risky-runtime/examples/guests/report.js) using a static RISC-V QuickJS-NG interpreter embedded in
 Rust. The [launcher](../../crates/risky-runtime/examples/javascript.rs) passes the
 script through `-e`, captures output, and checks the guest exit status. It exposes
 no host filesystem and grants no network or process capability. It grants

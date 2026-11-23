@@ -76,7 +76,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         ..RuntimeConfig::default()
     };
-    let mount = HostDirFs::new("input").map_err(std::io::Error::other)?;
+    let mount = HostDirFs::new("input")?;
     let mut handler = LinuxLike::new().with_vfs(MountTable::new().mount("/data", mount));
     handler.passthrough_io = false;
 
