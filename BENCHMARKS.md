@@ -6,20 +6,20 @@ request count, total duration, and slowest route before accepting a sample.
 
 ## Latest measurements
 
-Measured on 2026-11-13 with an AMD Ryzen 5 3600, Linux x86_64, and Rust 1.98.1.
+Measured on 2026-11-23 with an AMD Ryzen 5 3600, Linux x86_64, and Rust 1.98.1.
 Guests are CPython 3.12.3 and QuickJS-NG v0.11.0. Builds use Cargo's release profile.
 
 | Guest | Engine | Median wall time | Observed range |
 | --- | --- | ---: | ---: |
-| Python | Fast interpreter | 7,054.981 ms | 7,023.773–7,083.727 ms |
-| Python | Baseline JIT | 3,378.316 ms | 3,365.084–3,394.681 ms |
-| JavaScript | Fast interpreter | 59.505 ms | 56.965–59.865 ms |
-| JavaScript | Baseline JIT | 166.781 ms | 165.785–169.750 ms |
+| Python | Fast interpreter | 7,416.700 ms | 7,387.478–7,453.510 ms |
+| Python | Baseline JIT | 3,854.468 ms | 3,825.503–3,927.610 ms |
+| JavaScript | Fast interpreter | 56.030 ms | 55.894–60.283 ms |
+| JavaScript | Baseline JIT | 185.421 ms | 183.366–205.388 ms |
 
 [Raw samples and environment metadata](benchmarks/languages.json) include guest
-binary hashes and a source digest. The run used working-tree changes over the
-recorded base commit; the source digest identifies the measured Rust sources,
-Cargo manifests, lockfile, guest scripts, and benchmark runner.
+binary hashes and a source digest. The run used a clean checkout of the recorded
+commit; the source digest identifies the measured Rust sources, Cargo manifests,
+lockfile, guest scripts, and benchmark runner.
 
 Each configuration has one discarded warmup process followed by five measured
 fresh processes. Timings include process startup, ELF loading and decoding, guest
@@ -28,11 +28,12 @@ is included for JIT runs; the Cargo build is excluded. No persistent native cach
 is configured. Python reserves a 512 MiB guest arena; JavaScript reserves 256 MiB.
 
 The host filesystem cache is warm. CPU affinity is not pinned, and the host is not
-isolated from other workloads. Five samples describe this run rather than a
-statistical performance guarantee. These are whole-example latency measurements,
-not steady-state instruction throughput or comparisons with native Python,
-Node.js, containers, or other emulators. The JIT is slower on this short JavaScript
-example when its compilation cost is included.
+isolated from other workloads; its load average was about 3.5 during this run.
+Five samples describe this run rather than a statistical performance guarantee.
+These are whole-example latency measurements, not steady-state instruction
+throughput or comparisons with native Python, Node.js, containers, or other
+emulators. The JIT is slower on this short JavaScript example when its
+compilation cost is included.
 
 ## Reproduce
 
