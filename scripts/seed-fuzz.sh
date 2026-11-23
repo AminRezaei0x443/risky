@@ -1,14 +1,44 @@
 #!/usr/bin/env bash
+# Build fixtures and write starting corpora for the fuzz targets.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 bash elfs/build.sh hello arith bench
-for target in elf_parse module_from_elf; do
+fixtures="elfs/hello/target/riscv64imac-unknown-none-elf/release/hello
+elfs/arith/target/riscv64imac-unknown-none-elf/release/arith
+elfs/bench/target/riscv64imac-unknown-none-elf/release/callable"
+
+# ELF parsing and module construction: valid images and a truncated header.
+for target in elf_parse module_from_elf elf_load; do
     corpus="fuzz/corpus/$target"
     mkdir -p "$corpus"
-    for fixture in hello arith; do
-        cp "elfs/$fixture/target/riscv64imac-unknown-none-elf/release/$fixture" "$corpus/$fixture"
+    for fixture in $fixtures; do
+        cp "$fixture" "$corpus/$(basename "$fixture")"
     done
-    cp elfs/bench/target/riscv64imac-unknown-none-elf/release/callable "$corpus/callable"
     head -c 32 "$corpus/hello" > "$corpus/truncated-header"
 done
+
+# Engine differential: raw text sections of real programs.
+objcopy=${RISCV_PREFIX:-riscv64-linux-gnu-}objcopy
+mkdir -p fuzz/corpus/engine_diff
+for fixture in $fixtures; do
+    "$objcopy" -O binary --only-section=.text "$fixture" \
+        "fuzz/corpus/engine_diff/$(basename "$fixture").text"
+done
+
+# Signed capsule decoding: one valid capsule signed with a throwaway key.
+mkdir -p fuzz/corpus/capsule_decode
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cargo run --locked -q -p risky-capsule --bin capsule -- keygen "$work/key"
+cargo run --locked -q -p risky-capsule --bin capsule -- sign \
+    elfs/hello/target/riscv64imac-unknown-none-elf/release/hello "$work/key" \
+    fuzz/corpus/capsule_decode/hello.capsule hello 1000000
+
+# Arena operations: map a writable region, write, read, and protect it.
+mkdir -p fuzz/corpus/arena_ops
+printf '\x00\x08\x18\x03\x00\x00\x00\x00\x00\x00\x00\x00'\
+'\x02\x08\x03\x00\x11\x22\x33\x44\x55\x66\x77\x88'\
+'\x03\x08\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00'\
+'\x01\x08\x18\x01\x00\x00\x00\x00\x00\x00\x00\x00'\
+'\x02\x08\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00' > fuzz/corpus/arena_ops/map-write-protect
