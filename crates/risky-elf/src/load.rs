@@ -1,16 +1,20 @@
-//! Map an ELF64 RISC-V program into a [`ContigArena`].
+//! Map RISC-V ELF64 segments through the [`LoaderMemory`] contract.
 
 use crate::parse::{Elf64, ElfError, PF_R, PF_W, PF_X, PT_LOAD, PT_TLS};
 use risky_core::{LoaderMemory, Perm};
 use std::collections::BTreeMap;
 
+/// Layout parameters for loading a guest image.
 #[derive(Clone, Debug)]
 pub struct LoadOptions {
+    /// Guest page size, which must be a power of two.
     pub page_size: u64,
     /// If `true`, set up a Linux-like stack with argv/envp/auxv at the top
     /// of the configured stack region.
     pub setup_linux_stack: bool,
+    /// Exclusive upper address of the optional initial stack.
     pub stack_top: u64,
+    /// Size in bytes of the optional initial stack mapping.
     pub stack_size: u64,
     /// argv passed to the guest. The first element is the program name.
     pub argv: Vec<Vec<u8>>,
@@ -34,12 +38,15 @@ impl Default for LoadOptions {
     }
 }
 
-/// RV64I + M + A + C (no F/D yet).
+/// Linux hardware-capability bits for RV64IMAC.
 pub const HWCAP_IMAC: u64 = (1 << 0) | (1 << 2) | (1 << 8) | (1 << 12);
+/// Linux hardware-capability bits for RV64IMAFDC.
 pub const HWCAP_IMAFDC: u64 = (1 << 0) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 8) | (1 << 12);
 
+/// Entry point and initial process state after loading an ELF image.
 #[derive(Clone, Debug)]
 pub struct LoadedImage {
+    /// Guest virtual address of the first instruction.
     pub entry: u64,
     /// Initial stack pointer. Meaningful when `setup_linux_stack` is true.
     pub initial_sp: u64,
@@ -49,6 +56,17 @@ pub struct LoadedImage {
     pub program_break: u64,
 }
 
+/// Map and initialize an image in guest memory.
+///
+/// Overlapping segment pages are mapped with the union of their permissions.
+/// The optional Linux initial stack is built after the segments are loaded.
+///
+/// # Errors
+///
+/// Returns an error for malformed headers, unrepresentable layouts, failed
+/// memory operations, or a Linux stack request without the `linux` feature.
+/// The caller should discard the destination on error because earlier
+/// segments may already have been mapped.
 pub fn load_into<M: LoaderMemory>(
     elf_bytes: &[u8],
     mem: &mut M,
@@ -69,7 +87,7 @@ pub fn load_into<M: LoaderMemory>(
         }
         let perm = perm_of(ph.p_flags);
         let seg_start = ph.p_vaddr & !(page - 1);
-        let seg_end = round_up(ph.p_vaddr + ph.p_memsz, page);
+        let seg_end = aligned_end(ph.p_vaddr, ph.p_memsz, page)?;
         ranges.push((seg_start, seg_end, perm));
     }
     ranges.sort_by_key(|r| r.0);
@@ -86,7 +104,7 @@ pub fn load_into<M: LoaderMemory>(
     }
     let mut highest = 0u64;
     for (start, end, perm) in &merged {
-        let len = (end - start) as usize;
+        let len = usize::try_from(end - start).map_err(|_| LoadError::InvalidLayout)?;
         mem.map(*start, len, *perm).map_err(LoadError::Mem)?;
         if *end > highest {
             highest = *end;
@@ -113,10 +131,11 @@ pub fn load_into<M: LoaderMemory>(
     let mut initial_tp = 0u64;
     let mut tls_top = highest;
     if let Some(tls_ph) = phdrs.iter().find(|p| p.p_type == PT_TLS) {
-        let tls_size = round_up(tls_ph.p_memsz, 16); // 16-byte align
+        let tls_size = aligned_end(0, tls_ph.p_memsz, 16)?;
         let tls_region_start = highest;
-        let tls_region_end = round_up(tls_region_start + tls_size, page);
-        let tls_len = (tls_region_end - tls_region_start) as usize;
+        let tls_region_end = aligned_end(tls_region_start, tls_size, page)?;
+        let tls_len = usize::try_from(tls_region_end - tls_region_start)
+            .map_err(|_| LoadError::InvalidLayout)?;
         mem.map(tls_region_start, tls_len, Perm::RW)
             .map_err(LoadError::Mem)?;
         // Copy initialized TLS image (filesz bytes); BSS portion is already 0.
@@ -136,7 +155,7 @@ pub fn load_into<M: LoaderMemory>(
         initial_tp = tls_region_start;
         tls_top = tls_region_end;
     }
-    let program_break = round_up(tls_top, page);
+    let program_break = tls_top;
 
     // ---- Stack: argv / envp / auxv setup.
     #[allow(unused_mut)]
@@ -181,9 +200,34 @@ fn perm_of(p_flags: u32) -> Perm {
     Perm(bits)
 }
 
-fn round_up(v: u64, align: u64) -> u64 {
-    (v + align - 1) & !(align - 1)
+fn aligned_end(start: u64, len: u64, align: u64) -> Result<u64, LoadError> {
+    let end = start.checked_add(len).ok_or(LoadError::InvalidLayout)?;
+    let padding = end.wrapping_neg() & (align - 1);
+    end.checked_add(padding).ok_or(LoadError::InvalidLayout)
 }
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn aligned_end_matches_wide_arithmetic() {
+        let start: u64 = kani::any();
+        let len: u64 = kani::any();
+        let shift: u32 = kani::any();
+        kani::assume(shift < 64);
+        let align = 1_u64 << shift;
+        let mask = u128::from(align) - 1;
+        let expected = (u128::from(start) + u128::from(len) + mask) & !mask;
+        let actual = aligned_end(start, len, align);
+        if let Ok(expected) = u64::try_from(expected) {
+            assert_eq!(actual.ok(), Some(expected));
+        } else {
+            assert!(matches!(actual, Err(LoadError::InvalidLayout)));
+        }
+    }
+}
+
 
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {

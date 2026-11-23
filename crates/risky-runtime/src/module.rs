@@ -168,9 +168,21 @@ struct RiskyImage {
     bytes: Vec<u8>,
 }
 
+fn executable_bytes(bytes: &[u8], vaddr: u64, offset: u64, size: u64) -> Option<&[u8]> {
+    vaddr.checked_add(size)?;
+    let start = usize::try_from(offset).ok()?;
+    let end = usize::try_from(offset.checked_add(size)?).ok()?;
+    bytes.get(start..end)
+}
+
 impl Module {
-    /// Parse an ELF into a Module — the immutable code cache that
-    /// every [`Runtime`](crate::Runtime) instantiates from.
+    /// Parse an ELF and predecode its executable segments for reuse by
+    /// every [`Runtime`](crate::Runtime) instantiated from this module.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed ELF metadata, executable segments
+    /// outside the image, or a configured native artifact that cannot be loaded.
     pub fn from_elf(bytes: impl Into<Arc<[u8]>>, cfg: &ModuleConfig) -> Result<Self, ModuleError> {
         let bytes: Arc<[u8]> = bytes.into();
         let elf = Elf64::parse(&bytes)?;
@@ -191,17 +203,9 @@ impl Module {
             if ph.p_type != PT_LOAD || (ph.p_flags & PF_X) == 0 || ph.p_filesz == 0 {
                 continue;
             }
-            let off = ph.p_offset as usize;
-            let end = off + ph.p_filesz as usize;
-            if end > bytes.len() {
-                continue;
-            }
-            // Round filesz down to even so the predecoder sees whole half-words.
-            let even_end = end & !1;
-            predecoded.push_region(PredecodedRegion::from_bytes(
-                ph.p_vaddr,
-                &bytes[off..even_end],
-            ));
+            let segment = executable_bytes(&bytes, ph.p_vaddr, ph.p_offset, ph.p_filesz)
+                .ok_or(risky_elf::ElfError::BadPhdr)?;
+            predecoded.push_region(PredecodedRegion::from_bytes(ph.p_vaddr, segment));
         }
 
         #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -292,16 +296,9 @@ impl Module {
         // parse entirely.
         let mut predecoded = Predecoded::new();
         for &(vaddr, off, filesz) in &img.exec_segments {
-            let off = off as usize;
-            let end = off.saturating_add(filesz as usize);
-            if end > img.bytes.len() {
-                continue;
-            }
-            let even_end = end & !1;
-            predecoded.push_region(PredecodedRegion::from_bytes(
-                vaddr,
-                &img.bytes[off..even_end],
-            ));
+            let segment = executable_bytes(&img.bytes, vaddr, off, filesz)
+                .ok_or(ModuleError::RiskyFormat)?;
+            predecoded.push_region(PredecodedRegion::from_bytes(vaddr, segment));
         }
         let bytes: Arc<[u8]> = img.bytes.into();
         let page_size = if cfg.page_size == 0 {
