@@ -1,14 +1,57 @@
-//! Risky-syscall: `SyscallHandler` contract + Linux-like userspace ABI.
+//! Linux RV64 userspace syscall adapter and virtual filesystems.
 //!
-//! Supports the syscalls static musl needs to start, print, and exit cleanly:
-//! `write`/`writev`, `brk`, `mmap`/`munmap`/`mprotect` (arena-carved),
-//! TTY-aware `fstat`/`ioctl`, deterministic `clock_gettime`/`getrandom`,
-//! `uname`, the `getuid` family, and a batch of accept-and-ignore stubs
-//! that libc startup pokes (`set_tid_address`, `rt_sigaction`,
-//! `set_robust_list`, `prlimit64`, etc.). Unknown syscalls return
-//! `-ENOSYS` by default.
+//! [`LinuxLike`] implements [`SyscallHandler`] for a subset of the Linux
+//! RISC-V syscall ABI: the number is in `a7`, arguments in `a0`..`a5`, and the
+//! result is written to `a0`, with failures returned as a negative errno. The
+//! [`LinuxLike`] documentation lists every handled syscall and what it does.
 //!
-//! The handler is `&mut self` so state (brk, fd table) lives with it.
+//! `LinuxLike` affects the host in two ways only:
+//!
+//! - Guest writes to fds 1 and 2 are appended to in-memory buffers and, if
+//!   [`LinuxLike::passthrough_io`] is `true` (the default), also written to
+//!   the host process's stdout and stderr.
+//! - File syscalls are forwarded to the installed [`vfs::VirtualFs`]
+//!   backend. The default backend, [`vfs::Empty`], exposes no files. Host
+//!   files become visible only through a backend such as
+//!   [`vfs_v2::HostDirFs`] that the embedder installs.
+//!
+//! Time, randomness, and process identity are fixed values: clocks read
+//! zero, `getrandom` returns zero bytes, and the guest runs as pid 1 with
+//! uid and gid 1000. `brk` and `mmap` only hand out addresses inside regions
+//! set with [`LinuxLike::configure`]; they never map, unmap, zero, or
+//! re-protect guest memory, so the embedder must map those regions
+//! read-write in advance.
+//!
+//! # Example
+//!
+//! ```
+//! use risky_core::Cpu64;
+//! use risky_memory::{ContigArena, GuestMemory, MemFault, Perm};
+//! use risky_syscall::{ENOENT, LinuxLike, SyscallContext, SyscallHandler, nr};
+//!
+//! let mut mem = ContigArena::new(0x1000, 0x1000);
+//! mem.map(0x1000, 0x1000, Perm::RW)?;
+//! mem.write_bytes(0x1000, b"hi\n")?;
+//! mem.write_bytes(0x1100, b"/etc/passwd\0")?;
+//!
+//! let mut sys = LinuxLike::new();
+//! sys.passthrough_io = false; // capture only; do not print on the host
+//! let mut cpu = Cpu64::new();
+//!
+//! // write(1, 0x1000, 3)
+//! let args = [1, 0x1000, 3, 0, 0, 0];
+//! sys.dispatch(SyscallContext { cpu: &mut cpu, mem: &mut mem, nr: nr::WRITE, args });
+//! assert_eq!(cpu.x(10), 3);
+//! assert_eq!(sys.captured_stdout, b"hi\n");
+//!
+//! // openat(AT_FDCWD, "/etc/passwd", O_RDONLY): the default VFS has no files.
+//! let args = [-100i64 as u64, 0x1100, 0, 0, 0, 0];
+//! sys.dispatch(SyscallContext { cpu: &mut cpu, mem: &mut mem, nr: nr::OPENAT, args });
+//! assert_eq!(cpu.x(10) as i64, -ENOENT);
+//! # Ok::<(), MemFault>(())
+//! ```
+
+#![warn(missing_docs)]
 
 use risky_core::GuestMemory;
 use std::io::{self, Write};
@@ -23,32 +66,172 @@ pub use risky_core::host::{
     AllocError, Deny, SyscallContext, SyscallHandler, SyscallOutcome, extract_args,
 };
 
-/// Linux-like userspace handler. Holds the brk pointer and a small fd table.
+/// Linux RV64 userspace syscall handler with a program break, an mmap
+/// address region, captured stdio, and a [`VirtualFs`] backend.
+///
+/// [`dispatch`](SyscallHandler::dispatch) reads the syscall number and
+/// arguments from the [`SyscallContext`], writes the result to `a0` (x10),
+/// and returns [`SyscallOutcome::Continue`], except for `exit` and
+/// `exit_group`. Pointer arguments are guest addresses accessed through
+/// [`GuestMemory`] with normal permission checks. A fault, or a buffer that
+/// would extend past the end of the 64-bit address space, returns `-EFAULT`
+/// unless noted otherwise. Guest buffers are copied one byte at a time, so
+/// an `-EFAULT` can follow a partial write to a guest buffer. Guest-supplied
+/// lengths never size a host allocation directly: copies are bounded or done
+/// in fixed-size chunks.
+///
+/// # Process and memory
+///
+/// - `exit` (93), `exit_group` (94): return
+///   `SyscallOutcome::Exit(a0 as i32)`. Both end the whole guest.
+/// - `brk` (214): `brk(0)` returns the current break. `brk(addr)` sets the
+///   break to `addr` if `brk_base <= addr <= brk_max` and otherwise leaves
+///   it unchanged; either way it returns the current break.
+/// - `mmap` (222): returns `-ENOSYS` for file mappings (`fd != -1` without
+///   `MAP_ANONYMOUS`), `-EINVAL` for `MAP_FIXED` with a nonzero address or a
+///   zero length, and `-ENOMEM` if the length cannot be rounded up to 4 KiB
+///   in 64 bits or the rounded length would move
+///   [`mmap_top`](Self::mmap_top) below [`mmap_floor`](Self::mmap_floor) or
+///   below 0.
+///   Otherwise it lowers `mmap_top` by the rounded length and returns the new
+///   value. The address hint, `prot`, and `offset` are ignored. The returned
+///   memory is not zeroed: a range released by `munmap` and handed out
+///   again keeps its previous contents.
+/// - `munmap` (215): returns `-EINVAL` if `len` cannot be rounded up to
+///   4 KiB in 64 bits, and 0 otherwise. If `addr == mmap_top`, raises
+///   `mmap_top` by `len` rounded up to 4 KiB, but not above the `mmap_top`
+///   last set by [`configure`](Self::configure), so ranges are reclaimed
+///   only in LIFO order. Other calls have no effect.
+/// - `mprotect` (226), `madvise` (233): return 0 and change nothing.
+///   `mprotect` does not change guest page permissions.
+///
+/// None of these calls map, unmap, or zero guest memory.
+///
+/// # Files and stdio
+///
+/// - `write` (64): fd 0 returns `-EBADF`. For fds 1 and 2, at most
+///   `0x7fff_f000` bytes (Linux `MAX_RW_COUNT`) are copied from the guest in
+///   64 KiB chunks. Each chunk is appended to
+///   [`captured_stdout`](Self::captured_stdout) or
+///   [`captured_stderr`](Self::captured_stderr) and, if
+///   [`passthrough_io`](Self::passthrough_io) is set, written and flushed to
+///   the host's stdout or stderr (host errors are ignored). The call returns
+///   the number of bytes copied; if a byte is unreadable, it stops there,
+///   after writing the bytes before it, and returns `-EFAULT` only if no
+///   byte was copied. Other fds: up to 1 MiB is read from the guest
+///   (`-EFAULT` if any of it is unreadable, with nothing written) and
+///   passed to [`VirtualFs::write`], which may write fewer bytes.
+/// - `writev` (66): fds 1 and 2 only, others return `-EBADF`. More than
+///   1024 iovecs, or an iovec length above `i64::MAX`, returns `-EINVAL`;
+///   an unreadable iovec array returns `-EFAULT`. Both are checked before
+///   anything is written. The buffers are then written like `write`, up to
+///   `0x7fff_f000` bytes in total, and the call returns the total; a fault
+///   in a buffer stops the call and returns the bytes written so far
+///   (`-EFAULT` if none).
+/// - `read` (63): fd 0 returns `-EAGAIN`. Other fds read up to
+///   `min(count, 1 MiB)` bytes with [`VirtualFs::read`] and copy them to the
+///   guest. If the copy faults, `-EFAULT` is returned after the file offset
+///   has advanced.
+/// - `readv` (65): returns `-EAGAIN` without reading.
+/// - `openat` (56): reads a NUL-terminated path of at most 4095 bytes
+///   (longer returns `-EINVAL`) and passes `dirfd`, the path, `flags`, and
+///   `mode` to [`VirtualFs::openat`].
+/// - `close` (57): fds 0-2 return 0 and stay open; other fds are passed to
+///   [`VirtualFs::close`].
+/// - `lseek` (62): fds 0-2 return `-ESPIPE`; others use
+///   [`VirtualFs::lseek`].
+/// - `fstat` (80): zeroes the 128-byte RV64 `struct stat`, then for fds 0-2
+///   sets `st_mode = S_IFCHR | 0o666`. For other fds it fills `st_ino`,
+///   `st_mode`, and `st_size` from [`VirtualFs::fstat`]; all other fields
+///   stay zero, including when the backend returns an error.
+/// - `newfstatat` (79): reads the path. An empty path returns `-ENOENT`
+///   unless `flags` has [`vfs::AT_EMPTY_PATH`], in which case `dirfd` is
+///   handled like `fstat` (or `/` is stat'ed for `AT_FDCWD`). Otherwise
+///   zeroes `struct stat` and fills it like `fstat` from
+///   [`VirtualFs::statat`]. Other flags, including `AT_SYMLINK_NOFOLLOW`,
+///   are ignored.
+/// - `getdents64` (61): returns `linux_dirent64` records (`d_ino` is always
+///   1; `d_off` counts entries returned so far on this fd) for as many
+///   entries as fit in `count` bytes, and the number of bytes written.
+///   Entries from [`VirtualFs::readdir`] that do not fit are kept per fd and
+///   returned by the next call, so none are lost; the list is fetched again
+///   only when no entries are pending, and an empty list returns 0. A
+///   buffer too small for the next entry returns `-EINVAL`, and a fault
+///   returns `-EFAULT`; neither consumes entries. `close` and a successful
+///   `lseek` on the fd discard pending entries.
+/// - `unlinkat` (35): reads the path and calls [`VirtualFs::unlinkat`] with
+///   the guest's `flags` (`AT_REMOVEDIR`).
+/// - `readlinkat` (78): returns `-EINVAL`. [`VirtualFs::readlinkat`] is not
+///   called.
+/// - `getcwd` (17): writes `"/\0"` and returns 2, or `-ERANGE` (-34) if
+///   `size < 2`.
+/// - `fcntl` (25): returns 0 for every fd and command and changes nothing.
+/// - `ioctl` (29): returns `-ENOTTY` for every request.
+///
+/// # Time, identity, and other stubs
+///
+/// - `clock_gettime` (113): writes a zero `timespec` for every clock and
+///   returns 0, even if the write faults.
+/// - `gettimeofday` (169): writes a zero `timeval` if `tv` is nonzero,
+///   ignores `tz`, and returns 0, even if the write faults.
+/// - `getrandom` (278): writes `min(len, 32 MiB - 1)` zero bytes and returns
+///   that count, or the number written before a fault (`-EFAULT` if none).
+///   The output is not random.
+/// - `uname` (160): fills the 390-byte `struct utsname` with `"Linux"`,
+///   `"risky"`, `"6.6.0-risky"`, `"#1"`, `"riscv64"`, and `"(none)"`.
+/// - `getpid` (172), `gettid` (178): return 1. `getuid`, `geteuid`,
+///   `getgid`, `getegid` (174-177): return 1000.
+/// - `set_tid_address` (96): returns 1 and does not record the address.
+/// - `set_robust_list` (99), `rt_sigaction` (134), `rt_sigprocmask` (135),
+///   `sigaltstack` (132): return 0 without writing old-value buffers. No
+///   signals are delivered.
+/// - `prlimit64` (261): if `old_limit` is nonzero, writes `RLIM_INFINITY`
+///   to both fields (faults ignored); ignores `new_limit`; returns 0.
+/// - `futex` (98): returns `-EAGAIN`. `rseq` (293): returns `-ENOSYS`.
+/// - Any other number returns `-ENOSYS` and is counted in
+///   [`unknown_counts`](Self::unknown_counts).
 pub struct LinuxLike {
-    /// Configured initial program break (top of `.bss`, page-aligned).
+    /// Lowest address `brk` accepts and the initial break. Set by
+    /// [`configure`](Self::configure).
     pub brk_base: u64,
-    /// Current program break. `brk(0)` returns this.
+    /// Current program break, returned by every `brk` call.
     pub brk_current: u64,
-    /// Upper bound for `brk` growth. Past this `brk` is no-op.
+    /// Highest address `brk` accepts. Requests above it leave the break
+    /// unchanged.
     pub brk_max: u64,
-    /// Where `mmap(NULL, ...)` carves out anonymous regions. Bumps down on
-    /// each allocation. Initialized to a configured ceiling.
+    /// Exclusive top of the unallocated part of the mmap region. Each
+    /// successful `mmap` lowers it by the page-rounded length and returns the
+    /// new value.
     pub mmap_top: u64,
-    /// Lower bound for the mmap region. mmap fails past this.
+    /// `mmap` returns `-ENOMEM` instead of lowering
+    /// [`mmap_top`](Self::mmap_top) below this address.
     pub mmap_floor: u64,
 
-    /// Bytes written to stdout/stderr — collected so embedders can see them
-    /// without going through host I/O. Empty means writes pass through.
+    /// Every byte the guest wrote to fd 1 with `write` or `writev`. Bytes are
+    /// appended whether or not [`passthrough_io`](Self::passthrough_io) is
+    /// set, and the buffer grows without limit until the embedder clears it.
     pub captured_stdout: Vec<u8>,
+    /// Every byte the guest wrote to fd 2, kept like
+    /// [`captured_stdout`](Self::captured_stdout).
     pub captured_stderr: Vec<u8>,
+    /// If `true` (the default), writes to fds 1 and 2 are also written and
+    /// flushed to the host process's stdout and stderr.
     pub passthrough_io: bool,
 
-    /// Counts of unknown syscalls (number -> count) for observability.
+    /// Number of times each unhandled syscall number was dispatched. These
+    /// calls returned `-ENOSYS`.
     pub unknown_counts: std::collections::BTreeMap<u64, u64>,
 
-    /// Virtual filesystem routing for `openat`/`close`/`read`/`lseek`/
-    /// `fstat`. Default is [`vfs::Empty`] — no files visible to the guest.
+    /// Backend for the file syscalls listed above. The default,
+    /// [`vfs::Empty`], has no files.
     pub vfs: Box<dyn VirtualFs + Send>,
+
+    /// `mmap_top` as last set by `configure`; `munmap` never raises
+    /// `mmap_top` above it. 0 if `configure` was never called.
+    mmap_ceiling: u64,
+    /// Per-fd `getdents64` state: entries read from the VFS but not yet
+    /// returned to the guest.
+    dir_cursors: std::collections::HashMap<i32, DirCursor>,
 }
 
 impl std::fmt::Debug for LinuxLike {
@@ -67,7 +250,8 @@ impl std::fmt::Debug for LinuxLike {
             .field("passthrough_io", &self.passthrough_io)
             .field("unknown_counts", &self.unknown_counts)
             .field("vfs", &"<dyn VirtualFs>")
-            .finish()
+            .field("open_dir_cursors", &self.dir_cursors.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -78,6 +262,11 @@ impl Default for LinuxLike {
 }
 
 impl LinuxLike {
+    /// Create a handler with a zero brk and mmap layout, empty capture
+    /// buffers, `passthrough_io = true`, and the [`vfs::Empty`] backend.
+    ///
+    /// Call [`configure`](Self::configure) before running a guest; the
+    /// runtime does this through [`SyscallHandler::configure_layout`].
     pub fn new() -> Self {
         Self {
             brk_base: 0,
@@ -90,20 +279,25 @@ impl LinuxLike {
             passthrough_io: true,
             unknown_counts: std::collections::BTreeMap::new(),
             vfs: Box::new(vfs::Empty),
+            mmap_ceiling: 0,
+            dir_cursors: std::collections::HashMap::new(),
         }
     }
 
-    /// Install a custom `VirtualFs`. Default is [`vfs::Empty`].
+    /// Replace the VFS backend. The previous backend, any files open in it,
+    /// and pending `getdents64` entries are dropped.
     #[must_use]
     pub fn with_vfs(mut self, vfs: impl VirtualFs + Send + 'static) -> Self {
         self.vfs = Box::new(vfs);
+        self.dir_cursors.clear();
         self
     }
 
-    /// Capture the handler's snapshotable state. `vfs` is **not** included
-    /// (it's `dyn` and may hold non-cloneable resources); embedders that
-    /// need stateful VFS snapshots wrap their VFS in their own snapshot
-    /// scheme outside this struct.
+    /// Copy every public field except [`vfs`](Self::vfs).
+    ///
+    /// Open files, file offsets, pending `getdents64` entries, and other
+    /// backend state are not captured.
+    /// Embedders that need them must snapshot the backend separately.
     pub fn snapshot(&self) -> LinuxLikeSnapshot {
         LinuxLikeSnapshot {
             brk_base: self.brk_base,
@@ -118,8 +312,9 @@ impl LinuxLike {
         }
     }
 
-    /// Restore handler state from a snapshot. Leaves the `vfs` field
-    /// untouched — see [`Self::snapshot`].
+    /// Overwrite every public field except [`vfs`](Self::vfs) with the values
+    /// in `s`. Files opened after the snapshot stay open in the backend, and
+    /// pending `getdents64` entries are kept.
     pub fn restore_from(&mut self, s: &LinuxLikeSnapshot) {
         self.brk_base = s.brk_base;
         self.brk_current = s.brk_current;
@@ -133,42 +328,82 @@ impl LinuxLike {
     }
 }
 
-/// Captured `LinuxLike` state (excluding the `vfs` field).
+/// Copy of a [`LinuxLike`]'s fields other than `vfs`, made by
+/// [`LinuxLike::snapshot`]. Each field holds the value of the [`LinuxLike`]
+/// field with the same name.
 #[derive(Clone, Debug)]
 pub struct LinuxLikeSnapshot {
+    /// See [`LinuxLike::brk_base`].
     pub brk_base: u64,
+    /// See [`LinuxLike::brk_current`].
     pub brk_current: u64,
+    /// See [`LinuxLike::brk_max`].
     pub brk_max: u64,
+    /// See [`LinuxLike::mmap_top`].
     pub mmap_top: u64,
+    /// See [`LinuxLike::mmap_floor`].
     pub mmap_floor: u64,
+    /// See [`LinuxLike::captured_stdout`].
     pub captured_stdout: Vec<u8>,
+    /// See [`LinuxLike::captured_stderr`].
     pub captured_stderr: Vec<u8>,
+    /// See [`LinuxLike::passthrough_io`].
     pub passthrough_io: bool,
+    /// See [`LinuxLike::unknown_counts`].
     pub unknown_counts: std::collections::BTreeMap<u64, u64>,
 }
 
 impl LinuxLike {
-    /// Configure the initial program break and mmap region. Called by the
-    /// runtime once the loader has placed `.bss`.
+    /// Set the `brk` range and the mmap region, and reset the break to
+    /// `brk_base`.
+    ///
+    /// `brk` will accept addresses in `[brk_base, brk_max]`, and `mmap` will
+    /// allocate downwards from `mmap_top` to `mmap_floor`. The values are not
+    /// validated and no memory is mapped: the embedder must map both regions
+    /// read-write in guest memory, because `brk` and `mmap` only return
+    /// addresses. The runtime calls this through
+    /// [`SyscallHandler::configure_layout`] after loading the ELF image.
     pub fn configure(&mut self, brk_base: u64, brk_max: u64, mmap_floor: u64, mmap_top: u64) {
         self.brk_base = brk_base;
         self.brk_current = brk_base;
         self.brk_max = brk_max;
         self.mmap_floor = mmap_floor;
         self.mmap_top = mmap_top;
+        self.mmap_ceiling = mmap_top;
     }
 }
 
 // ---- errno values (Linux RISC-V uses generic Linux errno numbers)
+/// Linux `EPERM`: operation not permitted. Syscalls return the negated value.
 pub const EPERM: i64 = 1;
+/// Linux `ENOENT`: no such file or directory.
 pub const ENOENT: i64 = 2;
+/// Linux `EBADF`: bad file descriptor.
 pub const EBADF: i64 = 9;
+/// Linux `EAGAIN`: resource temporarily unavailable.
 pub const EAGAIN: i64 = 11;
+/// Linux `ENOMEM`: out of memory.
 pub const ENOMEM: i64 = 12;
+/// Linux `EFAULT`: bad guest address.
 pub const EFAULT: i64 = 14;
+/// Linux `EINVAL`: invalid argument.
 pub const EINVAL: i64 = 22;
+/// Linux `ENOTTY`: inappropriate ioctl for device.
 pub const ENOTTY: i64 = 25;
+/// Linux `ENOSYS`: function not implemented.
 pub const ENOSYS: i64 = 38;
+/// Linux `EBUSY`: device or resource busy.
+pub const EBUSY: i64 = 16;
+/// Linux `EEXIST`: file exists.
+pub const EEXIST: i64 = 17;
+/// Linux `ENOTDIR`: not a directory.
+pub const ENOTDIR: i64 = 20;
+/// Linux `EISDIR`: is a directory.
+pub const EISDIR: i64 = 21;
+/// Linux `EMFILE`: too many open files.
+pub const EMFILE: i64 = 24;
+/// Linux `ENOTEMPTY`: directory not empty.
+pub const ENOTEMPTY: i64 = 39;
 
 // ---- dispatcher
 
@@ -182,7 +417,7 @@ impl SyscallHandler for LinuxLike {
             nr::WRITE => self.sys_write(mem, args[0], args[1], args[2]),
             nr::WRITEV => self.sys_writev(mem, args[0], args[1], args[2]),
             nr::GETDENTS64 => self.sys_getdents64(mem, args[0] as i32, args[1], args[2]),
-            nr::UNLINKAT => self.sys_unlinkat(mem, args[0] as i32, args[1]),
+            nr::UNLINKAT => self.sys_unlinkat(mem, args[0] as i32, args[1], args[2] as i32),
             nr::GETCWD => self.sys_getcwd(mem, args[0], args[1]),
             nr::FCNTL => self.sys_fcntl(args[0] as i32, args[1], args[2]),
 
@@ -207,7 +442,9 @@ impl SyscallHandler for LinuxLike {
             nr::UNAME => self.sys_uname(mem, args[0]),
             nr::IOCTL => self.sys_ioctl(args[0], args[1]),
             nr::FSTAT => self.sys_fstat(mem, args[0], args[1]),
-            nr::NEWFSTATAT => self.sys_newfstatat(mem, args[0] as i32, args[1], args[2]),
+            nr::NEWFSTATAT => {
+                self.sys_newfstatat(mem, args[0] as i32, args[1], args[2], args[3] as i32)
+            }
             nr::READLINKAT => -EINVAL,
             nr::OPENAT => {
                 self.sys_openat(mem, args[0] as i32, args[1], args[2] as i32, args[3] as u32)
@@ -241,11 +478,12 @@ impl SyscallHandler for LinuxLike {
         SyscallOutcome::Continue
     }
 
-    /// Carve `len` bytes (page-rounded up) of anonymous RW memory from
-    /// the guest's mmap region. Same path as a guest
-    /// `mmap(NULL, len, RW, ANON, ...)` call — from the guest's
-    /// perspective the buffer was just mmap'd by "someone" and handed
-    /// to it.
+    /// Reserve `len` bytes, rounded up to 4 KiB, from the mmap region, as a
+    /// guest `mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE |
+    /// MAP_ANONYMOUS, -1, 0)` would, and return the start address.
+    ///
+    /// The memory is neither mapped nor zeroed by this call. Returns
+    /// [`AllocError::OutOfMemory`] if the region is exhausted or `len` is 0.
     fn host_alloc(&mut self, len: u64) -> Result<u64, AllocError> {
         // PROT_READ | PROT_WRITE = 3; MAP_PRIVATE | MAP_ANONYMOUS = 0x22.
         let r = self.sys_mmap(0, len, 3, 0x22, -1, 0);
@@ -256,9 +494,10 @@ impl SyscallHandler for LinuxLike {
         }
     }
 
-    /// Counterpart to [`host_alloc`](Self::host_alloc). LIFO frees are
-    /// reclaimed; out-of-order frees leak address space until the
-    /// region is reset.
+    /// Release a [`host_alloc`](Self::host_alloc) range, as a guest
+    /// `munmap(addr, len)` would. The address range is reclaimed only if
+    /// `addr` is the most recent unreleased allocation; otherwise it stays
+    /// unusable until [`configure`](Self::configure) is called again.
     fn host_free(&mut self, addr: u64, len: u64) {
         self.sys_munmap(addr, len);
     }
@@ -269,28 +508,36 @@ impl SyscallHandler for LinuxLike {
 }
 
 const ESPIPE: i64 = 29;
+const ERANGE: i64 = 34;
 // Linux asm-generic RV64 `struct stat` is 128 bytes. Writing the host
 // x86_64 size (144) corrupts adjacent guest stack slots.
 const RV64_STAT_SIZE: u64 = 128;
+/// Linux `MAX_RW_COUNT`: the most bytes one `write`/`writev` transfers.
+const MAX_RW_COUNT: u64 = 0x7fff_f000;
+/// Linux `UIO_MAXIOV`: the most iovecs `writev` accepts.
+const UIO_MAXIOV: u64 = 1024;
+/// Most bytes one `getrandom` call returns (Linux: 32 MiB - 1).
+const GETRANDOM_MAX: u64 = (1 << 25) - 1;
+/// Most bytes passed to the VFS by one `read` or `write`.
+const VFS_IO_MAX: u64 = 1 << 20;
+/// Size of the host buffer used to copy stdio writes from the guest.
+const STDIO_CHUNK: u64 = 64 * 1024;
+const PAGE: u64 = 0x1000;
 
 impl LinuxLike {
     fn sys_write(&mut self, mem: &mut dyn GuestMemory, fd: u64, buf: u64, len: u64) -> i64 {
         match fd {
             0 => -EBADF,
             1 | 2 => {
-                let bytes = match read_bytes(mem, buf, len as usize) {
-                    Ok(b) => b,
-                    Err(_) => return -EFAULT,
-                };
-                self.write_to_fd(fd, &bytes);
-                len as i64
+                let (n, faulted) = self.stdio_write(mem, fd, buf, len.min(MAX_RW_COUNT));
+                if faulted && n == 0 { -EFAULT } else { n as i64 }
             }
             // route real fds through the VFS (write to a HostDirFs
             // file, etc). The fd's rights were frozen at open.
             _ => {
-                let bytes = match read_bytes(mem, buf, len.min(1 << 20) as usize) {
+                let bytes = match read_bytes(mem, buf, len.min(VFS_IO_MAX) as usize) {
                     Ok(b) => b,
-                    Err(_) => return -EFAULT,
+                    Err(()) => return -EFAULT,
                 };
                 match self.vfs.write(fd as i32, &bytes) {
                     Ok(n) => n as i64,
@@ -300,39 +547,81 @@ impl LinuxLike {
         }
     }
 
-    /// path-based stat via the VFS mount (`newfstatat` with a real
-    /// path argument; `AT_EMPTY_PATH` fd-stat falls back to `fstat`).
+    /// Copy `len` guest bytes at `buf` to stdout (fd 1) or stderr (fd 2) in
+    /// chunks of at most [`STDIO_CHUNK`] bytes, so the host never allocates
+    /// based on the guest's length. Stops at the first unreadable byte,
+    /// after writing the readable bytes before it. Returns the number of
+    /// bytes written and whether a fault stopped the copy.
+    fn stdio_write(&mut self, mem: &mut dyn GuestMemory, fd: u64, buf: u64, len: u64) -> (u64, bool) {
+        let mut chunk = Vec::with_capacity(len.min(STDIO_CHUNK) as usize);
+        let mut done = 0u64;
+        while done < len {
+            let n = (len - done).min(STDIO_CHUNK);
+            chunk.clear();
+            let mut faulted = false;
+            for i in 0..n {
+                let byte = buf
+                    .checked_add(done + i)
+                    .and_then(|addr| mem.read_u8(addr).ok());
+                let Some(b) = byte else {
+                    faulted = true;
+                    break;
+                };
+                chunk.push(b);
+            }
+            if !chunk.is_empty() {
+                let bytes = std::mem::take(&mut chunk);
+                self.write_to_fd(fd, &bytes);
+                chunk = bytes;
+            }
+            done += chunk.len() as u64;
+            if faulted {
+                return (done, true);
+            }
+        }
+        (done, false)
+    }
+
+    /// Path-based stat through [`VirtualFs::statat`], or of `dirfd` itself
+    /// for an empty path with `AT_EMPTY_PATH`.
     fn sys_newfstatat(
         &mut self,
         mem: &mut dyn GuestMemory,
         dirfd: i32,
         path_ptr: u64,
         statbuf: u64,
+        flags: i32,
     ) -> i64 {
         let path = match read_cstr(mem, path_ptr) {
             Ok(p) => p,
             Err(e) => return e,
         };
-        for i in 0..RV64_STAT_SIZE {
-            if mem.write_u8(statbuf + i, 0).is_err() {
-                return -EFAULT;
+        if path.is_empty() {
+            if (flags & vfs::AT_EMPTY_PATH) == 0 {
+                return -ENOENT;
+            }
+            if dirfd != vfs::AT_FDCWD {
+                // Sign-extend so a negative dirfd stays an invalid fd.
+                return self.sys_fstat(mem, i64::from(dirfd) as u64, statbuf);
             }
         }
-        let st = match self.vfs.statat(dirfd, &path) {
+        if zero_stat(mem, statbuf).is_err() {
+            return -EFAULT;
+        }
+        let path: &[u8] = if path.is_empty() { b"/" } else { &path };
+        let st = match self.vfs.statat(dirfd, path) {
             Ok(s) => s,
             Err(e) => return vfs_errno(e),
         };
-        if mem.write_u32(statbuf + 16, st.mode).is_err()
-            || mem.write_u64(statbuf + 48, st.size).is_err()
-            || mem.write_u64(statbuf, st.ino).is_err()
-        {
+        if fill_stat(mem, statbuf, &st).is_err() {
             return -EFAULT;
         }
         0
     }
 
-    /// `getdents64` — serialize the VFS directory listing into the
-    /// Linux `struct linux_dirent64` layout the guest expects.
+    /// `getdents64` — serialize directory entries into the Linux
+    /// `struct linux_dirent64` layout. Entries that do not fit stay in the
+    /// fd's cursor for the next call.
     fn sys_getdents64(
         &mut self,
         mem: &mut dyn GuestMemory,
@@ -340,40 +629,55 @@ impl LinuxLike {
         buf_ptr: u64,
         count: u64,
     ) -> i64 {
-        let entries = match self.vfs.readdir(fd) {
-            Ok(e) => e,
-            Err(e) => return vfs_errno(e),
-        };
+        if self.dir_cursors.get(&fd).is_none_or(|c| c.pending.is_empty()) {
+            let entries = match self.vfs.readdir(fd) {
+                Ok(e) => e,
+                Err(e) => return vfs_errno(e),
+            };
+            if entries.is_empty() {
+                self.dir_cursors.remove(&fd);
+                return 0;
+            }
+            let cursor = self.dir_cursors.entry(fd).or_default();
+            cursor.pending.extend(entries);
+        }
+        let cursor = self.dir_cursors.get_mut(&fd).expect("cursor filled above");
         let mut out = Vec::<u8>::new();
-        for e in entries {
+        let mut taken = 0usize;
+        let mut pos = cursor.pos;
+        for e in &cursor.pending {
             let name = e.name.as_bytes();
             // header: d_ino(8) d_off(8) d_reclen(2) d_type(1) + name + NUL,
             // padded to 8 bytes.
-            let raw = 19 + name.len() + 1;
-            let reclen = (raw + 7) & !7;
-            if out.len() + reclen > count as usize {
-                break; // guest buffer full; it'll call again
+            let reclen = (19 + name.len() + 1 + 7) & !7;
+            if reclen > usize::from(u16::MAX) || out.len() + reclen > count as usize {
+                break;
             }
+            pos += 1;
             let start = out.len();
             out.extend_from_slice(&1u64.to_le_bytes()); // d_ino
-            out.extend_from_slice(&(out.len() as i64 + reclen as i64).to_le_bytes()); // d_off (approx)
+            out.extend_from_slice(&pos.to_le_bytes()); // d_off: position of the next entry
             out.extend_from_slice(&(reclen as u16).to_le_bytes()); // d_reclen
             out.push(e.d_type); // d_type
             out.extend_from_slice(name);
             out.push(0);
             out.resize(start + reclen, 0); // pad
+            taken += 1;
         }
-        for (i, b) in out.iter().enumerate() {
-            if mem.write_u8(buf_ptr + i as u64, *b).is_err() {
-                return -EFAULT;
-            }
+        if taken == 0 {
+            // Linux: the buffer cannot hold the next entry.
+            return -EINVAL;
         }
+        if write_guest(mem, buf_ptr, &out).is_err() {
+            // Nothing is consumed; the guest can retry with a valid buffer.
+            return -EFAULT;
+        }
+        cursor.pending.drain(..taken);
+        cursor.pos = pos;
         out.len() as i64
     }
 
-    /// Minimal `fcntl` for the fd-flag commands guests poke at startup
-    /// (close-on-exec, status flags). No file-descriptor duplication or
-    /// locking; unhandled commands accept-and-return 0.
+    /// `fcntl` stub: every command returns 0 without effect, for any fd.
     fn sys_fcntl(&mut self, _fd: i32, cmd: u64, _arg: u64) -> i64 {
         const F_GETFD: u64 = 1;
         const F_SETFD: u64 = 2;
@@ -392,23 +696,21 @@ impl LinuxLike {
     fn sys_getcwd(&mut self, mem: &mut dyn GuestMemory, buf: u64, size: u64) -> i64 {
         let cwd = b"/\0";
         if size < cwd.len() as u64 {
-            return -34; // -ERANGE
+            return -ERANGE;
         }
-        for (i, b) in cwd.iter().enumerate() {
-            if mem.write_u8(buf + i as u64, *b).is_err() {
-                return -EFAULT;
-            }
+        if write_guest(mem, buf, cwd).is_err() {
+            return -EFAULT;
         }
         cwd.len() as i64
     }
 
     /// `unlinkat` via the VFS mount.
-    fn sys_unlinkat(&mut self, mem: &mut dyn GuestMemory, dirfd: i32, path_ptr: u64) -> i64 {
+    fn sys_unlinkat(&mut self, mem: &mut dyn GuestMemory, dirfd: i32, path_ptr: u64, flags: i32) -> i64 {
         let path = match read_cstr(mem, path_ptr) {
             Ok(p) => p,
             Err(e) => return e,
         };
-        match self.vfs.unlinkat(dirfd, &path) {
+        match self.vfs.unlinkat(dirfd, &path, flags) {
             Ok(()) => 0,
             Err(e) => vfs_errno(e),
         }
@@ -418,26 +720,41 @@ impl LinuxLike {
         if fd != 1 && fd != 2 {
             return -EBADF;
         }
-        let mut total: i64 = 0;
+        if iovcnt > UIO_MAXIOV {
+            return -EINVAL;
+        }
+        // Read and check the whole iovec array before writing anything.
+        let mut iovs = Vec::with_capacity(iovcnt as usize);
         for i in 0..iovcnt {
-            let base_addr = iov + i * 16;
-            let Ok(base) = mem.read_u64(base_addr) else {
+            let Some(entry) = iov.checked_add(i * 16) else {
                 return -EFAULT;
             };
-            let Ok(len) = mem.read_u64(base_addr + 8) else {
+            let base = mem.read_u64(entry);
+            let len = entry.checked_add(8).map(|a| mem.read_u64(a));
+            let (Ok(base), Some(Ok(len))) = (base, len) else {
                 return -EFAULT;
             };
-            if len == 0 {
+            if len > i64::MAX as u64 {
+                return -EINVAL;
+            }
+            iovs.push((base, len));
+        }
+        let mut total = 0u64;
+        for (base, len) in iovs {
+            let want = len.min(MAX_RW_COUNT - total);
+            if want == 0 {
+                if total == MAX_RW_COUNT {
+                    break;
+                }
                 continue;
             }
-            let bytes = match read_bytes(mem, base, len as usize) {
-                Ok(b) => b,
-                Err(_) => return -EFAULT,
-            };
-            self.write_to_fd(fd, &bytes);
-            total = total.saturating_add(len as i64);
+            let (n, faulted) = self.stdio_write(mem, fd, base, want);
+            total += n;
+            if faulted {
+                return if total == 0 { -EFAULT } else { total as i64 };
+            }
         }
-        total
+        total as i64
     }
 
     fn write_to_fd(&mut self, fd: u64, bytes: &[u8]) {
@@ -491,15 +808,21 @@ impl LinuxLike {
             // specific address; the arena doesn't track that).
             return -EINVAL;
         }
-        let page = 0x1000u64;
-        let aligned_len = length.div_ceil(page) * page;
+        // `length` comes from the guest: a length that cannot be rounded up
+        // to a page, or that does not fit below `mmap_top`, is ENOMEM.
+        let Some(aligned_len) = length.checked_next_multiple_of(PAGE) else {
+            return -ENOMEM;
+        };
         if aligned_len == 0 {
             return -EINVAL;
         }
-        if self.mmap_top.saturating_sub(aligned_len) < self.mmap_floor {
+        let Some(new_top) = self.mmap_top.checked_sub(aligned_len) else {
+            return -ENOMEM;
+        };
+        if new_top < self.mmap_floor {
             return -ENOMEM;
         }
-        self.mmap_top -= aligned_len;
+        self.mmap_top = new_top;
         self.mmap_top as i64
     }
 
@@ -508,55 +831,57 @@ impl LinuxLike {
         // (`addr == mmap_top`), bump mmap_top back up. Out-of-order frees
         // leak address space — the typed_call wrapper releases args in
         // reverse order to make this work for nested staging.
-        let page = 0x1000u64;
-        let aligned_len = len.div_ceil(page) * page;
+        let Some(aligned_len) = len.checked_next_multiple_of(PAGE) else {
+            return -EINVAL;
+        };
         if aligned_len > 0 && addr == self.mmap_top {
-            self.mmap_top = self.mmap_top.saturating_add(aligned_len);
+            let raised = self.mmap_top.saturating_add(aligned_len);
+            // Never raise the top above the configured ceiling, so a guest
+            // cannot make later `mmap` calls return addresses outside the
+            // region (for example, inside its stack).
+            self.mmap_top = if self.mmap_ceiling >= self.mmap_top {
+                raised.min(self.mmap_ceiling)
+            } else {
+                raised
+            };
         }
         0
     }
 
     fn sys_clock_gettime(&mut self, mem: &mut dyn GuestMemory, _clock_id: u64, tp: u64) -> i64 {
         // Deterministic: always return zero. Embedders override via custom handler.
-        let _ = (mem.write_u64(tp, 0), mem.write_u64(tp + 8, 0));
+        let _ = write_guest(mem, tp, &[0u8; 16]);
         0
     }
 
     fn sys_gettimeofday(&mut self, mem: &mut dyn GuestMemory, tv: u64) -> i64 {
         if tv != 0 {
-            let _ = (mem.write_u64(tv, 0), mem.write_u64(tv + 8, 0));
+            let _ = write_guest(mem, tv, &[0u8; 16]);
         }
         0
     }
 
     fn sys_getrandom(&mut self, mem: &mut dyn GuestMemory, buf: u64, len: u64, _flags: u64) -> i64 {
         // Deterministic: zero-fill. Real RNG comes with the Random component.
-        for i in 0..len {
-            if mem.write_u8(buf + i, 0).is_err() {
-                return -EFAULT;
+        for i in 0..len.min(GETRANDOM_MAX) {
+            let ok = buf.checked_add(i).is_some_and(|a| mem.write_u8(a, 0).is_ok());
+            if !ok {
+                return if i == 0 { -EFAULT } else { i as i64 };
             }
         }
-        len as i64
+        len.min(GETRANDOM_MAX) as i64
     }
 
     fn sys_uname(&mut self, mem: &mut dyn GuestMemory, buf: u64) -> i64 {
         // struct utsname { char sysname[65]; nodename[65]; release[65];
         //                  version[65]; machine[65]; domainname[65]; }
-        let fields = [
-            ("Linux", 0),
-            ("risky", 65),
-            ("6.6.0-risky", 130),
-            ("#1", 195),
-            ("riscv64", 260),
-            ("(none)", 325),
-        ];
-        for (s, off) in fields {
-            for i in 0..65 {
-                let b = if i < s.len() { s.as_bytes()[i] } else { 0 };
-                if mem.write_u8(buf + off + i as u64, b).is_err() {
-                    return -EFAULT;
-                }
-            }
+        let fields = ["Linux", "risky", "6.6.0-risky", "#1", "riscv64", "(none)"];
+        let mut uts = [0u8; 6 * 65];
+        for (i, s) in fields.iter().enumerate() {
+            uts[i * 65..i * 65 + s.len()].copy_from_slice(s.as_bytes());
+        }
+        if write_guest(mem, buf, &uts).is_err() {
+            return -EFAULT;
         }
         0
     }
@@ -567,29 +892,20 @@ impl LinuxLike {
     }
 
     fn sys_fstat(&mut self, mem: &mut dyn GuestMemory, fd: u64, statbuf: u64) -> i64 {
-        for i in 0..RV64_STAT_SIZE {
-            if mem.write_u8(statbuf + i, 0).is_err() {
-                return -EFAULT;
-            }
+        if zero_stat(mem, statbuf).is_err() {
+            return -EFAULT;
         }
-        // st_mode is at offset 16 in struct stat.
         if fd <= 2 {
             // stdio is a character device.
-            let m: u32 = vfs::mode::S_IFCHR | 0o666;
-            if mem.write_u32(statbuf + 16, m).is_err() {
-                return -EFAULT;
-            }
-            return 0;
+            let st = vfs::VfsStat { mode: vfs::mode::S_IFCHR | 0o666, size: 0, ino: 0 };
+            return if fill_stat(mem, statbuf, &st).is_ok() { 0 } else { -EFAULT };
         }
         // Route through the VFS for any other fd.
         let st = match self.vfs.fstat(fd as i32) {
             Ok(s) => s,
             Err(e) => return vfs_errno(e),
         };
-        if mem.write_u32(statbuf + 16, st.mode).is_err()
-            || mem.write_u64(statbuf + 48, st.size).is_err()
-            || mem.write_u64(statbuf + 0, st.ino).is_err()
-        {
+        if fill_stat(mem, statbuf, &st).is_err() {
             return -EFAULT;
         }
         0
@@ -603,20 +919,10 @@ impl LinuxLike {
         flags: i32,
         mode: u32,
     ) -> i64 {
-        // Read a NUL-terminated path string from guest memory (cap 4096).
-        let mut path = Vec::with_capacity(64);
-        for i in 0..4096u64 {
-            let Ok(b) = mem.read_u8(path_ptr + i) else {
-                return -EFAULT;
-            };
-            if b == 0 {
-                break;
-            }
-            path.push(b);
-            if path.len() >= 4096 {
-                return -EINVAL;
-            }
-        }
+        let path = match read_cstr(mem, path_ptr) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
         match self.vfs.openat(dirfd, &path, flags, mode) {
             Ok(fd) => fd as i64,
             Err(e) => vfs_errno(e),
@@ -628,6 +934,7 @@ impl LinuxLike {
             // Don't close stdio — embedders rely on it staying open.
             return 0;
         }
+        self.dir_cursors.remove(&fd);
         match self.vfs.close(fd) {
             Ok(()) => 0,
             Err(e) => vfs_errno(e),
@@ -639,15 +946,13 @@ impl LinuxLike {
             // Stdin is not connected to the host.
             return -EAGAIN;
         }
-        let mut tmp = vec![0u8; count.min(1 << 20) as usize];
+        let mut tmp = vec![0u8; count.min(VFS_IO_MAX) as usize];
         let n = match self.vfs.read(fd, &mut tmp) {
-            Ok(n) => n,
+            Ok(n) => n.min(tmp.len()),
             Err(e) => return vfs_errno(e),
         };
-        for (i, b) in tmp[..n].iter().enumerate() {
-            if mem.write_u8(buf_ptr + i as u64, *b).is_err() {
-                return -EFAULT;
-            }
+        if write_guest(mem, buf_ptr, &tmp[..n]).is_err() {
+            return -EFAULT;
         }
         n as i64
     }
@@ -657,7 +962,11 @@ impl LinuxLike {
             return -ESPIPE;
         }
         match self.vfs.lseek(fd, offset, whence) {
-            Ok(off) => off,
+            Ok(off) => {
+                // Buffered directory entries belong to the old position.
+                self.dir_cursors.remove(&fd);
+                off
+            }
             Err(e) => vfs_errno(e),
         }
     }
@@ -672,24 +981,51 @@ impl LinuxLike {
     ) -> i64 {
         if old_limit != 0 {
             // rlim_t cur, max — return "no limit" (-1).
-            let _ = (
-                mem.write_u64(old_limit, u64::MAX),
-                mem.write_u64(old_limit + 8, u64::MAX),
-            );
+            let _ = write_guest(mem, old_limit, &[0xff; 16]);
         }
         0
     }
 }
 
+/// Directory entries returned by [`VirtualFs::readdir`] that the guest has
+/// not consumed yet, and the number it has.
+#[derive(Debug, Default)]
+struct DirCursor {
+    pending: std::collections::VecDeque<vfs_v2::DirEntry>,
+    pos: u64,
+}
+
+/// Read `len` guest bytes at `addr`. The caller bounds `len`.
 fn read_bytes(mem: &mut dyn GuestMemory, addr: u64, len: usize) -> Result<Vec<u8>, ()> {
     let mut out = Vec::with_capacity(len);
-    for i in 0..len {
-        let Ok(b) = mem.read_u8(addr + i as u64) else {
-            return Err(());
-        };
-        out.push(b);
+    for i in 0..len as u64 {
+        let a = addr.checked_add(i).ok_or(())?;
+        out.push(mem.read_u8(a).map_err(|_| ())?);
     }
     Ok(out)
+}
+
+/// Write `bytes` to guest memory at `addr`, one byte at a time. Fails on
+/// the first unwritable byte (earlier bytes stay written) or if the range
+/// wraps past the end of the address space.
+fn write_guest(mem: &mut dyn GuestMemory, addr: u64, bytes: &[u8]) -> Result<(), ()> {
+    for (i, &b) in bytes.iter().enumerate() {
+        let a = addr.checked_add(i as u64).ok_or(())?;
+        mem.write_u8(a, b).map_err(|_| ())?;
+    }
+    Ok(())
+}
+
+/// Zero the 128-byte RV64 `struct stat` at `statbuf`.
+fn zero_stat(mem: &mut dyn GuestMemory, statbuf: u64) -> Result<(), ()> {
+    write_guest(mem, statbuf, &[0u8; RV64_STAT_SIZE as usize])
+}
+
+/// Store `st_ino` (offset 0), `st_mode` (16), and `st_size` (48).
+fn fill_stat(mem: &mut dyn GuestMemory, statbuf: u64, st: &vfs::VfsStat) -> Result<(), ()> {
+    write_guest(mem, statbuf, &st.ino.to_le_bytes())?;
+    write_guest(mem, statbuf.checked_add(16).ok_or(())?, &st.mode.to_le_bytes())?;
+    write_guest(mem, statbuf.checked_add(48).ok_or(())?, &st.size.to_le_bytes())
 }
 
 /// Read a NUL-terminated path (cap 4096) from guest memory. Returns a
@@ -697,7 +1033,10 @@ fn read_bytes(mem: &mut dyn GuestMemory, addr: u64, len: usize) -> Result<Vec<u8
 fn read_cstr(mem: &mut dyn GuestMemory, addr: u64) -> Result<Vec<u8>, i64> {
     let mut out = Vec::with_capacity(64);
     for i in 0..4096u64 {
-        let Ok(b) = mem.read_u8(addr + i) else {
+        let Some(a) = addr.checked_add(i) else {
+            return Err(-EFAULT);
+        };
+        let Ok(b) = mem.read_u8(a) else {
             return Err(-EFAULT);
         };
         if b == 0 {
