@@ -6,7 +6,7 @@ Run these targets from the repository root with a nightly Rust toolchain and
 | Target | Input | Checks and scope |
 | --- | --- | --- |
 | `decode` | First two bytes form a little-endian compressed instruction and the first four form a standard instruction | Both paths must handle arbitrary encodings. The decoder also checks that a nonzero decompression yields a legal base encoding. |
-| `elf_parse` | Entire byte array | Parsing must return a valid ELF view or a typed error without panicking. |
+| `elf_parse` | Entire byte array | Header parsing and, on success, the program header, section header, and symbol table walks must each return a value or a typed error without panicking. |
 | `module_from_elf` | Entire byte array | Module construction exercises ELF parsing and predecode, including code reached only after a successful parse. |
 
 LibFuzzer uses instrumented coverage to choose which inputs to preserve and
