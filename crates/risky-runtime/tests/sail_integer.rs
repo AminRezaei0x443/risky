@@ -17,10 +17,10 @@ fn engines_match_sail_integer_signature() {
     assert_eq!((end - start) as usize, expected.len());
 
     let engines = [
-        ("reference", Runtime::run as fn(&mut Runtime) -> RunOutcome),
-        ("predecoded", Runtime::run_fast),
+        ("reference", <Runtime>::run as fn(&mut Runtime) -> RunOutcome),
+        ("predecoded", <Runtime>::run_fast),
         #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
-        ("jit", Runtime::run_jit),
+        ("jit", <Runtime>::run_jit),
     ];
     for (name, run) in engines {
         let config = RuntimeConfig {
