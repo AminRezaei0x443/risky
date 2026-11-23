@@ -2,7 +2,7 @@
 
 Guest memory backends for Risky's interpreters and native engines.
 
-`ContigArena` backs absolute guest addresses with a contiguous allocation and a region table. Map guest ranges explicitly and use `GuestMemory` methods for permission-checked access. The `sparse` feature adds `SparsePages`, with independently allocated 4 KiB pages and copy-on-write cloning. Loader methods may initialize bytes before execution and belong on the trusted host side.
+`ContigArena` backs one guest address window with a single zeroed host allocation and a table of mapped regions. Map guest ranges explicitly, then use `GuestMemory` methods for permission-checked access; accesses outside a mapped region, or without the needed permission, fault and leave memory unchanged. The `sparse` feature adds `SparsePages`, which allocates 4 KiB pages only when they are mapped and supports copy-on-write cloning. The `*_unchecked` methods and the `LoaderMemory` write ignore guest permissions so loaders can fill read-only and executable segments; call them only from trusted host code.
 
 From the repository root:
 
