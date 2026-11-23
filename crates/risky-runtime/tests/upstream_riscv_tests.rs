@@ -20,7 +20,7 @@ const ISA_DIR: &str = "../../.local/riscv-tests/isa";
 enum Engine {
     Ref,
     Fast,
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     Jit,
 }
 
@@ -49,7 +49,9 @@ fn run_one_with(elf_path: &Path, engine: Engine) -> TestResult {
     cfg.mem_size = 16 * 1024 * 1024;
     cfg.linux_stack = false;
     cfg.limits.instruction_limit = 5_000_000;
-    cfg.mode = RunMode::TestRunner { tohost_addr: tohost };
+    cfg.mode = RunMode::TestRunner {
+        tohost_addr: tohost,
+    };
 
     let mut rt = match Runtime::instantiate(&module, cfg) {
         Ok(r) => r,
@@ -58,7 +60,7 @@ fn run_one_with(elf_path: &Path, engine: Engine) -> TestResult {
     let outcome = match engine {
         Engine::Ref => rt.run(),
         Engine::Fast => rt.run_fast(),
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
         Engine::Jit => rt.run_jit(),
     };
     match outcome {
@@ -75,7 +77,6 @@ fn run_one_with(elf_path: &Path, engine: Engine) -> TestResult {
         RunOutcome::Halted(r) => TestResult::Fail(format!("halted: {r}")),
     }
 }
-
 
 fn trap_msg(t: &Trap) -> String {
     match t {
@@ -104,6 +105,23 @@ fn list_corpus(prefix: &str) -> Vec<PathBuf> {
 
 fn run_corpus_with(label: &str, prefix: &str, skipped: &[&str], engine: Engine) {
     let elfs = list_corpus(prefix);
+    let required = std::env::var("RISKY_REQUIRE_ISA").as_deref() == Ok("1");
+    if required {
+        let expected = match prefix {
+            "rv64ui-p-" => 54,
+            "rv64um-p-" => 13,
+            "rv64ua-p-" => 19,
+            "rv64uc-p-" => 1,
+            "rv64uf-p-" => 11,
+            "rv64ud-p-" => 12,
+            _ => panic!("no pinned corpus size for {prefix}"),
+        };
+        assert_eq!(
+            elfs.len(),
+            expected,
+            "build the pinned corpus with scripts/build-riscv-tests.sh"
+        );
+    }
     if elfs.is_empty() {
         eprintln!("skip: no {prefix}* binaries in {ISA_DIR}");
         return;
@@ -126,13 +144,24 @@ fn run_corpus_with(label: &str, prefix: &str, skipped: &[&str], engine: Engine) 
     let runnable = elfs.len() - skip.len();
     eprintln!(
         "\n{label}: {pass}/{runnable} passed (skipped: {})",
-        if skip.is_empty() { "none".to_string() } else { skip.join(", ") },
+        if skip.is_empty() {
+            "none".to_string()
+        } else {
+            skip.join(", ")
+        },
     );
     if !fail.is_empty() {
         eprintln!("FAILURES:");
         for (n, r) in &fail {
             eprintln!("  {n}: {r}");
         }
+    }
+    if required {
+        assert_eq!(
+            skip.len(),
+            usize::from(prefix == "rv64ui-p-"),
+            "unexpected skips: {skip:?}"
+        );
     }
     assert!(fail.is_empty(), "{label}: {} test(s) failed", fail.len());
 }
@@ -144,7 +173,11 @@ fn run_corpus(label: &str, prefix: &str, skipped: &[&str]) {
 #[test]
 fn upstream_rv64ui() {
     // ma_data exercises misaligned access — ContigArena traps by design.
-    run_corpus("rv64ui", "rv64ui-p-", &["rv64ui-p-ma_data", "rv64ui-p-ma_data.dump"]);
+    run_corpus(
+        "rv64ui",
+        "rv64ui-p-",
+        &["rv64ui-p-ma_data", "rv64ui-p-ma_data.dump"],
+    );
 }
 
 #[test]
@@ -176,8 +209,12 @@ fn upstream_rv64ud() {
 
 #[test]
 fn upstream_rv64ui_fast() {
-    run_corpus_with("rv64ui[fast]", "rv64ui-p-",
-        &["rv64ui-p-ma_data", "rv64ui-p-ma_data.dump"], Engine::Fast);
+    run_corpus_with(
+        "rv64ui[fast]",
+        "rv64ui-p-",
+        &["rv64ui-p-ma_data", "rv64ui-p-ma_data.dump"],
+        Engine::Fast,
+    );
 }
 #[test]
 fn upstream_rv64um_fast() {
@@ -205,33 +242,37 @@ fn upstream_rv64ud_fast() {
 // rv64u* corpus *through the JIT* and assert the HTIF `tohost == 1` pass
 // signal directly, so a JIT regression fails conformance on its own.
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[test]
 fn upstream_rv64ui_jit() {
-    run_corpus_with("rv64ui[jit]", "rv64ui-p-",
-        &["rv64ui-p-ma_data", "rv64ui-p-ma_data.dump"], Engine::Jit);
+    run_corpus_with(
+        "rv64ui[jit]",
+        "rv64ui-p-",
+        &["rv64ui-p-ma_data", "rv64ui-p-ma_data.dump"],
+        Engine::Jit,
+    );
 }
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[test]
 fn upstream_rv64um_jit() {
     run_corpus_with("rv64um[jit]", "rv64um-p-", &[], Engine::Jit);
 }
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[test]
 fn upstream_rv64ua_jit() {
     run_corpus_with("rv64ua[jit]", "rv64ua-p-", &[], Engine::Jit);
 }
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[test]
 fn upstream_rv64uc_jit() {
     run_corpus_with("rv64uc[jit]", "rv64uc-p-", &[], Engine::Jit);
 }
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[test]
 fn upstream_rv64uf_jit() {
     run_corpus_with("rv64uf[jit]", "rv64uf-p-", &[], Engine::Jit);
 }
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[test]
 fn upstream_rv64ud_jit() {
     run_corpus_with("rv64ud[jit]", "rv64ud-p-", &[], Engine::Jit);
