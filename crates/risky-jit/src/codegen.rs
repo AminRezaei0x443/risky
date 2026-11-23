@@ -1,40 +1,41 @@
-//! Baseline single-pass codegen — translates one basic block of
-//! predecoded `Instr`s into AArch64.
+//! AArch64 code generation for guest basic blocks (AArch64 hosts only).
 //!
-//! ## Calling convention
+//! [`compile_block_for`] scans a block from the predecoded table and picks
+//! one of three paths:
 //!
-//! Compiled block: `extern "C" fn(cpu: *mut Cpu64, arena: *mut ContigArena) -> u64`.
-//! - `x0`: pointer to the guest CPU state.
-//! - `x1`: pointer to the selected guest memory backend.
-//! - Returns: the "stop reason" code (`STOP_*` constants). The runtime
-//!   inspects the code + reads `cpu.pc` to decide whether to call the
-//!   next block, fall back to the interpreter, or exit.
+//! - **Self-loop.** A block of straight-line integer ops (RV64I and M, no
+//!   memory) ending in a conditional branch back to its own start compiles
+//!   to an in-place loop that runs at most [`SELF_LOOP_BUDGET`] iterations
+//!   per call and then returns with `cpu.pc` at the loop head.
+//! - **IR.** A block ending in a branch, `jal`, fused `auipc`+`jalr`, or
+//!   `jalr` whose body [`lower`] accepts is optimized with CSE
+//!   and DCE and emitted by [`compile_ir_for`] with IR values in host
+//!   registers.
+//! - **Direct.** Otherwise each instruction is translated in turn. This
+//!   covers RV64IM, integer loads and stores (with an inline fast path for
+//!   both backends), the A extension, F/D and Zicsr (through
+//!   [`helpers`](crate::helpers), with some F/D ops emitted natively),
+//!   `wfi` (no-op), `mret`, `sret`, branches, `jal`, `jalr` (with an inline
+//!   indirect-branch-cache probe), and the fused constant forms. `jal` and
+//!   fused `auipc`+`jalr` to a not-yet-visited PC in the predecoded table are
+//!   inlined, so one block can span several guest basic blocks. Scanning
+//!   stops in front of the first unsupported instruction (for example
+//!   `ecall` or `fence`) with [`STOP_UNSUPPORTED`].
 //!
-//! The arena pointer is saved into a callee-saved (`x22`) on entry so
-//! the block body can call helper functions and use the arena from
-//! anywhere.
+//! ## Entry ABI
 //!
-//! ## Register strategy
+//! `extern "C" fn(cpu: *mut Cpu64, mem: *mut M) -> u64` (AAPCS64), with
+//! `cpu` in `x0` and `mem` in `x1`; `M` is the memory type selected by
+//! [`BackendKind`]. The prologue saves the callee-saved registers it uses
+//! and keeps `cpu` in `x21` and `mem` in `x22` for the whole block. Up to
+//! six of `x23`..`x28` hold guest registers or cached memory-window bounds;
+//! guest registers held in host registers are written back to `cpu.xregs`
+//! before every helper call that reads guest state and at every exit. The
+//! return value is a `STOP_*` code.
 //!
-//! Register pinning retains selected guest values within a block. Helpers
-//! and exits synchronize guest state through `Cpu64`.
-//!
-//! ## Coverage
-//!
-//! Compiles the integer subset:
-//! - `LUI`, `AUIPC`, `ADDI`/`SLTI`/`SLTIU`/`XORI`/`ORI`/`ANDI`/shifts-i
-//! - `ADDIW`, `SLLIW`, `SRLIW`, `SRAIW`
-//! - R-type ALU: `ADD`, `SUB`, `AND`, `OR`, `XOR`, `SLT`, `SLTU`,
-//!   `SLL`, `SRL`, `SRA`
-//! - RV64 word: `ADDW`, `SUBW`, `SLLW`, `SRLW`, `SRAW`
-//! - Direct branches: `BEQ`, `BNE`, `BLT`, `BGE`, `BLTU`, `BGEU`
-//! - `JAL` (direct call/jump with known target)
-//! - Macro-op fusions: `FusedLuiAddi`, `FusedAuipcAddi` (constant
-//!   materialization)
-//!
-//! Stops on any other op (loads, stores, `JALR`, `ECALL`, fused
-//! `AUIPC+JALR`, FP, A-extension, CSR, MRET, ...). Runtime takes one
-//! interpreter step then can re-enter the JIT for the next block.
+//! Linked exits decrement `cpu.jit_link_budget`, return [`STOP_NEXT_BLOCK`]
+//! if the result is negative, and otherwise restore the caller's registers
+//! and jump through the 8-byte pool word recorded in a [`LinkSite`].
 
 use crate::aarch64::{Cond, Emit, Reg, XZR};
 use crate::ir;
@@ -45,34 +46,32 @@ use risky_core::decode::Instr;
 // ---- Constants exposed to the runtime so it can interpret stop codes
 // without depending on the JIT's internals.
 
-/// JIT reached the configured end-of-block (a control-transfer it can't
-/// fold inline). `cpu.pc` is already set to the next-block start.
+/// The block (or linked chain) finished normally. `cpu.pc` is the next guest
+/// PC to dispatch.
 pub const STOP_NEXT_BLOCK: u64 = 0;
 
-/// Recorded location of a block-linking pool entry. The JIT emits
-/// `ldr x9, [PC, #pool_off] ; br x9` at each linkable exit; the pool
-/// entry is an 8-byte slot living at the end of the block. Initially
-/// each entry points to [`jit_exit_to_runtime`]; once the target
-/// block compiles, the cache patches the pool entry in place to point
-/// directly at the target's entry function (no instruction-cache
-/// flush needed — the pool entry is data, fetched via a regular load).
+/// A patchable linked exit in [`CompiledBlock::bytes`].
+///
+/// The exit executes `ldr x9, <pool word>; br x9`. As emitted, the pool word
+/// holds the address of [`jit_exit_to_runtime`]. The runtime links the exit
+/// by writing the target block's entry address there with
+/// [`ExecMem::patch_u64`](crate::ExecMem::patch_u64); the word is read with a
+/// data load, so no instruction-cache maintenance is needed.
 #[derive(Debug, Clone, Copy)]
 pub struct LinkSite {
-    /// Byte offset of the pool entry within the block's `bytes`.
-    /// After the block is mmap'd, `mmap_base + pool_offset` is the
-    /// patchable address.
+    /// Byte offset of the 8-byte, 8-aligned pool word within the block.
     pub pool_offset: usize,
-    /// Guest PC of the link target. The cache uses this to match
-    /// pending links when a new block with that start_pc compiles.
+    /// Guest PC whose compiled block this exit should jump to. `cpu.pc`
+    /// already holds this value when the exit is taken.
     pub target_pc: u64,
 }
 
-/// Trampoline used as the initial value of every block-linking pool
-/// entry. Reached via `br` from a source block's linkage site after
-/// the source has already written `cpu.pc = target_pc`; returns
-/// [`STOP_NEXT_BLOCK`] to the runtime, which then dispatches the
-/// (now-known) target PC through the normal lookup path. Patching a
-/// pool entry replaces this with the target's entry function pointer.
+/// Target of an unlinked exit: returns [`STOP_NEXT_BLOCK`] without touching
+/// its arguments.
+///
+/// A source block reaches it by `br` after restoring its caller's registers,
+/// with `cpu.pc` already set to the exit target, so returning from it
+/// returns from the native call to the runtime.
 #[unsafe(no_mangle)]
 pub extern "C" fn jit_exit_to_runtime(
     _cpu: *mut Cpu64,
@@ -81,14 +80,14 @@ pub extern "C" fn jit_exit_to_runtime(
     STOP_NEXT_BLOCK
 }
 
-/// JIT hit an unsupported instruction. `cpu.pc` points at it; the
-/// runtime should call the interpreter for one step.
+/// The block stopped in front of an instruction it does not compile.
+/// `cpu.pc` is that instruction's PC and it has not executed; the runtime
+/// should interpret it.
 pub const STOP_UNSUPPORTED: u64 = 1;
 
-/// A memory-access helper raised a precise fault. `cpu.pending_trap`
-/// carries the `LoadFault`/`StoreFault`/`MisalignedLoad`/`MisalignedStore`
-/// variant; `cpu.jit_fault` is the cheap host-readable bool the JIT
-/// polls after every helper call.
+/// A helper reported a guest fault. `cpu.pending_trap` holds the trap,
+/// including the faulting PC. `cpu.pc` is not updated. `cpu.instret` counts
+/// the block's instructions before the faulting one.
 pub const STOP_FAULT: u64 = 2;
 
 // ---- Cpu64 field offsets, computed at runtime via std::mem::offset_of.
@@ -105,11 +104,16 @@ fn freg_off(i: u8) -> u32 {
 fn pc_off() -> u32 { core::mem::offset_of!(Cpu64, pc) as u32 }
 #[inline]
 fn instret_off() -> u32 { core::mem::offset_of!(Cpu64, instret) as u32 }
-/// Offset of the `jit_fault` byte-flag the JIT polls after each
+/// Offset of the `u64` `jit_fault` flag the JIT polls after each
 /// memory-helper call. The full Trap data lives in `cpu.pending_trap`
 /// (consumed from Rust via `take_pending_trap`).
 #[inline]
 fn jit_fault_off() -> u32 { core::mem::offset_of!(Cpu64, jit_fault) as u32 }
+/// Offset of `jit_reservation_granule`, which inline stores compare against.
+#[inline]
+fn jit_reservation_granule_off() -> u32 {
+    core::mem::offset_of!(Cpu64, jit_reservation_granule) as u32
+}
 
 /// Offset of the JIT block-linking budget the prologue decrements
 /// and each linking exit checks before taking the tail-call path.
@@ -422,9 +426,9 @@ impl MemKind {
     /// before falling through to the helper.
     ///
     /// - **ContigArena** uses an inline bounds check against the
-    /// cached region.
+    ///   cached region.
     /// - **SparsePages** uses an inline page-walk against the
-    /// cached page snapshot.
+    ///   cached page snapshot.
     ///
     /// Both opt in when the block has *any* memory op.
     fn use_inline_fastpath(self) -> bool {
@@ -528,29 +532,37 @@ fn instr_xregs(instr: &Instr) -> Vec<u8> {
 
 // ---- Codegen entry
 
-/// Memory backend the JIT is compiling for. Determines which helper
-/// addresses are embedded in load/store/atomic/FP-dispatch sequences.
-///
-/// Compiled blocks are valid only for the backend they were compiled
-/// against — the JIT cache must be keyed by backend (the runtime
-/// arranges this).
+/// Guest memory type a block is compiled for. It selects the helper
+/// addresses and the inline fast path embedded in the code. A block may
+/// only be entered with a `mem` pointer of this type, and may only be linked
+/// to blocks compiled for the same backend.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum BackendKind {
-    /// Single contiguous arena ([`risky_memory::ContigArena`]). Inline
-    /// load/store fast path probes a cached region.
+    /// [`risky_memory::ContigArena`]. Aligned accesses entirely inside the
+    /// arena's `jit_load_*` or `jit_fast_*` window (cached in host
+    /// registers) run inline; all others call a helper.
     ContigArena,
     /// 4 KiB-page-table backend ([`risky_memory::SparsePages`]).
-    /// Inline accesses check cached page metadata; misses use checked helpers.
+    /// Aligned accesses to the page in the cached page metadata, with the
+    /// needed permission, run inline; all others use checked helpers.
     SparsePages,
 }
 
-/// Result of compiling. `bytes` is the raw native code; `start_pc` and
-/// `end_pc` describe the guest PC range covered.
+/// Native code for one guest block, as returned by [`compile_block_for`].
+/// The bytes are position-independent and can be copied into an
+/// [`ExecMem`](crate::ExecMem) unchanged.
 #[derive(Debug)]
 pub struct CompiledBlock {
+    /// Guest PC of the first instruction.
     pub start_pc: u64,
+    /// Guest PC immediately after the last instruction scanned. With
+    /// inlined `jal` targets this is not `start_pc` plus the code size.
     pub end_pc: u64,
+    /// Host machine code, entry at offset 0, followed by the link pools.
     pub bytes: Vec<u8>,
+    /// Guest instructions retired when the block runs straight through
+    /// once (fused pairs count as 2). A self-loop block retires a multiple
+    /// of its per-iteration count and reports that per-iteration count.
     pub instr_count: u32,
     /// Block-linking sites embedded in `bytes`. Each is an 8-byte
     /// patchable pool entry initially holding [`jit_exit_to_runtime`];
@@ -559,24 +571,20 @@ pub struct CompiledBlock {
     /// (e.g. self-loop blocks, or normal blocks that ended via
     /// Unsupported/Stop rather than a direct branch).
     pub link_sites: Vec<LinkSite>,
-    /// AArch64 currently has one canonical entry; x86_64 uses this field for
-    /// its optional register-resident linked-entry ABI.
+    /// Always `None` on AArch64: blocks have a single entry at offset 0.
+    /// The field exists for parity with the x86-64 `CompiledBlock`.
     pub linked_entry_offset: Option<usize>,
 }
 
-/// Max RISC-V instructions per JIT block.
+/// Scanning stops once a block has this many retired guest instructions.
 pub const MAX_BLOCK_INSTS: u32 = 256;
 
-/// Iteration budget for in-place self-loops. After this many iterations
-/// the block bails to the runtime so limit-checks and `tohost` polling
-/// can happen. 4096 iters × small block ≈ tens of thousands of ops per
-/// JIT entry, which dwarfs the per-iter check cost.
+/// Maximum iterations a self-loop block runs per call. When the budget is
+/// used up the block returns [`STOP_NEXT_BLOCK`] with `cpu.pc` at the loop
+/// head, so the runtime can check limits and cancellation.
 pub const SELF_LOOP_BUDGET: u32 = 4096;
 
-/// Compile a basic block targeting [`BackendKind::ContigArena`].
-/// Equivalent to `compile_block_for(predecoded, start_pc,
-/// BackendKind::ContigArena)`. Kept as the default entry point so
-/// the existing call sites need no changes.
+/// [`compile_block_for`] with [`BackendKind::ContigArena`].
 pub fn compile_block(
     predecoded: &risky_core::Predecoded,
     start_pc: u64,
@@ -584,13 +592,17 @@ pub fn compile_block(
     compile_block_for(predecoded, start_pc, BackendKind::ContigArena)
 }
 
-/// Compile a basic block starting at `start_pc` by walking the
-/// predecoded slot table. Stops at the first unsupported op (syscall,
-/// indirect branch, etc.), at a direct branch or jump
-/// (block-terminator), or after `MAX_BLOCK_INSTS` retired.
+/// Compile the guest code that starts at `start_pc`.
 ///
-/// The `backend` selects which helper-address table is embedded for
-/// memory/FP/atomic ops; compiled bytes are bound to that backend.
+/// Scanning reads instructions from `predecoded` and stops after the first
+/// branch, `jalr`, `mret`, `sret`, or non-inlined `jal`; in front of the
+/// first unsupported instruction or PC missing from `predecoded`; or once
+/// [`MAX_BLOCK_INSTS`] instructions have been scanned. See the module
+/// documentation for the compile paths. The code is valid only for memory of
+/// type `backend`.
+///
+/// Returns `None` if `start_pc` is not in `predecoded` or nothing at
+/// `start_pc` can be compiled.
 pub fn compile_block_for(
     predecoded: &risky_core::Predecoded,
     start_pc: u64,
@@ -778,10 +790,11 @@ fn jal_rd(instr: &Instr) -> u8 {
     }
 }
 
-/// True for ops that might raise a memory fault via the load/store
-/// helpers. The compile loop emits a pre-helper `instret` bump for
-/// these so the fault path reports a precise retired count (ops
-/// retired *before* the faulting instruction).
+/// True for ops whose helper call can raise a guest fault and is followed
+/// by a fault check: integer loads and stores, LR/SC/AMO, and FP loads and
+/// stores. The compile loop emits a pre-helper `instret` bump for these so
+/// the fault path reports a precise retired count (ops retired *before*
+/// the faulting instruction).
 #[allow(clippy::enum_glob_use)]
 fn is_potentially_faulting(instr: &Instr) -> bool {
     use Instr::*;
@@ -790,6 +803,25 @@ fn is_potentially_faulting(instr: &Instr) -> bool {
         Lb { .. } | Lh { .. } | Lw { .. } | Ld { .. }
         | Lbu { .. } | Lhu { .. } | Lwu { .. }
         | Sb { .. } | Sh { .. } | Sw { .. } | Sd { .. }
+        | LrW { .. } | LrD { .. } | ScW { .. } | ScD { .. }
+        | AmoSwapW { .. } | AmoAddW { .. } | AmoXorW { .. } | AmoAndW { .. }
+        | AmoOrW { .. } | AmoMinW { .. } | AmoMaxW { .. } | AmoMinuW { .. }
+        | AmoMaxuW { .. } | AmoSwapD { .. } | AmoAddD { .. } | AmoXorD { .. }
+        | AmoAndD { .. } | AmoOrD { .. } | AmoMinD { .. } | AmoMaxD { .. }
+        | AmoMinuD { .. } | AmoMaxuD { .. }
+        | Flw { .. } | Fld { .. } | Fsw { .. } | Fsd { .. }
+    )
+}
+
+/// True for Zicsr instructions. Their helper may read `cycle`/`instret`,
+/// which derive from `cpu.instret`, so the compile loop brings
+/// `cpu.instret` up to date before the call.
+#[allow(clippy::enum_glob_use)]
+fn is_csr_access(instr: &Instr) -> bool {
+    use Instr::*;
+    matches!(
+        instr,
+        Csrrw { .. } | Csrrs { .. } | Csrrc { .. } | Csrrwi { .. } | Csrrsi { .. } | Csrrci { .. }
     )
 }
 
@@ -894,15 +926,17 @@ fn compile_normal(
                     // Preserve the link-reg write (rd = pc + length)
                     // as a constant materialization; drop the JAL
                     // itself. Continue scanning from `target`.
+                    // The pushed op keeps the jump's `length`, so the
+                    // per-op retire counts used by exits and fault paths
+                    // still include it. With `rd = x0` a no-op stands in.
                     let rd = jal_rd(&slot.instr);
-                    if rd != 0 {
+                    let stand_in = if rd != 0 {
                         let link_pc = pc.wrapping_add(length) as i64;
-                        ops.push((
-                            Instr::FusedLuiAddi { rd, imm: link_pc },
-                            pc,
-                            length,
-                        ));
-                    }
+                        Instr::FusedLuiAddi { rd, imm: link_pc }
+                    } else {
+                        Instr::Addi { rd: 0, rs1: 0, imm: 0 }
+                    };
+                    ops.push((stand_in, pc, length));
                     retired += delta;
                     visited.insert(target);
                     pc = target;
@@ -985,10 +1019,10 @@ fn compile_normal(
             }
         }
         // Pre-bump: flush any pending retire count into cpu.instret
-        // before a load/store helper call. On fault the helper sets
-        // cpu.jit_fault/pending_trap; cpu.instret already reflects
-        // exactly the ops that fully retired before this one.
-        if is_potentially_faulting(instr) && cur_retired > last_bumped {
+        // before a helper call that can fault or that may read the
+        // `cycle`/`instret` CSRs. cpu.instret then reflects exactly the
+        // ops that fully retired before this one, as in the interpreter.
+        if (is_potentially_faulting(instr) || is_csr_access(instr)) && cur_retired > last_bumped {
             emit_bump_instret(&mut e, i64::from(cur_retired - last_bumped));
             last_bumped = cur_retired;
         }
@@ -1307,7 +1341,7 @@ fn emit_linking_exit(
 
     // Patch the b.mi to jump to unlink_label.
     let off = unlink_label as i32 - to_unlink as i32;
-    debug_assert!(off & 0x3 == 0);
+    debug_assert_eq!(off & 0x3, 0);
     let imm19 = ((off >> 2) as u32) & 0x0007_ffff;
     e.patch(to_unlink, 0x54000000 | (imm19 << 5) | (Cond::MI as u32));
 }
@@ -1968,6 +2002,68 @@ fn emit_load_call(
 /// **ContigArena** emits one bounds-check + the load.
 /// **SparsePages** emits a page-num check, a perm bit
 /// check, an optional page-boundary check, and the load.
+/// Scratch register for the inline fast-path checks. Caller-saved, and not
+/// used by the direct emitter or the IR allocator around a memory access.
+const INLINE_TMP: Reg = Reg(13);
+
+/// Emit the alignment check of an inline access: branch to the slow path
+/// when the guest address in `ADDR_REG` is not a multiple of `width`. The
+/// helper then reports the same `MisalignedLoad`/`MisalignedStore` trap as
+/// the interpreter. No-op for 1-byte accesses.
+fn emit_inline_align_check(e: &mut Emit, width: u16, to_slow: &mut Vec<usize>) {
+    if width > 1 {
+        e.and_imm_lowbits(INLINE_TMP, ADDR_REG, width.trailing_zeros() as u8);
+        to_slow.push(e.pc());
+        e.cbnz_x(INLINE_TMP, 0);
+    }
+}
+
+/// Emit the `ContigArena` window check of an inline access: compute
+/// `OFF_REG = ADDR_REG - base` and branch to the slow path unless the whole
+/// access `[off, off + width)` lies inside `[0, size)` and the guest
+/// address is `width`-aligned.
+///
+/// The end test runs only after `off < size` has passed, so
+/// `off + width - 1` cannot wrap for any window that fits in the address
+/// space.
+fn emit_contig_window_check(
+    e: &mut Emit,
+    base_reg: Reg,
+    size_reg: Reg,
+    width: u16,
+    to_slow: &mut Vec<usize>,
+) {
+    emit_inline_align_check(e, width, to_slow);
+    e.sub_reg(OFF_REG, ADDR_REG, base_reg);
+    e.cmp_reg(OFF_REG, size_reg);
+    to_slow.push(e.pc());
+    e.b_cond(Cond::HS, 0);
+    if width > 1 {
+        e.add_imm(INLINE_TMP, OFF_REG, width - 1);
+        e.cmp_reg(INLINE_TMP, size_reg);
+        to_slow.push(e.pc());
+        e.b_cond(Cond::HS, 0);
+    }
+}
+
+const fn load_width(kind: LoadKind) -> u16 {
+    match kind {
+        LoadKind::I8 | LoadKind::U8 => 1,
+        LoadKind::I16 | LoadKind::U16 => 2,
+        LoadKind::I32 | LoadKind::U32 => 4,
+        LoadKind::I64 => 8,
+    }
+}
+
+const fn store_width(size: StoreSize) -> u16 {
+    match size {
+        StoreSize::B => 1,
+        StoreSize::H => 2,
+        StoreSize::W => 4,
+        StoreSize::D => 8,
+    }
+}
+
 fn emit_inline_load(e: &mut Emit, mem: MemKind, kind: LoadKind) -> (Vec<usize>, Option<usize>) {
     let mut to_slow: Vec<usize> = Vec::new();
     match mem.backend {
@@ -1977,10 +2073,7 @@ fn emit_inline_load(e: &mut Emit, mem: MemKind, kind: LoadKind) -> (Vec<usize>, 
             } else {
                 (FAST_BASE_REG, FAST_SIZE_REG, FAST_HOST_PTR_REG)
             };
-            e.sub_reg(OFF_REG, ADDR_REG, base_reg);
-            e.cmp_reg(OFF_REG, size_reg);
-            to_slow.push(e.pc());
-            e.b_cond(Cond::HS, 0);
+            emit_contig_window_check(e, base_reg, size_reg, load_width(kind), &mut to_slow);
             emit_inline_load_at(e, kind, host_ptr_reg);
         }
         BackendKind::SparsePages => {
@@ -1994,21 +2087,12 @@ fn emit_inline_load(e: &mut Emit, mem: MemKind, kind: LoadKind) -> (Vec<usize>, 
             // tbz Wt, #0, slow.
             to_slow.push(e.pc());
             e.tbz(SPARSE_PAGE_PERM_REG, 0, 0);
+            // Misaligned → helper (precise MisalignedLoad). An aligned
+            // access of at most 8 bytes never crosses a 4 KiB page, so
+            // no separate page-bound check is needed.
+            emit_inline_align_check(e, load_width(kind), &mut to_slow);
             // Compute offset = addr & 0xFFF into OFF_REG.
             e.and_imm_lowbits(OFF_REG, ADDR_REG, 12);
-            // Page-bound check: cross-page if `offset > 0x1000 - N`.
-            // Skipped for N=1 (a 1-byte access never crosses).
-            let n_bytes: u16 = match kind {
-                LoadKind::I8 | LoadKind::U8 => 1,
-                LoadKind::I16 | LoadKind::U16 => 2,
-                LoadKind::I32 | LoadKind::U32 => 4,
-                LoadKind::I64 => 8,
-            };
-            if n_bytes > 1 {
-                e.cmp_imm(OFF_REG, 0x1000 - n_bytes);
-                to_slow.push(e.pc());
-                e.b_cond(Cond::HI, 0);
-            }
             emit_inline_load_at(e, kind, SPARSE_PAGE_HOST_REG);
         }
     }
@@ -2031,14 +2115,15 @@ fn emit_inline_load_at(e: &mut Emit, kind: LoadKind, base: Reg) {
 }
 
 /// Patch every "to slow" branch site in `sites` to target `label`.
-/// `b.cond` and `tbz` share the inline check's failure-routing —
+/// `b.cond`, `cbnz`, and `tbz` share the inline check's failure-routing —
 /// each site is a placeholder for a different conditional branch
 /// kind, so we re-decode the placeholder word's class from the
-/// opcode bits and emit the right patched form.
+/// opcode bits and emit the right patched form. `cbnz` keeps its imm19
+/// in bits 23:5 like `b.cond`, so both take the same patch.
 fn patch_inline_to_slow(e: &mut Emit, sites: &[usize], label: usize) {
     for &site in sites {
         let off = label as i32 - site as i32;
-        debug_assert!(off & 0x3 == 0);
+        debug_assert_eq!(off & 0x3, 0);
         // Read the placeholder word to discriminate the branch kind.
         let placeholder = u32::from_le_bytes([
             e.buf[site],
@@ -2056,7 +2141,8 @@ fn patch_inline_to_slow(e: &mut Emit, sites: &[usize], label: usize) {
             // TBZ/TBNZ: preserve top 1 + b40 (19:16) + Rt (4:0); replace imm14 (18:5).
             (placeholder & 0xfff8_001f) | (imm14_field << 5)
         } else {
-            // b.cond: opcode 0101_0100 .... cond (low 4 bits). Replace imm19 (23:5).
+            // b.cond (opcode 0101_0100 .... cond) or cbnz (1011_0101 .... Rt):
+            // replace imm19 (23:5).
             (placeholder & 0xff00_001f) | (imm19_field << 5)
         };
         e.patch(site, patched);
@@ -2139,13 +2225,18 @@ fn emit_store_call(
 /// page-walk and `STR` instead of `LDR` at the fast tail.
 fn emit_inline_store(e: &mut Emit, mem: MemKind, size: StoreSize) -> (Vec<usize>, Option<usize>) {
     let mut to_slow: Vec<usize> = Vec::new();
+    // A store to the 8-byte granule of an LR reservation takes the helper,
+    // which clears an overlapping reservation as the interpreter does.
+    // Same granule ⇔ (addr ^ granule) < 8.
+    e.ldr64(T_TMP, CPU_BASE, jit_reservation_granule_off());
+    emit_xor_reg(e, INLINE_TMP, ADDR_REG, T_TMP);
+    e.cmp_imm(INLINE_TMP, 8);
+    to_slow.push(e.pc());
+    e.b_cond(Cond::LO, 0);
     match mem.backend {
         BackendKind::ContigArena => {
             // Stores always probe the RW (store) region.
-            e.sub_reg(OFF_REG, ADDR_REG, FAST_BASE_REG);
-            e.cmp_reg(OFF_REG, FAST_SIZE_REG);
-            to_slow.push(e.pc());
-            e.b_cond(Cond::HS, 0);
+            emit_contig_window_check(e, FAST_BASE_REG, FAST_SIZE_REG, store_width(size), &mut to_slow);
             emit_inline_store_at(e, size, FAST_HOST_PTR_REG);
         }
         BackendKind::SparsePages => {
@@ -2156,18 +2247,10 @@ fn emit_inline_store(e: &mut Emit, mem: MemKind, size: StoreSize) -> (Vec<usize>
             // W bit = 1. tbz Wt, #1, slow.
             to_slow.push(e.pc());
             e.tbz(SPARSE_PAGE_PERM_REG, 1, 0);
+            // Misaligned → helper (precise MisalignedStore). Aligned
+            // accesses never cross a page (see the load path).
+            emit_inline_align_check(e, store_width(size), &mut to_slow);
             e.and_imm_lowbits(OFF_REG, ADDR_REG, 12);
-            let n_bytes: u16 = match size {
-                StoreSize::B => 1,
-                StoreSize::H => 2,
-                StoreSize::W => 4,
-                StoreSize::D => 8,
-            };
-            if n_bytes > 1 {
-                e.cmp_imm(OFF_REG, 0x1000 - n_bytes);
-                to_slow.push(e.pc());
-                e.b_cond(Cond::HI, 0);
-            }
             emit_inline_store_at(e, size, SPARSE_PAGE_HOST_REG);
         }
     }
@@ -2297,7 +2380,7 @@ fn emit_jalr_ic(
 #[allow(dead_code)]
 fn patch_b_cond(e: &mut Emit, site: usize, label: usize, cond: Cond) {
     let off = label as i32 - site as i32;
-    debug_assert!(off & 0x3 == 0);
+    debug_assert_eq!(off & 0x3, 0);
     let imm19 = ((off >> 2) as u32) & 0x0007_ffff;
     e.patch(site, 0x54000000 | (imm19 << 5) | (cond as u32));
 }
@@ -2305,7 +2388,7 @@ fn patch_b_cond(e: &mut Emit, site: usize, label: usize, cond: Cond) {
 /// Patch a placeholder unconditional `b` at `site` to target `label`.
 fn patch_b(e: &mut Emit, site: usize, label: usize) {
     let off = label as i32 - site as i32;
-    debug_assert!(off & 0x3 == 0);
+    debug_assert_eq!(off & 0x3, 0);
     let imm26 = ((off >> 2) as u32) & 0x03ff_ffff;
     e.patch(site, 0x14000000 | imm26);
 }
@@ -2592,18 +2675,16 @@ fn emit_div_or_rem_w(e: &mut Emit, pin: &Pinning, op_idx: usize, rd: u8, rs1: u8
     let src1 = src_host(e, pin, op_idx, rs1, T_RS1);
     let src2 = src_host(e, pin, op_idx, rs2, T_RS2);
     let (dst, needs_store) = dst_host(pin, op_idx, rd, T_RD);
-    // W-form: do the 32-bit op, then sxtw. cmp uses the full 64-bit
-    // register since RV64 DIVW edge cases are about the low 32:
+    // W-form: do the 32-bit op, then sxtw. RV64 DIVW edge cases are
+    // about the low 32 bits of rs2:
     // - DIVW by zero → -1 sign-extended (= 0xFFFF..)
     // - DIVW INT32_MIN / -1 → INT32_MIN (AArch64 SDIVW returns
     //   the same — overflow truncates).
-    // The cmp against XZR is on 64-bit but that's fine: if low 32
-    // of rs2 are zero AND upper 32 are nonzero (impossible since
-    // RV64 sign-extends register loads), cmp would say NE. We use
-    // a Wm cmp via a separate path — but actually for RV64 W ops,
-    // rs2's value is always sign-extended 32-bit, so cmp_reg on
-    // 64-bit Xm is identical to the 32-bit semantics.
-    e.cmp_reg(src2, XZR);
+    // The zero test compares only the low 32 bits: rs2 may hold any
+    // 64-bit value, and only its low word is the divisor. The divide,
+    // multiply-subtract, and INT32_MIN / -1 overflow case all use W
+    // registers, so the upper bits of the operands are ignored.
+    e.cmp_reg32(src2, XZR);
     match kind {
         DivKind::DivS => {
             e.sdiv32(T_TMP, src1, src2);
@@ -3252,7 +3333,7 @@ fn emit_branch(
     // Patch the b.cond now that we know where the taken-exit starts.
     let taken_label = e.pc();
     let off = taken_label as i32 - to_taken as i32;
-    debug_assert!(off & 0x3 == 0);
+    debug_assert_eq!(off & 0x3, 0);
     let imm19 = ((off >> 2) as u32) & 0x0007_ffff;
     e.patch(to_taken, 0x54000000 | (imm19 << 5) | (cond as u32));
 
@@ -3564,26 +3645,26 @@ fn emit_ir_op(
             emit_sxtw(e, host, host);
         }
         IrOp::DivW(a, b) => {
-            e.cmp_reg(vh[b.idx()], XZR);
+            e.cmp_reg32(vh[b.idx()], XZR);
             e.sdiv32(T_TMP, vh[a.idx()], vh[b.idx()]);
             e.csinv64(host, T_TMP, XZR, Cond::NE);
             emit_sxtw(e, host, host);
         }
         IrOp::DivuW(a, b) => {
-            e.cmp_reg(vh[b.idx()], XZR);
+            e.cmp_reg32(vh[b.idx()], XZR);
             e.udiv32(T_TMP, vh[a.idx()], vh[b.idx()]);
             e.csinv64(host, T_TMP, XZR, Cond::NE);
             emit_sxtw(e, host, host);
         }
         IrOp::RemW(a, b) => {
-            e.cmp_reg(vh[b.idx()], XZR);
+            e.cmp_reg32(vh[b.idx()], XZR);
             e.sdiv32(T_TMP, vh[a.idx()], vh[b.idx()]);
             e.msub32(T_TMP, T_TMP, vh[b.idx()], vh[a.idx()]);
             e.csel64(host, T_TMP, vh[a.idx()], Cond::NE);
             emit_sxtw(e, host, host);
         }
         IrOp::RemuW(a, b) => {
-            e.cmp_reg(vh[b.idx()], XZR);
+            e.cmp_reg32(vh[b.idx()], XZR);
             e.udiv32(T_TMP, vh[a.idx()], vh[b.idx()]);
             e.msub32(T_TMP, T_TMP, vh[b.idx()], vh[a.idx()]);
             e.csel64(host, T_TMP, vh[a.idx()], Cond::NE);
@@ -3780,9 +3861,11 @@ fn try_compile_via_ir(
     compile_ir_for(&block, backend)
 }
 
-/// Compile an IR block to AArch64. Returns `None` if the value-to-
-/// host allocation can't fit in the callee-saves we reserve for
-/// pinning. The caller falls back to direct codegen.
+/// [`compile_ir_for`] with [`BackendKind::ContigArena`].
+///
+/// Returns `None` if the IR values do not fit in the host registers
+/// reserved for them; the caller then falls back to direct code
+/// generation.
 ///
 /// Produces a [`CompiledBlock`] with the same prologue, epilogue, and
 /// link-pool layout as `compile_normal`, so cache lookups and block
@@ -3791,6 +3874,15 @@ pub fn compile_ir(block: &ir::Block) -> Option<CompiledBlock> {
     compile_ir_for(block, BackendKind::ContigArena)
 }
 
+/// Emit an IR block for memory of type `backend`, with each IR value in a
+/// host register.
+///
+/// The block uses the same entry ABI, epilogue, and link-pool layout as
+/// [`compile_block_for`], so the runtime treats both kinds of block the same
+/// way. Loads and stores use the inline fast path and helpers of `backend`;
+/// an [`Indirect`](ir::Terminator::Indirect) terminator probes `cpu.ibc`.
+///
+/// Returns `None` if the values do not fit in the reserved host registers.
 pub fn compile_ir_for(block: &ir::Block, backend: BackendKind) -> Option<CompiledBlock> {
     let mem = ir_mem_kind(block, backend);
     let (value_to_host, hosts_used) = ir_allocate_hosts(block, mem)?;
@@ -3849,7 +3941,7 @@ pub fn compile_ir_for(block: &ir::Block, backend: BackendKind) -> Option<Compile
             emit_linking_exit(&mut e, &pin, mem, &mut link_sites, terminator_bump, fall_pc);
             let taken_label = e.pc();
             let off = taken_label as i32 - to_taken as i32;
-            debug_assert!(off & 0x3 == 0);
+            debug_assert_eq!(off & 0x3, 0);
             let imm19 = ((off >> 2) as u32) & 0x0007_ffff;
             e.patch(to_taken, 0x54000000 | (imm19 << 5) | (cond as u32));
             emit_linking_exit(&mut e, &pin, mem, &mut link_sites, terminator_bump, taken_pc);

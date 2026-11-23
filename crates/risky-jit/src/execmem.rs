@@ -1,53 +1,97 @@
-//! Page-aligned executable memory with W^X discipline.
+//! Page-aligned executable memory with a W^X discipline.
 //!
-//! ## Apple Silicon (macOS aarch64)
+//! [`ExecMem`] owns one anonymous private mapping. Code is copied in with
+//! [`ExecMem::write`], made executable with [`ExecMem::finalize`], and called
+//! through a function pointer obtained from [`ExecMem::as_fn`]. The mapping is
+//! never writable and executable at the same time from the point of view of
+//! the calling thread.
 //!
-//! macOS on Apple Silicon requires `MAP_JIT` to mmap RWX-eligible
-//! memory, and per-thread `pthread_jit_write_protect_np` to toggle
-//! between writable (W) and executable (X). The kernel never lets a
-//! page be both writable AND executable at the same time for a given
-//! thread — that's the whole point of the discipline.
+//! ## macOS on AArch64
 //!
-//! The flow:
-//! 1. `mmap` with `MAP_JIT | MAP_PRIVATE | MAP_ANON`, prot = RWX.
-//! 2. Toggle write-mode (`pthread_jit_write_protect_np(0)`), write code.
-//! 3. Toggle exec-mode (`pthread_jit_write_protect_np(1)`).
-//! 4. `sys_icache_invalidate(ptr, len)` to flush the i-cache.
-//! 5. Cast `ptr` to a `fn` pointer and call.
+//! The mapping is created with `MAP_JIT` and `PROT_READ | PROT_WRITE |
+//! PROT_EXEC`. Writes are bracketed by `pthread_jit_write_protect_np(0)` and
+//! `pthread_jit_write_protect_np(1)`, which switch only the *calling thread*
+//! between writable and executable views. [`ExecMem::finalize`] leaves the
+//! thread in executable mode and invalidates the instruction cache with
+//! `sys_icache_invalidate`.
 //!
-//! ## Linux (x86_64 / aarch64)
+//! ## Other Unix hosts
 //!
-//! Simpler: `mmap` with `PROT_READ | PROT_WRITE`, write code, then
-//! `mprotect` to `PROT_READ | PROT_EXEC`. AArch64 still needs an
-//! i-cache flush (via a small inline-asm sequence) before execution.
+//! The mapping is created `PROT_READ | PROT_WRITE`. [`ExecMem::finalize`]
+//! changes the whole mapping to `PROT_READ | PROT_EXEC` with `mprotect`, so
+//! the change applies to every thread in the process. On Linux AArch64 it
+//! then cleans the data cache and invalidates the instruction cache for the
+//! written range. x86-64 needs no explicit instruction-cache maintenance.
 
 use core::ptr;
 use std::io;
+use std::sync::{Mutex, PoisonError};
 
+/// Error returned by [`ExecMem::alloc`] and [`ExecMem::try_write`].
 #[derive(Debug, thiserror::Error)]
 pub enum ExecError {
+    /// `mmap` failed. Carries the OS error read immediately after the call.
     #[error("mmap failed: {0}")]
     Mmap(io::Error),
+    /// Reserved for `mprotect` failures. No current function returns it:
+    /// [`ExecMem::finalize`] and [`ExecMem::patch_u64`] panic instead when
+    /// `mprotect` fails.
     #[error("mprotect failed: {0}")]
     Mprotect(io::Error),
+    /// [`ExecMem::alloc`] was called with a size of zero.
     #[error("requested size 0")]
     ZeroSize,
+    /// [`ExecMem::try_write`] was called after [`ExecMem::finalize`].
+    #[error("write after finalize")]
+    Finalized,
+    /// [`ExecMem::try_write`] would have written past
+    /// [`ExecMem::capacity`].
+    #[error("write exceeds the mapping's capacity")]
+    CapacityExceeded,
 }
 
-/// One page-aligned executable mapping. Drop unmaps.
+/// One page-aligned mapping that holds native code. Dropping it unmaps the
+/// pages.
 ///
-/// The typical lifecycle is:
+/// The lifecycle is: [`alloc`](Self::alloc), one or more
+/// [`write`](Self::write) calls that append bytes, one
+/// [`finalize`](Self::finalize), then any number of calls through
+/// [`as_fn`](Self::as_fn) or [`as_ptr`](Self::as_ptr). Block linking may
+/// later rewrite 8-byte data words in place with
+/// [`patch_u64`](Self::patch_u64).
 ///
-/// ```ignore
-/// let mut mem = ExecMem::alloc(4096)?;
-/// mem.write(&native_bytes);    // toggles to writable on Apple Silicon
-/// let f: extern "C" fn() -> u64 = unsafe { mem.as_fn() };
-/// let result = f();
+/// Function pointers derived from the mapping are plain addresses and do not
+/// borrow it. Callers must keep the `ExecMem` alive for as long as any such
+/// pointer may be called, including pointers stored in other blocks' link
+/// pools.
+///
+/// # Examples
+///
+/// ```
+/// # #[cfg(target_arch = "x86_64")]
+/// # fn main() -> Result<(), risky_jit::ExecError> {
+/// use risky_jit::ExecMem;
+///
+/// // x86-64 SysV: `mov rax, rdi; ret` returns its first argument.
+/// let mut mem = ExecMem::alloc(16)?;
+/// mem.write(&[0x48, 0x89, 0xf8, 0xc3]);
+/// mem.finalize();
+/// // SAFETY: the mapping is finalized and holds a complete function with
+/// // this signature; `mem` outlives every call through `f`.
+/// let f: extern "C" fn(u64) -> u64 = unsafe { mem.as_fn() };
+/// assert_eq!(f(42), 42);
+/// # Ok(())
+/// # }
+/// # #[cfg(not(target_arch = "x86_64"))]
+/// # fn main() {}
 /// ```
 pub struct ExecMem {
     ptr: *mut u8,
     size: usize,
     written: usize,
+    finalized: bool,
+    /// Serializes `patch_u64` calls on this mapping.
+    patch_lock: Mutex<()>,
 }
 
 // Safe to send between threads (no shared mutable state); on Apple
@@ -56,14 +100,26 @@ pub struct ExecMem {
 unsafe impl Send for ExecMem {}
 
 // Safe to share immutable references between threads. After `finalize`,
-// the mapping is exec-only and never written through `&self`. Mutating
-// methods (`write`, `finalize`) take `&mut self`, so the only operation
-// that can race is reading the function pointer / dispatching into the
-// code — both are race-free on read-only executable memory.
+// the mapping is exec-only. `write` and `finalize` take `&mut self`.
+// `patch_u64` takes `&self` and writes; it serializes itself with
+// `patch_lock`, and on Linux never makes the code non-executable.
 unsafe impl Sync for ExecMem {}
 
 impl ExecMem {
-    /// Allocate `size` bytes of executable memory rounded up to a page.
+    /// Map `size` bytes, rounded up to a whole number of host pages.
+    ///
+    /// The new mapping is writable and not yet executable (except on macOS
+    /// AArch64, where executability is controlled per thread; see the module
+    /// documentation). [`len`](Self::len) is 0 and
+    /// [`capacity`](Self::capacity) is the rounded size.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::ZeroSize`] if `size` is 0 and
+    /// [`ExecError::Mmap`] if the kernel refuses the mapping.
+    ///
+    /// The page rounding is unchecked arithmetic: a `size` within one page
+    /// of `usize::MAX` panics in debug builds and wraps in release builds.
     pub fn alloc(size: usize) -> Result<Self, ExecError> {
         if size == 0 {
             return Err(ExecError::ZeroSize);
@@ -93,13 +149,42 @@ impl ExecMem {
             ptr: ptr.cast::<u8>(),
             size: rounded,
             written: 0,
+            finalized: false,
+            patch_lock: Mutex::new(()),
         })
     }
 
-    /// Append `bytes` to the buffer. On macOS-aarch64 this transparently
-    /// toggles the calling thread into writable mode.
+    /// Copy `bytes` to the mapping immediately after the bytes already
+    /// written.
+    ///
+    /// [`try_write`](Self::try_write) with a panic instead of an error.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`finalize`](Self::finalize) has already been called or if
+    /// the total written length would exceed [`capacity`](Self::capacity).
     pub fn write(&mut self, bytes: &[u8]) {
-        assert!(self.written + bytes.len() <= self.size, "exec mem overflow");
+        if let Err(error) = self.try_write(bytes) {
+            panic!("ExecMem::write: {error}");
+        }
+    }
+
+    /// Copy `bytes` to the mapping immediately after the bytes already
+    /// written. On macOS AArch64 this switches the calling thread to
+    /// writable mode for the copy and back to executable mode afterwards.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::Finalized`] after [`finalize`](Self::finalize)
+    /// and [`ExecError::CapacityExceeded`] if the total written length would
+    /// exceed [`capacity`](Self::capacity). Nothing is written on error.
+    pub fn try_write(&mut self, bytes: &[u8]) -> Result<(), ExecError> {
+        if self.finalized {
+            return Err(ExecError::Finalized);
+        }
+        if bytes.len() > self.size - self.written {
+            return Err(ExecError::CapacityExceeded);
+        }
         with_writable(|| {
             // SAFETY: bounds checked above; both pointers are valid for
             // the duration of the copy.
@@ -108,11 +193,21 @@ impl ExecMem {
             }
         });
         self.written += bytes.len();
+        Ok(())
     }
 
-    /// Mark the buffer executable + flush the i-cache. Must be called
-    /// after the last `write` and before any execution.
+    /// Make the mapping executable and synchronize the instruction cache
+    /// with the written bytes.
+    ///
+    /// Call this after the last [`write`](Self::write) and before executing
+    /// any code from the mapping; later writes are rejected. See the module
+    /// documentation for the per-host mechanism.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `mprotect` fails (hosts other than macOS AArch64).
     pub fn finalize(&mut self) {
+        self.finalized = true;
         // On macOS we toggle write-protect ON (= executable).
         // Elsewhere we mprotect to RX.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -137,36 +232,71 @@ impl ExecMem {
         self.written
     }
 
+    /// Returns `true` if no bytes have been written.
     pub fn is_empty(&self) -> bool {
         self.written == 0
     }
 
-    /// Capacity in bytes.
+    /// Size of the mapping in bytes: the size passed to
+    /// [`alloc`](Self::alloc) rounded up to a whole number of pages.
     pub fn capacity(&self) -> usize {
         self.size
     }
 
-    /// Raw pointer to the start of the buffer.
+    /// Address of the first byte of the mapping.
+    ///
+    /// Native entry points are this address plus an offset (for example
+    /// `CompiledBlock::linked_entry_offset` on x86-64). The pointer is valid
+    /// only while `self` is alive.
     pub fn as_ptr(&self) -> *const u8 {
         self.ptr
     }
 
-    /// Patch an 8-byte word inside a finalized executable mapping —
-    /// used by block linking to update pool entries that the JIT
-    /// reads from a literal pool. The toggle to writable mode is
-    /// per-thread on Apple Silicon (`pthread_jit_write_protect_np`);
-    /// on Linux and other Unix targets this temporarily flips the
-    /// mapping from RX to RW and back to RX with `mprotect`, preserving
-    /// W^X.
+    /// Overwrite the 8-byte word at byte offset `off` with `value` in a
+    /// finalized mapping.
+    ///
+    /// Block linking uses this to retarget literal-pool entries that native
+    /// exits load (with a data load, not an instruction fetch) before an
+    /// indirect jump. No instruction-cache maintenance is performed, so
+    /// `off` must not cover instruction bytes.
+    ///
+    /// Concurrent calls on the same mapping are serialized. How the word is
+    /// written depends on the host:
+    ///
+    /// - **Linux:** the page containing `off` is copied into a fresh
+    ///   mapping, the word is written there, the copy is made
+    ///   `PROT_READ | PROT_EXEC` (with instruction-cache maintenance on
+    ///   AArch64), and `mremap(MREMAP_FIXED)` replaces the original page
+    ///   with it in one step. The code stays executable throughout, so other
+    ///   threads may keep running code from the mapping. A thread that loads
+    ///   the word concurrently sees either the old or the new value.
+    /// - **macOS AArch64:** the word is written with the calling thread
+    ///   temporarily in writable mode; other threads stay in executable
+    ///   mode.
+    /// - **Other Unix hosts:** the whole mapping is changed to
+    ///   `PROT_READ | PROT_WRITE` with `mprotect`, written, and changed back
+    ///   to `PROT_READ | PROT_EXEC`. During that window no thread can execute
+    ///   code from the mapping.
     ///
     /// # Safety
-    /// Caller must ensure:
-    /// - `off + 8 <= self.size`
-    /// - `off` is 8-byte aligned
-    /// - No other thread is executing the LDR that reads this word
-    ///   without separate synchronization. In single-threaded use, the
-    ///   `dsb ish` barrier issued here makes the write visible before
-    ///   any subsequent code that runs on this thread.
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - [`finalize`](Self::finalize) has already been called;
+    /// - `off + 8 <= self.capacity()` and `off` is a multiple of 8 (checked
+    ///   only by `debug_assert!`);
+    /// - the 8 bytes at `off` are a data word that native code reads with a
+    ///   normal load, not instruction bytes;
+    /// - on hosts other than Linux and macOS AArch64, no thread executes
+    ///   code from this mapping while the call runs (an instruction fetch
+    ///   during the writable window faults with `SIGSEGV`);
+    /// - `value` is a valid target for every native exit that reads this
+    ///   word (for block-link pools: the entry address of a live compiled
+    ///   block with the matching entry ABI, or the runtime-exit target).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `mmap`, `mprotect`, or `mremap` fails.
     #[allow(clippy::cast_ptr_alignment)] // off asserted 8-byte aligned
     pub unsafe fn patch_u64(&self, off: usize, value: u64) {
         debug_assert!(off + 8 <= self.size);
@@ -174,17 +304,27 @@ impl ExecMem {
         // SAFETY: caller-provided `off` is 8-byte aligned (asserted)
         // and within bounds; the underlying mapping is page-aligned so
         // ptr + off satisfies u64 alignment.
-        let dst = unsafe { self.ptr.add(off) }.cast::<u64>();
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let _patching = self.patch_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(target_os = "linux")]
+        // SAFETY: `off` is in bounds (caller contract), so the page that
+        // contains it lies inside this mapping.
         unsafe {
-            mprotect_or_panic(self.ptr, self.size, libc::PROT_READ | libc::PROT_WRITE);
+            replace_page_with_patched_copy(self.ptr, off, value);
         }
-        with_writable(|| unsafe {
-            ptr::write_volatile(dst, value);
-        });
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        unsafe {
-            mprotect_or_panic(self.ptr, self.size, libc::PROT_READ | libc::PROT_EXEC);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let dst = unsafe { self.ptr.add(off) }.cast::<u64>();
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            unsafe {
+                mprotect_or_panic(self.ptr, self.size, libc::PROT_READ | libc::PROT_WRITE);
+            }
+            with_writable(|| unsafe {
+                ptr::write_volatile(dst, value);
+            });
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            unsafe {
+                mprotect_or_panic(self.ptr, self.size, libc::PROT_READ | libc::PROT_EXEC);
+            }
         }
         // Data-sync barrier so the new value is observable before any
         // subsequent LDR completes. Pool entries are data, fetched by
@@ -195,13 +335,28 @@ impl ExecMem {
         }
     }
 
-    /// Cast the start of the buffer to a function pointer with the given
-    /// signature.
+    /// Reinterpret the start of the mapping as a function pointer of type
+    /// `F`.
+    ///
+    /// The returned pointer does not borrow `self`.
     ///
     /// # Safety
-    /// The caller must ensure the buffer holds valid machine code
-    /// matching the declared function signature, and that `finalize`
-    /// has been called.
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - `F` is a function pointer type (for example
+    ///   `extern "C" fn(*mut Cpu64, *mut ContigArena) -> u64`);
+    /// - [`finalize`](Self::finalize) has been called;
+    /// - offset 0 holds a complete function whose ABI, parameters, and
+    ///   return type match `F`;
+    /// - `self` stays alive, and is not dropped, while the pointer may still
+    ///   be called;
+    /// - every precondition of the native code itself is met at each call
+    ///   (for compiled guest blocks, see the crate-level documentation).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `size_of::<F>()` differs from the size of a pointer.
     pub unsafe fn as_fn<F: Copy>(&self) -> F {
         assert_eq!(
             core::mem::size_of::<F>(),
@@ -226,6 +381,64 @@ impl Drop for ExecMem {
 fn page_size() -> usize {
     // SAFETY: sysconf is safe to call.
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+}
+
+/// Replace the page of the mapping at `base` that contains byte `off` with
+/// an executable copy whose 8-byte word at `off` is `value`.
+///
+/// # Safety
+///
+/// `base` must be the page-aligned start of a live mapping whose page
+/// containing `off` is readable, `off` must be 8-aligned, and no other
+/// thread may write that page concurrently.
+#[cfg(target_os = "linux")]
+#[allow(clippy::cast_ptr_alignment)] // `off` is 8-aligned and pages are page-aligned
+unsafe fn replace_page_with_patched_copy(base: *mut u8, off: usize, value: u64) {
+    let page = page_size();
+    let page_off = off & !(page - 1);
+    // SAFETY: `page_off <= off`, inside the mapping (caller contract).
+    let target = unsafe { base.add(page_off) };
+    // SAFETY: anonymous private mapping; the result is checked below.
+    let copy = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            page,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    assert!(copy != libc::MAP_FAILED, "mmap failed: {}", io::Error::last_os_error());
+    let copy = copy.cast::<u8>();
+    // SAFETY: both ranges are one readable page; `copy` is writable and
+    // distinct from `target`. `off - page_off` is 8-aligned and `+ 8` fits
+    // in the page.
+    unsafe {
+        ptr::copy_nonoverlapping(target.cast_const(), copy, page);
+        ptr::write(copy.add(off - page_off).cast::<u64>(), value);
+        // Make the copied instructions visible to instruction fetch before
+        // the copy becomes reachable at `target`.
+        #[cfg(target_arch = "aarch64")]
+        aarch64_icache_invalidate(copy, page);
+        mprotect_or_panic(copy, page, libc::PROT_READ | libc::PROT_EXEC);
+        // Atomically replace the old page: concurrent fetches and loads see
+        // either the old or the new page, never an unmapped address.
+        let moved = libc::mremap(
+            copy.cast(),
+            page,
+            page,
+            libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED,
+            target.cast::<libc::c_void>(),
+        );
+        if moved == libc::MAP_FAILED {
+            let error = io::Error::last_os_error();
+            libc::munmap(copy.cast(), page);
+            panic!("mremap failed: {error}");
+        }
+        #[cfg(target_arch = "aarch64")]
+        aarch64_icache_invalidate(target, page);
+    }
 }
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
@@ -356,6 +569,94 @@ mod tests {
         mem.finalize();
         let f: extern "C" fn() -> u64 = unsafe { mem.as_fn() };
         assert_eq!(f(), 0x1234);
+    }
+
+    #[test]
+    fn write_after_finalize_is_rejected() {
+        let mut mem = ExecMem::alloc(64).unwrap();
+        mem.write(&[0xc3]);
+        mem.finalize();
+        assert!(matches!(mem.try_write(&[0x90]), Err(ExecError::Finalized)));
+        assert_eq!(mem.len(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "write after finalize")]
+    fn write_after_finalize_panics_instead_of_faulting() {
+        let mut mem = ExecMem::alloc(64).unwrap();
+        mem.finalize();
+        mem.write(&[0x90]);
+    }
+
+    #[test]
+    fn try_write_rejects_overflow_without_writing() {
+        let mut mem = ExecMem::alloc(1).unwrap();
+        let cap = mem.capacity();
+        assert!(matches!(
+            mem.try_write(&vec![0; cap + 1]),
+            Err(ExecError::CapacityExceeded)
+        ));
+        assert!(mem.is_empty());
+    }
+
+    /// A function that returns the 8-byte literal at offset 8 of its own
+    /// mapping.
+    fn literal_loader() -> ExecMem {
+        let mut mem = ExecMem::alloc(64).unwrap();
+        #[cfg(target_arch = "x86_64")]
+        {
+            mem.write(&[0x48, 0x8b, 0x05]); // mov rax, [rip + 1]
+            mem.write(&1i32.to_le_bytes());
+            mem.write(&[0xc3]); // ret
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            mem.write(&0x5800_0040u32.to_le_bytes()); // ldr x0, #8
+            mem.write(&0xd65f_03c0u32.to_le_bytes()); // ret
+        }
+        mem.write(&0u64.to_le_bytes());
+        mem.finalize();
+        mem
+    }
+
+    /// Regression: patching used to `mprotect` the whole mapping to RW, so a
+    /// thread executing code in it at that moment died with `SIGSEGV`.
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn patch_u64_while_other_threads_execute_the_mapping() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mem = Arc::new(literal_loader());
+        let stop = Arc::new(AtomicBool::new(false));
+        let runners: Vec<_> = (0..3)
+            .map(|_| {
+                let mem = Arc::clone(&mem);
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    // SAFETY: finalized mapping holding the loader above.
+                    let f: extern "C" fn() -> u64 = unsafe { mem.as_fn() };
+                    let mut calls = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        let v = f();
+                        assert!(v < 2_000, "loaded a value that was never stored: {v}");
+                        calls += 1;
+                    }
+                    calls
+                })
+            })
+            .collect();
+        for value in 1..2_000u64 {
+            // SAFETY: offset 8 is the aligned literal the loader reads.
+            unsafe { mem.patch_u64(8, value) };
+        }
+        stop.store(true, Ordering::Relaxed);
+        for runner in runners {
+            runner.join().expect("runner thread survived concurrent patching");
+        }
+        // SAFETY: as above.
+        let f: extern "C" fn() -> u64 = unsafe { mem.as_fn() };
+        assert_eq!(f(), 1_999);
     }
 
     /// Patch a finalized RX mapping, then execute code that loads the

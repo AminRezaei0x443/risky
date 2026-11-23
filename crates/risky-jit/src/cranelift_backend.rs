@@ -1,9 +1,21 @@
-//! Experimental Cranelift compilation, enabled by the `cranelift` feature.
+//! Experimental single-block compilation through Cranelift (`cranelift`
+//! feature, x86-64 only).
 //!
-//! Translates supported guest blocks through Cranelift and returns native bytes
-//! in [`CompiledBlock`] form. Linked block exits use the baseline dispatcher ABI.
-//! Compilation is selective; unsupported operations fall back to the baseline
-//! backend. See the selection predicates for supported block shapes.
+//! Two entry points produce a [`CompiledBlock`] with the same System V entry
+//! ABI and linked exits as the baseline x86-64 backend:
+//!
+//! - [`compile_direct_cranelift`] translates decoded guest instructions,
+//!   including integer loads and stores, for the `ContigArena` backend.
+//!   [`compile_block_for`](crate::x86_64::compile_block_for) calls it for
+//!   `ContigArena` blocks of at least [`min_instrs`] instructions that end in
+//!   a branch or direct jump.
+//! - [`compile_ir_cranelift`] translates an [`ir::Block`] without memory ops.
+//!   The baseline compiler does not call it; tests use it.
+//!
+//! The Cranelift function computes the block body and returns an exit index;
+//! a small x86-64 wrapper turns that index into the standard linked exit.
+//! Anything the translator does not handle makes it return `None`, and the
+//! caller falls back to the baseline backend.
 
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,32 +30,35 @@ use crate::ir::{self, Block, IrOp, Terminator, ValueId};
 use crate::x86_64::CompiledBlock;
 use risky_core::Instr;
 
-/// Coverage counters (measurement): how many IR blocks the JIT
-/// lowered, and how many the cranelift tier compiled (the rest bail to
-/// the stack-slot backend — memory-op / indirect / unsupported shapes).
+// Process-wide counters reported by `coverage`: blocks offered to the
+// direct Cranelift path and blocks it compiled.
 static BLOCKS_SEEN: AtomicU64 = AtomicU64::new(0);
 static BLOCKS_HIT: AtomicU64 = AtomicU64::new(0);
 
-/// Record that an IR block reached the cranelift tier.
+/// Count one block offered to [`compile_direct_cranelift`]. Updates the
+/// counters read by [`coverage`].
 pub fn note_block() {
     BLOCKS_SEEN.fetch_add(1, Ordering::Relaxed);
 }
-/// Record that the cranelift tier compiled a block.
+/// Count one block that [`compile_direct_cranelift`] compiled. Updates the
+/// counters read by [`coverage`].
 pub fn note_hit() {
     BLOCKS_HIT.fetch_add(1, Ordering::Relaxed);
 }
-/// `(compiled_by_cranelift, total_seen)` since process start.
+/// `(compiled, offered)` block counts recorded by [`note_hit`] and
+/// [`note_block`] since process start, across all threads.
 #[must_use]
 pub fn coverage() -> (u64, u64) {
     (BLOCKS_HIT.load(Ordering::Relaxed), BLOCKS_SEEN.load(Ordering::Relaxed))
 }
 
-/// selectivity gate: only blocks with at least this many guest
-/// instructions route through Cranelift. Tiny blocks can't amortize the
-/// wrapper call + register reload/spill at the block boundary (or the
-/// ~140× compile cost), and measured *slower* than the stack-slot backend
-/// on CPython; chunky ALU blocks measured ~2× faster. Experimental knob:
-/// `RISKY_CLIF_MIN_INSTRS` (default 8).
+/// Minimum retired-instruction count of a block before the baseline compiler
+/// offers it to [`compile_direct_cranelift`].
+///
+/// Read once per process from the `RISKY_CLIF_MIN_INSTRS` environment
+/// variable; 8 if unset or unparsable. Smaller blocks stay on the baseline
+/// backend because Cranelift compilation and the wrapper's per-entry
+/// register load and store cost more than they save.
 #[must_use]
 pub fn min_instrs() -> u32 {
     static MIN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -275,6 +290,7 @@ impl DTr<'_> {
     /// Bounds-check `rs1 + imm` against the given window; on hit return the
     /// host address, on miss branch to a fresh fault block recorded with
     /// the current precise state.
+    #[allow(clippy::too_many_arguments)]
     fn checked_host_addr(
         &mut self,
         rs1: u8,
@@ -283,6 +299,7 @@ impl DTr<'_> {
         win: (Value, Value, Value),
         pc: u64,
         retired_before: u32,
+        store: bool,
     ) -> Value {
         let (wbase, wsize, whost) = win;
         let base = self.rd(rs1);
@@ -293,6 +310,24 @@ impl DTr<'_> {
             let end = self.b.ins().iadd_imm(off, i64::from(width - 1));
             let ok2 = self.b.ins().icmp(IntCC::UnsignedLessThan, end, wsize);
             ok = self.b.ins().band(ok, ok2);
+            // Misaligned guest addresses bail to the interpreter, which
+            // raises MisalignedLoad/MisalignedStore.
+            let low = self.b.ins().band_imm(addr, i64::from(width - 1));
+            let aligned = self.b.ins().icmp_imm(IntCC::Equal, low, 0);
+            ok = self.b.ins().band(ok, aligned);
+        }
+        if store {
+            // A store to the 8-byte granule of an LR reservation bails, so the
+            // interpreter performs it and clears the reservation.
+            let granule = self.b.ins().band_imm(addr, -8);
+            let reserved = self.b.ins().load(
+                types::I64,
+                MemFlags::trusted(),
+                self.cpu,
+                offset_of!(Cpu64, jit_reservation_granule) as i32,
+            );
+            let clear = self.b.ins().icmp(IntCC::NotEqual, granule, reserved);
+            ok = self.b.ins().band(ok, clear);
         }
         let cont = self.b.create_block();
         let fault = self.b.create_block();
@@ -386,14 +421,24 @@ pub(crate) fn direct_supported(i: &Instr) -> bool {
     )
 }
 
-/// direct Instr→CLIF translation of one block, including guest
-/// loads/stores via the ContigArena fast windows. Returns a link-capable
-/// [`CompiledBlock`] (wrapped by `wrap_linked_body`), or `None` when the
-/// block contains an unsupported instruction or an indirect terminator.
+/// Compile one guest block from decoded instructions.
 ///
-/// Body exit codes: 0 = jump/fall-through, 1 = branch taken, 2 = bail
-/// (fast-window miss: precise state flushed; the runtime resumes in the
-/// interpreter at `cpu.pc`).
+/// `body` holds the instructions before the terminator as
+/// `(pc, instruction, length)`; `instr_count` includes the terminator. Guest
+/// loads and stores are checked against the `ContigArena` `jit_load_*` and
+/// `jit_fast_*` windows, so the result may only be entered with a
+/// [`ContigArena`](risky_memory::ContigArena). A misaligned access, or one
+/// not entirely inside the window, writes back precise state (`cpu.pc` at the access, `cpu.instret` counting
+/// the instructions before it) and returns `STOP_UNSUPPORTED` so the
+/// interpreter can execute the access.
+///
+/// Returns `None` if a body instruction is outside the set accepted by the
+/// direct path (RV64IM, integer loads and stores, `fence`, `fence.i`, and the
+/// fused forms), the terminator is [`TerminatorSpec::Indirect`] or uses an
+/// unsupported condition, or Cranelift fails or emits code that needs
+/// relocations.
+///
+/// [`TerminatorSpec::Indirect`]: crate::lower::TerminatorSpec::Indirect
 #[must_use]
 pub fn compile_direct_cranelift(
     start_pc: u64,
@@ -587,17 +632,17 @@ fn translate_direct(t: &mut DTr, i: Instr, pc: u64, retired_before: u32) {
         I::Divuw { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let a32 = t.b.ins().ireduce(types::I32, a); let a = t.b.ins().uextend(types::I64, a32); let c32 = t.b.ins().ireduce(types::I32, c); let c = t.b.ins().uextend(types::I64, c32); let r = cl_safe_div(&mut t.b, a, c, false); let v = t.sext_w(r); t.wr(rd, v); }
         I::Remw { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let a32 = t.b.ins().ireduce(types::I32, a); let a = t.b.ins().sextend(types::I64, a32); let c32 = t.b.ins().ireduce(types::I32, c); let c = t.b.ins().sextend(types::I64, c32); let r = cl_safe_rem(&mut t.b, a, c, true); let v = t.sext_w(r); t.wr(rd, v); }
         I::Remuw { rd, rs1, rs2 } => { let (a, c) = (t.rd(rs1), t.rd(rs2)); let a32 = t.b.ins().ireduce(types::I32, a); let a = t.b.ins().uextend(types::I64, a32); let c32 = t.b.ins().ireduce(types::I32, c); let c = t.b.ins().uextend(types::I64, c32); let r = cl_safe_rem(&mut t.b, a, c, false); let v = t.sext_w(r); t.wr(rd, v); }
-        I::Lb { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_host_addr(rs1, imm, 1, w, pc, retired_before); let x = t.b.ins().load(types::I8, MemFlags::trusted(), p, 0); let v = t.b.ins().sextend(types::I64, x); t.wr(rd, v); }
-        I::Lbu { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_host_addr(rs1, imm, 1, w, pc, retired_before); let x = t.b.ins().load(types::I8, MemFlags::trusted(), p, 0); let v = t.b.ins().uextend(types::I64, x); t.wr(rd, v); }
-        I::Lh { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_host_addr(rs1, imm, 2, w, pc, retired_before); let x = t.b.ins().load(types::I16, MemFlags::trusted(), p, 0); let v = t.b.ins().sextend(types::I64, x); t.wr(rd, v); }
-        I::Lhu { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_host_addr(rs1, imm, 2, w, pc, retired_before); let x = t.b.ins().load(types::I16, MemFlags::trusted(), p, 0); let v = t.b.ins().uextend(types::I64, x); t.wr(rd, v); }
-        I::Lw { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_host_addr(rs1, imm, 4, w, pc, retired_before); let x = t.b.ins().load(types::I32, MemFlags::trusted(), p, 0); let v = t.b.ins().sextend(types::I64, x); t.wr(rd, v); }
-        I::Lwu { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_host_addr(rs1, imm, 4, w, pc, retired_before); let x = t.b.ins().load(types::I32, MemFlags::trusted(), p, 0); let v = t.b.ins().uextend(types::I64, x); t.wr(rd, v); }
-        I::Ld { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_host_addr(rs1, imm, 8, w, pc, retired_before); let v = t.b.ins().load(types::I64, MemFlags::trusted(), p, 0); t.wr(rd, v); }
-        I::Sb { rs1, rs2, imm } => { let w = t.store_win.expect("scanned"); let p = t.checked_host_addr(rs1, imm, 1, w, pc, retired_before); let x = t.rd(rs2); let x8 = t.b.ins().ireduce(types::I8, x); t.b.ins().store(MemFlags::trusted(), x8, p, 0); }
-        I::Sh { rs1, rs2, imm } => { let w = t.store_win.expect("scanned"); let p = t.checked_host_addr(rs1, imm, 2, w, pc, retired_before); let x = t.rd(rs2); let x16 = t.b.ins().ireduce(types::I16, x); t.b.ins().store(MemFlags::trusted(), x16, p, 0); }
-        I::Sw { rs1, rs2, imm } => { let w = t.store_win.expect("scanned"); let p = t.checked_host_addr(rs1, imm, 4, w, pc, retired_before); let x = t.rd(rs2); let x32 = t.b.ins().ireduce(types::I32, x); t.b.ins().store(MemFlags::trusted(), x32, p, 0); }
-        I::Sd { rs1, rs2, imm } => { let w = t.store_win.expect("scanned"); let p = t.checked_host_addr(rs1, imm, 8, w, pc, retired_before); let x = t.rd(rs2); t.b.ins().store(MemFlags::trusted(), x, p, 0); }
+        I::Lb { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_host_addr(rs1, imm, 1, w, pc, retired_before, false); let x = t.b.ins().load(types::I8, MemFlags::trusted(), p, 0); let v = t.b.ins().sextend(types::I64, x); t.wr(rd, v); }
+        I::Lbu { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_host_addr(rs1, imm, 1, w, pc, retired_before, false); let x = t.b.ins().load(types::I8, MemFlags::trusted(), p, 0); let v = t.b.ins().uextend(types::I64, x); t.wr(rd, v); }
+        I::Lh { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_host_addr(rs1, imm, 2, w, pc, retired_before, false); let x = t.b.ins().load(types::I16, MemFlags::trusted(), p, 0); let v = t.b.ins().sextend(types::I64, x); t.wr(rd, v); }
+        I::Lhu { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_host_addr(rs1, imm, 2, w, pc, retired_before, false); let x = t.b.ins().load(types::I16, MemFlags::trusted(), p, 0); let v = t.b.ins().uextend(types::I64, x); t.wr(rd, v); }
+        I::Lw { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_host_addr(rs1, imm, 4, w, pc, retired_before, false); let x = t.b.ins().load(types::I32, MemFlags::trusted(), p, 0); let v = t.b.ins().sextend(types::I64, x); t.wr(rd, v); }
+        I::Lwu { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_host_addr(rs1, imm, 4, w, pc, retired_before, false); let x = t.b.ins().load(types::I32, MemFlags::trusted(), p, 0); let v = t.b.ins().uextend(types::I64, x); t.wr(rd, v); }
+        I::Ld { rd, rs1, imm } => { let w = t.load_win.expect("scanned"); let p = t.checked_host_addr(rs1, imm, 8, w, pc, retired_before, false); let v = t.b.ins().load(types::I64, MemFlags::trusted(), p, 0); t.wr(rd, v); }
+        I::Sb { rs1, rs2, imm } => { let w = t.store_win.expect("scanned"); let p = t.checked_host_addr(rs1, imm, 1, w, pc, retired_before, true); let x = t.rd(rs2); let x8 = t.b.ins().ireduce(types::I8, x); t.b.ins().store(MemFlags::trusted(), x8, p, 0); }
+        I::Sh { rs1, rs2, imm } => { let w = t.store_win.expect("scanned"); let p = t.checked_host_addr(rs1, imm, 2, w, pc, retired_before, true); let x = t.rd(rs2); let x16 = t.b.ins().ireduce(types::I16, x); t.b.ins().store(MemFlags::trusted(), x16, p, 0); }
+        I::Sw { rs1, rs2, imm } => { let w = t.store_win.expect("scanned"); let p = t.checked_host_addr(rs1, imm, 4, w, pc, retired_before, true); let x = t.rd(rs2); let x32 = t.b.ins().ireduce(types::I32, x); t.b.ins().store(MemFlags::trusted(), x32, p, 0); }
+        I::Sd { rs1, rs2, imm } => { let w = t.store_win.expect("scanned"); let p = t.checked_host_addr(rs1, imm, 8, w, pc, retired_before, true); let x = t.rd(rs2); t.b.ins().store(MemFlags::trusted(), x, p, 0); }
         I::Fence | I::FenceI => {}
         other => unreachable!("direct_supported pre-validated: {other:?}"),
     }
@@ -625,16 +670,18 @@ pub(crate) fn cond_cc(c: ir::Cond) -> Option<IntCC> {
     })
 }
 
-/// Compile an IR block through Cranelift into a **link-capable**
-/// [`CompiledBlock`]. The Cranelift body flushes live-out registers, bumps
-/// `instret`, stores the next pc, and returns the exit index (0 = jump /
-/// fall-through, 1 = branch taken); `wrap_linked_body` then wraps it in the
-/// standard budget-checked linked-exit shell, so these blocks tail-chain
-/// into their successors exactly like the native backend's. Returns `None`
-/// for shapes not yet handled (memory ops, indirect terminator).
+/// Compile an IR block through Cranelift.
 ///
-/// The emitted body is `extern "C" fn(*mut Cpu64, *mut M) -> u64` with the
-/// SysV ABI risky's blocks use.
+/// The code reads `ReadXreg` values from `cpu.xregs`, writes
+/// [`live_out`](ir::Block::live_out), adds `instr_count` to `cpu.instret`,
+/// sets `cpu.pc`, and leaves through linked exits like a baseline block. It
+/// does not touch guest memory, so it can be entered with either memory
+/// type.
+///
+/// Returns `None` if the block contains `Load` or `Store`, the terminator is
+/// [`Indirect`](ir::Terminator::Indirect), a branch condition is not `EQ`,
+/// `NE`, `LT`, `GE`, `LO`, or `HS`, or Cranelift fails or emits code that
+/// needs relocations.
 #[must_use]
 pub fn compile_ir_cranelift(block: &Block) -> Option<CompiledBlock> {
     if matches!(block.terminator, Terminator::Indirect { .. }) {

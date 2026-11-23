@@ -1,12 +1,54 @@
-//! Experimental compilation of recorded guest loops and regions.
+//! Experimental multi-block compilation through Cranelift (`cranelift`
+//! feature, x86-64 only).
 //!
-//! Compiles recorded instructions into a Cranelift function, carrying guest
-//! registers across iterations. Guards side-exit when control flow or memory
-//! access leaves the compiled assumptions; the exit restores guest state for
-//! the dispatcher. Execution uses an explicit iteration budget.
+//! Three compilers turn guest code that the runtime has already recorded or
+//! discovered into one Cranelift function each:
 //!
-//! The trace ABI is `extern "C" fn(*mut Cpu64, *mut M, u64) -> u64`.
-//! The runtime owns recording, selection, dispatch, and fallback decisions.
+//! - [`compile_trace`]: a single recorded loop path ([`RecordedTrace`]).
+//!   Every branch and indirect jump is guarded to follow the recorded
+//!   direction or target.
+//! - [`compile_region`] and [`compile_region_with_memory_hoist`]: a cyclic
+//!   subgraph with several paths ([`RecordedRegion`]).
+//! - [`compile_aot_function`]: a whole guest function with several entry
+//!   points ([`AotFunction`]).
+//!
+//! Guest registers live in Cranelift variables inside the function. Every
+//! exit writes all of `x1`..`x31` back to `cpu.xregs`, adds the retired
+//! instructions to `cpu.instret`, sets `cpu.pc`, and returns a code, so the
+//! guest state is precise at each exit. Only the instructions accepted by
+//! [`body_supported`] may appear in block bodies.
+//!
+//! # Entry ABI
+//!
+//! All three produce code entered at offset 0 as
+//! `extern "C" fn(cpu: *mut Cpu64, mem: *mut ContigArena, budget: u64) -> u64`
+//! (System V). Only [`ContigArena`](risky_memory::ContigArena) is supported.
+//! Guest loads and stores are checked for alignment and against the arena's
+//! `jit_load_*` and `jit_fast_*` windows and then access host memory
+//! directly, so the
+//! [crate-level safety obligations](crate#safety-obligations-for-running-compiled-code)
+//! for `cpu` and `mem` apply. The returned [`CompiledBlock`] has no link
+//! sites.
+//!
+//! The meaning of `budget` differs: for traces and regions it is the maximum
+//! number of passes through the head block; for AOT functions it is an exact
+//! instruction count. Return codes:
+//!
+//! | Code | Meaning | `cpu.pc` |
+//! |------|---------|----------|
+//! | [`STOP_NEXT_BLOCK`] | budget exhausted at the head (trace, region), or control left the function (AOT) | next guest PC |
+//! | [`TRACE_EXIT_BRANCH`] | a branch left the recorded path or region | the branch successor taken |
+//! | [`TRACE_EXIT_INDIRECT`] | an indirect jump target was not recorded | the computed target |
+//! | [`STOP_UNSUPPORTED`] | an access missed the memory window or was misaligned, or (AOT) a [`AotTerm::RuntimeExit`] was reached | the instruction, not executed |
+//! | [`STOP_FUEL`] | (AOT only) the remaining budget is smaller than the next block | that block's start |
+//!
+//! # Status
+//!
+//! This tier is experimental. Because a region iteration can retire a
+//! variable number of instructions, an iteration budget does not bound
+//! instructions exactly; callers that enforce exact instruction limits must
+//! derive the budget conservatively. `SECURITY.md` records a known
+//! exact-fuel overshoot failure in background-region compilation.
 
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -21,9 +63,11 @@ use crate::ir::Cond;
 use crate::x86_64::{CompiledBlock, STOP_FUEL, STOP_NEXT_BLOCK, STOP_UNSUPPORTED};
 use risky_core::Instr;
 
-/// Trace returned because a recorded conditional branch changed direction.
+/// Exit code: a conditional branch went to a successor outside the recorded
+/// trace or region. `cpu.pc` is that successor; the branch has retired.
 pub const TRACE_EXIT_BRANCH: u64 = 3;
-/// Trace returned because a recorded indirect jump changed target.
+/// Exit code: an indirect jump computed a target outside the recorded set.
+/// `cpu.pc` is the computed target; the jump has retired.
 pub const TRACE_EXIT_INDIRECT: u64 = 4;
 
 static RECORD_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
@@ -49,11 +93,12 @@ static PERSISTENT_WRITES: AtomicU64 = AtomicU64::new(0);
 static HOISTED_MEMORY_BASES: AtomicU64 = AtomicU64::new(0);
 static HOISTED_MEMORY_ACCESSES: AtomicU64 = AtomicU64::new(0);
 
-/// Process-wide counters for the experimental trace tier.
+/// Snapshot of the process-wide counters for this module, returned by
+/// [`stats`].
 ///
-/// They are diagnostic rather than part of the runtime ABI. A benchmark
-/// process normally owns one runtime; multi-runtime embedders should treat
-/// these as aggregate counters.
+/// The counters are diagnostics with no effect on execution. They are
+/// shared by every runtime in the process and updated with relaxed atomics,
+/// so a snapshot taken while other threads run is not a consistent cut.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TraceStats {
     /// Candidate recordings attempted.
@@ -102,7 +147,7 @@ pub struct TraceStats {
     pub hoisted_memory_accesses: u64,
 }
 
-/// Reset the process-wide experimental trace counters.
+/// Set every counter reported by [`stats`] to 0.
 pub fn reset_stats() {
     for counter in [
         &RECORD_ATTEMPTS,
@@ -132,7 +177,7 @@ pub fn reset_stats() {
     }
 }
 
-/// Read the process-wide experimental trace counters.
+/// Read the process-wide counters. See [`TraceStats`].
 #[must_use]
 pub fn stats() -> TraceStats {
     TraceStats {
@@ -244,37 +289,55 @@ enum ExitPc {
     Val(Value),
 }
 
-/// How a recorded trace block leaves — carrying the direction the recorder
-/// actually observed, so the compiler can guard the other way.
+/// How a [`TraceBlock`] ends, including the successor observed while
+/// recording. The compiled trace continues only along that successor.
 #[derive(Clone, Copy, Debug)]
 pub enum TraceTerm {
-    /// Conditional branch. `recorded_taken` = the recorder took the branch.
+    /// Conditional branch. The other direction exits with
+    /// [`TRACE_EXIT_BRANCH`].
     Branch {
+        /// Condition applied as `x[rs1] cond x[rs2]`; must be `EQ`, `NE`,
+        /// `LT`, `GE`, `LO`, or `HS`.
         cond: Cond,
+        /// First compared guest register.
         rs1: u8,
+        /// Second compared guest register.
         rs2: u8,
+        /// Guest PC when the condition holds.
         taken_pc: u64,
+        /// Guest PC when it does not.
         fall_pc: u64,
+        /// Whether the branch was taken while recording.
         recorded_taken: bool,
     },
-    /// Direct jump (`jal`); `target_pc` is the next recorded block.
+    /// Direct jump (`jal`).
     Jump {
+        /// Guest PC of the next recorded block.
         target_pc: u64,
+        /// Guest register that receives `link_pc`; 0 for none.
         link_reg: u8,
+        /// Return address (the PC after the jump).
         link_pc: u64,
     },
-    /// Indirect jump (`jalr`); guard `computed == recorded_target`.
+    /// Indirect jump (`jalr`) to `(x[rs1] + imm) & !1`. Any other target
+    /// exits with [`TRACE_EXIT_INDIRECT`].
     Indirect {
+        /// Guest base register, read before `link_reg` is written.
         rs1: u8,
+        /// Signed offset.
         imm: i64,
+        /// Guest register that receives `link_pc`; 0 for none.
         link_reg: u8,
+        /// Return address (the PC after the jump).
         link_pc: u64,
+        /// Target observed while recording.
         recorded_target: u64,
     },
 }
 
 impl TraceTerm {
-    /// The successor the recorder actually observed (the on-trace edge).
+    /// Successor observed while recording: `taken_pc` or `fall_pc` per
+    /// `recorded_taken`, `target_pc`, or `recorded_target`.
     #[must_use]
     pub fn recorded_succ(&self) -> u64 {
         match *self {
@@ -298,129 +361,197 @@ impl TraceTerm {
     }
 }
 
-/// One block on the recorded trace: its straight-line body and how it left.
+/// One guest basic block on a [`RecordedTrace`].
 #[derive(Clone)]
 pub struct TraceBlock {
+    /// Guest PC of the first instruction.
     pub start_pc: u64,
-    pub body: Vec<(u64, Instr, u64)>, // (pc, instr, byte len) — non-terminator
-    pub instr_count: u32,             // total incl. terminator
+    /// Instructions before the terminator as `(pc, instruction, length)`;
+    /// `length` is 8 for a fused pair, which retires two instructions.
+    pub body: Vec<(u64, Instr, u64)>,
+    /// Instructions retired by the whole block, including the terminator.
+    pub instr_count: u32,
+    /// How the block ends.
     pub term: TraceTerm,
 }
 
-/// A recorded cyclic hot trace: `blocks` in execution order, the last
-/// block's recorded successor being `head_pc` (the loop back-edge).
+/// A recorded loop: `blocks` in execution order, starting at `head_pc`,
+/// where each block's recorded successor is the next block and the last
+/// block's recorded successor is `head_pc`.
 #[derive(Clone)]
 pub struct RecordedTrace {
+    /// Loop head. One budget unit is consumed per pass through it.
     pub head_pc: u64,
+    /// Blocks in execution order; `blocks[0]` must start at `head_pc`
+    /// (not checked).
     pub blocks: Vec<TraceBlock>,
 }
 
-/// A region branch preserves both architectural successors. Either successor
-/// may stay inside the region when its block was observed during recording;
-/// otherwise it is a precise side exit.
+/// How a [`RegionBlock`] ends. A successor that is the start of a block in
+/// the same region stays in compiled code; any other successor exits.
 #[derive(Clone, Debug)]
 pub enum RegionTerm {
-    /// Conditional branch with both architectural successors.
+    /// Conditional branch. A successor outside the region exits with
+    /// [`TRACE_EXIT_BRANCH`].
     Branch {
+        /// Condition applied as `x[rs1] cond x[rs2]`; must be `EQ`, `NE`,
+        /// `LT`, `GE`, `LO`, or `HS`.
         cond: Cond,
+        /// First compared guest register.
         rs1: u8,
+        /// Second compared guest register.
         rs2: u8,
+        /// Guest PC when the condition holds.
         taken_pc: u64,
+        /// Guest PC when it does not.
         fall_pc: u64,
     },
-    /// Direct jump.
+    /// Direct jump. A target outside the region exits with
+    /// [`TRACE_EXIT_BRANCH`].
     Jump {
+        /// Guest PC to continue at.
         target_pc: u64,
+        /// Guest register that receives `link_pc`; 0 for none.
         link_reg: u8,
+        /// Return address (the PC after the jump).
         link_pc: u64,
     },
-    /// Indirect jump with every target observed while forming the region.
+    /// Indirect jump to `(x[rs1] + imm) & !1`. A computed target not in
+    /// `targets`, or not in the region, exits with [`TRACE_EXIT_INDIRECT`].
     Indirect {
+        /// Guest base register, read before `link_reg` is written.
         rs1: u8,
+        /// Signed offset.
         imm: i64,
+        /// Guest register that receives `link_pc`; 0 for none.
         link_reg: u8,
+        /// Return address (the PC after the jump).
         link_pc: u64,
+        /// Targets observed while recording.
         targets: Vec<u64>,
     },
 }
 
-/// One block in a multi-exit hot region.
+/// One guest basic block in a [`RecordedRegion`].
 #[derive(Clone, Debug)]
 pub struct RegionBlock {
+    /// Guest PC of the first instruction; unique within the region.
     pub start_pc: u64,
+    /// Instructions before the terminator as `(pc, instruction, length)`;
+    /// `length` is 8 for a fused pair, which retires two instructions.
     pub body: Vec<(u64, Instr, u64)>,
+    /// Instructions retired by the whole block, including the terminator.
     pub instr_count: u32,
+    /// How the block ends.
     pub term: RegionTerm,
 }
 
-/// A cyclic hot subgraph compiled as one Cranelift function.
+/// A recorded subgraph of guest blocks with a single loop head.
+///
+/// The compiled code consumes one budget unit each time control reaches
+/// `head_pc`. Every cycle in the subgraph must pass through `head_pc`; the
+/// compiler does not check this, and a cycle that avoids the head is not
+/// bounded by the budget.
 #[derive(Clone, Debug)]
 pub struct RecordedRegion {
+    /// Entry and loop head; one block must start here.
     pub head_pc: u64,
+    /// Blocks in any order.
     pub blocks: Vec<RegionBlock>,
 }
 
-/// How a symbol-guided AOT basic block leaves.
+/// How an [`AotBlock`] ends. A successor that starts a block of the same
+/// [`AotFunction`] stays in compiled code; any other successor exits with
+/// [`STOP_NEXT_BLOCK`].
 #[derive(Clone, Debug)]
 pub enum AotTerm {
-    /// Conditional branch with both architectural successors.
+    /// Conditional branch.
     Branch {
+        /// Condition applied as `x[rs1] cond x[rs2]`; must be `EQ`, `NE`,
+        /// `LT`, `GE`, `LO`, or `HS`.
         cond: Cond,
+        /// First compared guest register.
         rs1: u8,
+        /// Second compared guest register.
         rs2: u8,
+        /// Guest PC when the condition holds.
         taken_pc: u64,
+        /// Guest PC when it does not.
         fall_pc: u64,
     },
     /// Direct jump or call.
     Jump {
+        /// Guest PC to continue at.
         target_pc: u64,
+        /// Guest register that receives `link_pc`; 0 for none.
         link_reg: u8,
+        /// Return address (the PC after the jump).
         link_pc: u64,
     },
-    /// Indirect jump, call, or return. A target matching another block in the
-    /// function stays native; every other target side-exits precisely.
+    /// Indirect jump, call, or return to `(x[rs1] + imm) & !1`, resolved
+    /// against the function's block start PCs at run time.
     Indirect {
+        /// Guest base register, read before `link_reg` is written.
         rs1: u8,
+        /// Signed offset.
         imm: i64,
+        /// Guest register that receives `link_pc`; 0 for none.
         link_reg: u8,
+        /// Return address (the PC after the jump).
         link_pc: u64,
     },
-    /// An instruction intentionally executed by Runtime/interpreter, such as
-    /// `ecall` or `ebreak`. It has not retired when the AOT unit exits.
+    /// An instruction left to the runtime, such as `ecall` or `ebreak`.
+    /// Exits with [`STOP_UNSUPPORTED`] before it executes.
     RuntimeExit {
+        /// Guest PC of that instruction.
         pc: u64,
     },
-    /// Sequential control reaches the declared function boundary.
+    /// The block's last instruction is followed by the function end or by
+    /// another block start, with no control transfer.
     Fallthrough {
+        /// Guest PC of the next instruction.
         next_pc: u64,
     },
 }
 
-/// One multi-entry basic block in a symbol-guided AOT function.
+/// One guest basic block of an [`AotFunction`]. Each block start is also an
+/// entry point.
 #[derive(Clone, Debug)]
 pub struct AotBlock {
+    /// Guest PC of the first instruction; unique within the function.
     pub start_pc: u64,
+    /// Instructions before the terminator as `(pc, instruction, length)`;
+    /// `length` is 8 for a fused pair, which retires two instructions.
     pub body: Vec<(u64, Instr, u64)>,
-    /// Instructions retired if the complete body and native terminator run.
-    /// Runtime-exit terminators are excluded.
+    /// Instructions retired if the body and terminator run. A
+    /// [`AotTerm::RuntimeExit`] terminator is not counted. The block runs
+    /// only if at least this much fuel remains.
     pub instr_count: u32,
+    /// How the block ends.
     pub term: AotTerm,
 }
 
-/// One independently compiled hybrid-AOT function.
+/// A guest function compiled as one unit by [`compile_aot_function`].
 ///
-/// Runtime may enter at any `blocks[*].start_pc`, which is required when an
-/// external call returns into the middle of its caller. Unknown PCs and
-/// targets leave through the baseline dispatcher.
+/// The compiled code starts at the block whose `start_pc` equals `cpu.pc`
+/// on entry, so the runtime can enter at any block (for example when a call
+/// returns into the middle of the function). If `cpu.pc` matches no block,
+/// the code returns [`STOP_NEXT_BLOCK`] without executing anything.
 #[derive(Clone, Debug)]
 pub struct AotFunction {
+    /// Guest PC of the function symbol; one block must start here.
     pub start_pc: u64,
+    /// Guest PC one past the function's last byte; must exceed `start_pc`.
     pub end_pc: u64,
+    /// Blocks in any order.
     pub blocks: Vec<AotBlock>,
 }
 
-/// Only these instructions can appear in a trace body (RV64IM + mem + the
-/// straight-line fused forms). Anything else aborts recording.
+/// Returns `true` if `i` may appear in a block body passed to this module:
+/// RV64I and M-extension integer instructions, integer loads and stores,
+/// `fence`, `fence.i` (both compiled as no-ops), and the fused
+/// `lui`/`auipc`+`addi` and zero/sign-extension forms. The compile
+/// functions return `None` for any body containing another instruction.
 #[must_use]
 pub fn body_supported(i: &Instr) -> bool {
     cb::direct_supported(i)
@@ -639,6 +770,15 @@ fn memory_hoist_plan(region: &RecordedRegion) -> MemoryHoistPlan {
             if accesses.is_empty() || accesses.iter().any(|(index, _)| *index >= update_index) {
                 continue;
             }
+            // The entry guard checks the alignment of the first and last
+            // addresses only; every intermediate address is aligned only if
+            // the stride is a multiple of each access width.
+            if accesses
+                .iter()
+                .any(|(_, access)| delta % u64::from(access.width) != 0)
+            {
+                continue;
+            }
             for (_, access) in accesses {
                 let induction = InductionAccess {
                     kind: access.kind,
@@ -777,6 +917,12 @@ impl T<'_> {
             let end = self.b.ins().iadd_imm(off, i64::from(width - 1));
             let ok2 = self.b.ins().icmp(IntCC::UnsignedLessThan, end, wsize);
             ok = self.b.ins().band(ok, ok2);
+            let aligned = self.aligned(addr, width);
+            ok = self.b.ins().band(ok, aligned);
+        }
+        if kind == MemoryKind::Store {
+            let clear = self.not_reserved(addr);
+            ok = self.b.ins().band(ok, clear);
         }
         let cont = self.b.create_block();
         let miss = self.b.create_block();
@@ -809,7 +955,11 @@ impl T<'_> {
             };
             let base = self.rd(access.rs1);
             let addr = self.b.ins().iadd_imm(base, access.imm);
-            let ok = self.window_contains(win, addr, access.width);
+            let mut ok = self.window_contains(win, addr, access.width);
+            if access.kind == MemoryKind::Store {
+                let clear = self.not_reserved(addr);
+                ok = self.b.ins().band(ok, clear);
+            }
             all_ok = Some(match all_ok {
                 Some(previous) => self.b.ins().band(previous, ok),
                 None => ok,
@@ -840,7 +990,18 @@ impl T<'_> {
             let last_ok = self.window_contains(win, last, access.width);
             let endpoints_ok = self.b.ins().band(first_ok, last_ok);
             let range_ok = self.b.ins().band(monotonic, endpoints_ok);
-            let ok = self.b.ins().band(shape_ok, range_ok);
+            let mut ok = self.b.ins().band(shape_ok, range_ok);
+            if access.kind == MemoryKind::Store {
+                // Every store granule lies in [first & !7, last & !7];
+                // require the reserved granule to be outside that range.
+                let reserved = self.reserved_granule();
+                let first_granule = self.b.ins().band_imm(first, -8);
+                let last_granule = self.b.ins().band_imm(last, -8);
+                let below = self.b.ins().icmp(IntCC::UnsignedLessThan, reserved, first_granule);
+                let above = self.b.ins().icmp(IntCC::UnsignedGreaterThan, reserved, last_granule);
+                let outside = self.b.ins().bor(below, above);
+                ok = self.b.ins().band(ok, outside);
+            }
             all_ok = Some(match all_ok {
                 Some(previous) => self.b.ins().band(previous, ok),
                 None => ok,
@@ -863,17 +1024,51 @@ impl T<'_> {
             let end = self.b.ins().iadd_imm(off, i64::from(width - 1));
             let end_ok = self.b.ins().icmp(IntCC::UnsignedLessThan, end, wsize);
             ok = self.b.ins().band(ok, end_ok);
+            let aligned = self.aligned(addr, width);
+            ok = self.b.ins().band(ok, aligned);
         }
         ok
     }
+
+    /// Current `cpu.jit_reservation_granule`.
+    fn reserved_granule(&mut self) -> Value {
+        self.b.ins().load(
+            types::I64,
+            MemFlags::trusted(),
+            self.cpu,
+            core::mem::offset_of!(risky_core::Cpu64, jit_reservation_granule) as i32,
+        )
+    }
+
+    /// True if a store to `addr` is outside the 8-byte granule of any LR
+    /// reservation. Stores into that granule must leave native code so the
+    /// interpreter clears the reservation.
+    fn not_reserved(&mut self, addr: Value) -> Value {
+        let granule = self.b.ins().band_imm(addr, -8);
+        let reserved = self.reserved_granule();
+        self.b.ins().icmp(IntCC::NotEqual, granule, reserved)
+    }
+
+    /// `addr % width == 0` as a Cranelift boolean. Misaligned accesses must
+    /// leave native code so the interpreter raises the misaligned trap.
+    fn aligned(&mut self, addr: Value, width: u8) -> Value {
+        let low = self.b.ins().band_imm(addr, i64::from(width - 1));
+        self.b.ins().icmp_imm(IntCC::Equal, low, 0)
+    }
 }
 
-/// Compile one symbol-guided function into a multi-entry Cranelift unit.
+/// Compile a guest function into one multi-entry unit.
 ///
-/// The generated ABI is the trace/region ABI:
-/// `fn(cpu, ContigArena, fuel) -> STOP_*`. It checks exact fuel before every
-/// guest block, uses the existing permission-aware fast memory windows, and
-/// flushes precise architectural state on every external edge.
+/// The third entry argument is an exact instruction budget: before each
+/// block the code checks that the remaining budget covers the block's
+/// `instr_count` and otherwise returns [`STOP_FUEL`]. Entry dispatch,
+/// indirect jumps, and exits are described on [`AotFunction`], [`AotTerm`],
+/// and in the module documentation.
+///
+/// Returns `None` if `blocks` is empty, `start_pc >= end_pc`, no block
+/// starts at `start_pc`, a body contains an instruction rejected by
+/// [`body_supported`], a branch condition is unsupported, or Cranelift
+/// fails or emits code that needs relocations.
 #[must_use]
 pub fn compile_aot_function(function: &AotFunction) -> Option<CompiledBlock> {
     if function.blocks.is_empty()
@@ -1274,9 +1469,17 @@ fn aot_branch_target(
     }
 }
 
-/// Compile a recorded trace into a single Cranelift function. Returns
-/// `None` if any body instruction is unsupported (the recorder should have
-/// screened these, but we re-check so we never emit a half-built func).
+/// Compile a recorded loop.
+///
+/// The third entry argument is the number of passes through `head_pc` the
+/// code may start; when it reaches 0 at the head the code returns
+/// [`STOP_NEXT_BLOCK`] with `cpu.pc = head_pc`. Deviations from the recorded
+/// path exit as described in the module documentation.
+///
+/// Returns `None` if `blocks` is empty, a body contains an instruction
+/// rejected by [`body_supported`], a branch condition is unsupported, a
+/// recorded successor is neither `head_pc` nor the start of a block in the
+/// trace, or Cranelift fails or emits code that needs relocations.
 #[must_use]
 pub fn compile_trace(tr: &RecordedTrace) -> Option<CompiledBlock> {
     if tr.blocks.is_empty() {
@@ -1531,19 +1734,31 @@ pub fn compile_trace(tr: &RecordedTrace) -> Option<CompiledBlock> {
     })
 }
 
-/// Compile a multi-exit hot region into one Cranelift function.
-///
-/// Unlike [`compile_trace`], conditional branches retain every observed
-/// in-region successor and indirect dispatch may target several observed
-/// blocks. Only edges leaving the recorded subgraph flush architectural state
-/// and return to Runtime.
+/// [`compile_region_with_memory_hoist`] without hoisting.
 #[must_use]
 pub fn compile_region(region: &RecordedRegion) -> Option<CompiledBlock> {
     compile_region_with_memory_hoist(region, false)
 }
 
-/// Compile a region, optionally checking every invariant-base memory access
-/// once at entry and omitting its repeated per-iteration check.
+/// Compile a recorded region.
+///
+/// Unlike [`compile_trace`], both successors of a branch and several
+/// indirect targets may stay in compiled code; only edges that leave the
+/// region exit. The third entry argument is the number of passes through
+/// `head_pc` the code may start; when it reaches 0 at the head the code
+/// returns [`STOP_NEXT_BLOCK`] with `cpu.pc = head_pc`. It is not an
+/// instruction count (see the module documentation).
+///
+/// With `memory_hoist`, accesses whose base register no block writes are
+/// bounds-checked once at entry instead of at every execution, and a
+/// single-block counted pointer loop has its first and last addresses
+/// checked at entry. If an entry check fails, the code returns
+/// [`STOP_UNSUPPORTED`] at `head_pc` before any instruction retires.
+///
+/// Returns `None` if `blocks` is empty, no block starts at `head_pc`, a
+/// body contains an instruction rejected by [`body_supported`], a branch
+/// condition is unsupported, or Cranelift fails or emits code that needs
+/// relocations. Setting `RISKY_REGION_DUMP` prints the region to stderr.
 #[must_use]
 pub fn compile_region_with_memory_hoist(
     region: &RecordedRegion,

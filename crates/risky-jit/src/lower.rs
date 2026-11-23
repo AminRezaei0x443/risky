@@ -1,44 +1,57 @@
 //! Lower guest instructions into the optimizer IR.
 //!
-//! [`lower_to_ir`] accepts decoded body instructions and a [`TerminatorSpec`].
-//! Supported integer arithmetic, memory operations, and direct control flow are
-//! represented by [`crate::ir::Block`]. Unsupported instructions return `None`
-//! so the caller can use direct code generation or interpretation.
+//! [`lower_to_ir`] turns the body of one guest basic block plus a
+//! [`TerminatorSpec`] into an [`ir::Block`](crate::ir::Block). The supported
+//! body subset is RV64I integer arithmetic, the M extension, integer loads
+//! and stores, and the fused `lui`/`auipc`+`addi` constant forms. Any other
+//! body instruction makes lowering return `None`, and the caller compiles the
+//! block with the direct emitter instead.
 //!
-//! Constant folding occurs during lowering. Common-subexpression elimination
-//! and dead-code elimination are separate passes.
+//! Lowering folds `x0` operands (for example `add rd, x0, rs2` becomes a copy)
+//! and materializes `lui`/`auipc` results as constants. It performs no other
+//! optimization; see [`crate::cse`] and [`crate::dce`].
 
 use crate::ir::{Block, Cond, IrOp, LoadKind, StoreSize, Terminator, ValueId};
 use risky_core::decode::Instr;
 
-/// Caller's parsed view of the block's terminator. The lowering pass
-/// uses this to materialize the right [`Terminator`] variant plus any
-/// link-reg writeback.
+/// Block terminator as decoded by the caller. [`lower_to_ir`] turns it into
+/// a [`Terminator`] and, for jumps with a link register, a write-back of the
+/// return address.
 #[derive(Copy, Clone, Debug)]
 pub enum TerminatorSpec {
-    /// Direct conditional branch (Beq/Bne/Blt/Bge/Bltu/Bgeu).
+    /// Conditional branch (`beq`, `bne`, `blt`, `bge`, `bltu`, `bgeu`).
     Branch {
+        /// Condition applied as `x[rs1] cond x[rs2]`.
         cond: Cond,
+        /// First compared guest register.
         rs1: u8,
+        /// Second compared guest register.
         rs2: u8,
+        /// Guest PC when the condition holds (branch PC plus offset).
         taken_pc: u64,
+        /// Guest PC when it does not (the next instruction).
         fall_pc: u64,
     },
-    /// Direct unconditional jump (Jal or FusedAuipcJalr). `link_reg
-    /// = 0` means no link write; any other value gets `link_pc`
-    /// recorded as live-out.
+    /// Jump to a constant target (`jal`, or fused `auipc`+`jalr`).
     Jump {
+        /// Guest PC to continue at.
         target_pc: u64,
+        /// Guest register that receives `link_pc`; 0, or any value of 32
+        /// or more, writes nothing.
         link_reg: u8,
+        /// Return address (the PC after the jump).
         link_pc: u64,
     },
-    /// Indirect jump (JALR) — target known only at run time. The
-    /// backend probes the per-cpu IBC; on hit, tail-calls; on miss,
-    /// returns to the runtime.
+    /// Jump to `(x[rs1] + imm) & !1` (`jalr`).
     Indirect {
+        /// Guest base register. Read before `link_reg` is written.
         rs1: u8,
+        /// Signed offset.
         imm: i64,
+        /// Guest register that receives `link_pc`; 0, or any value of 32
+        /// or more, writes nothing.
         link_reg: u8,
+        /// Return address (the PC after the jump).
         link_pc: u64,
     },
 }
@@ -109,9 +122,21 @@ impl Lowering {
     }
 }
 
-/// Try to lower a basic block body + terminator spec to IR. Returns
-/// `None` if any body op or terminator detail is outside the IR
-/// subset.
+/// Lower one guest basic block to IR.
+///
+/// `body` holds the instructions before the terminator as
+/// `(pc, instruction, length)`, where `length` is 2, 4, or 8 (8 for a fused
+/// pair, which counts as two retired instructions). `start_pc`, `end_pc`,
+/// and `instr_count` are copied into the returned [`Block`]; `instr_count`
+/// must include the terminator. Loads and stores record the number of
+/// instructions retired before them for precise fault accounting.
+///
+/// Returns `None` if any body instruction is outside the supported subset
+/// (see the module documentation). The terminator is always accepted.
+///
+/// # Panics
+///
+/// Panics if the block needs more than `u16::MAX + 1` IR values.
 #[must_use]
 pub fn lower_to_ir(
     start_pc: u64,

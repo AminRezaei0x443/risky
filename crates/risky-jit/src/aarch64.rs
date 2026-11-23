@@ -1,37 +1,53 @@
-//! Tiny owned AArch64 emitter. Each instruction is one 32-bit word.
+//! AArch64 instruction encoder used by [`codegen`](crate::codegen)
+//! (AArch64 hosts only).
 //!
-//! Only the encodings the baseline JIT needs: 64-bit register move,
-//! arithmetic (reg-reg + reg-imm12), load/store-immediate, branch,
-//! conditional branch, branch-register, ret, compare. Patching helpers
-//! for forward jumps.
+//! [`Emit`] appends little-endian 32-bit instruction words to a byte buffer.
+//! It covers the integer, load/store, branch, and scalar floating-point
+//! encodings the backend uses, plus raw words and in-place patching for
+//! forward branches and literal loads. Methods do not validate operands
+//! beyond `debug_assert!`s; an out-of-range immediate or register number
+//! produces a different instruction.
 //!
-//! Register namespace: `Reg(0)`..`Reg(30)` are general purpose; `Reg(31)`
-//! aliases SP or XZR depending on the encoding context — use [`XZR`]
-//! and [`SP`] for clarity.
+//! Register numbers: `Reg(0)`..`Reg(30)` are `x0`..`x30` (or `w`/`s`/`d`
+//! registers, depending on the method). `Reg(31)` means `sp` or `xzr`
+//! depending on the encoding; [`XZR`] and [`SP`] name the two uses.
 
+/// AArch64 register number, `0..=31`. Whether it names a general-purpose
+/// or a floating-point register depends on the method it is passed to.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Reg(pub u8);
 
 impl Reg {
+    /// Register number as a `u32`, for OR-ing into an encoding.
     pub const fn idx(self) -> u32 { self.0 as u32 }
 }
 
+/// Zero register (`xzr`/`wzr`), register number 31 in data-processing
+/// encodings.
 pub const XZR: Reg = Reg(31);
+/// Stack pointer, register number 31 in address and immediate-add
+/// encodings.
 pub const SP: Reg = Reg(31);
+/// Link register `x30`.
 pub const LR: Reg = Reg(30);
 
 pub use crate::ir::Cond;
 
+/// Append-only AArch64 instruction encoder.
 #[derive(Default, Debug)]
 pub struct Emit {
+    /// Encoded bytes, little-endian, starting at block offset 0.
     pub buf: Vec<u8>,
 }
 
 impl Emit {
+    /// Start an empty buffer.
     pub fn new() -> Self { Self { buf: Vec::with_capacity(64) } }
 
+    /// Current byte offset, which is where the next instruction goes.
     pub fn pc(&self) -> usize { self.buf.len() }
 
+    /// Append the instruction word `w`.
     pub fn raw(&mut self, w: u32) {
         self.buf.extend_from_slice(&w.to_le_bytes());
     }
@@ -130,7 +146,7 @@ impl Emit {
     /// 64-bit form. `offset_bytes` is added to this instruction's PC,
     /// must be a multiple of 4, and fit in ±1 MiB (19-bit imm × 4).
     pub fn cbnz_x(&mut self, rt: Reg, offset_bytes: i32) {
-        debug_assert!(offset_bytes & 0x3 == 0);
+        debug_assert_eq!(offset_bytes & 0x3, 0);
         let imm19 = ((offset_bytes >> 2) as u32) & 0x0007_ffff;
         self.raw(0xb5000000 | (imm19 << 5) | rt.idx());
     }
@@ -142,7 +158,7 @@ impl Emit {
     /// block compiles). `off` is in bytes, must be a multiple of 4,
     /// and fit in ±1 MiB (19-bit signed × 4).
     pub fn ldr_lit(&mut self, rt: Reg, offset_bytes: i32) {
-        debug_assert!(offset_bytes & 0x3 == 0);
+        debug_assert_eq!(offset_bytes & 0x3, 0);
         let imm19 = ((offset_bytes >> 2) as u32) & 0x0007_ffff;
         self.raw(0x58000000 | (imm19 << 5) | rt.idx());
     }
@@ -217,14 +233,14 @@ impl Emit {
     /// `B offset_bytes` — PC-relative. `offset_bytes` is added to the
     /// branch instruction's PC. Must be a multiple of 4 and fit in ±128 MiB.
     pub fn b(&mut self, offset_bytes: i32) {
-        debug_assert!(offset_bytes & 0x3 == 0);
+        debug_assert_eq!(offset_bytes & 0x3, 0);
         let imm26 = ((offset_bytes >> 2) as u32) & 0x03ff_ffff;
         self.raw(0x14000000 | imm26);
     }
 
     /// `B.cond offset_bytes` — PC-relative, ±1 MiB.
     pub fn b_cond(&mut self, cond: Cond, offset_bytes: i32) {
-        debug_assert!(offset_bytes & 0x3 == 0);
+        debug_assert_eq!(offset_bytes & 0x3, 0);
         let imm19 = ((offset_bytes >> 2) as u32) & 0x0007_ffff;
         self.raw(0x54000000 | (imm19 << 5) | (cond as u32));
     }
@@ -244,6 +260,7 @@ impl Emit {
         self.raw(0xd65f0000 | (rn.idx() << 5));
     }
 
+    /// `RET` (return via `x30`).
     pub fn ret(&mut self) {
         self.ret_to(LR);
     }
@@ -253,6 +270,12 @@ impl Emit {
     /// `CMP Rn, Rm` — encoded as `SUBS XZR, Rn, Rm`.
     pub fn cmp_reg(&mut self, rn: Reg, rm: Reg) {
         self.raw(0xeb000000 | (rm.idx() << 16) | (rn.idx() << 5) | XZR.idx());
+    }
+
+    /// `CMP Wn, Wm` — encoded as `SUBS WZR, Wn, Wm`. Compares the low
+    /// 32 bits only.
+    pub fn cmp_reg32(&mut self, rn: Reg, rm: Reg) {
+        self.raw(0x6b000000 | (rm.idx() << 16) | (rn.idx() << 5) | XZR.idx());
     }
 
     /// `CMP Rn, #imm12`.
@@ -270,7 +293,7 @@ impl Emit {
     /// `TBNZ Xt, #bit, offset` — test bit and branch on non-zero
     /// (14-bit signed imm × 4 = ±32 KiB). `bit` 0..=63.
     pub fn tbnz(&mut self, rt: Reg, bit: u8, offset_bytes: i32) {
-        debug_assert!(offset_bytes & 0x3 == 0);
+        debug_assert_eq!(offset_bytes & 0x3, 0);
         debug_assert!(bit < 64);
         let b5: u32 = (bit as u32 >> 5) & 1;
         let b40: u32 = (bit as u32) & 0x1f;
@@ -282,7 +305,7 @@ impl Emit {
     /// `TBZ Xt, #bit, offset` — test bit and branch on zero. Same
     /// encoding as `TBNZ` with bit 24 cleared.
     pub fn tbz(&mut self, rt: Reg, bit: u8, offset_bytes: i32) {
-        debug_assert!(offset_bytes & 0x3 == 0);
+        debug_assert_eq!(offset_bytes & 0x3, 0);
         debug_assert!(bit < 64);
         let b5: u32 = (bit as u32 >> 5) & 1;
         let b40: u32 = (bit as u32) & 0x1f;
@@ -409,9 +432,11 @@ impl Emit {
     pub fn lslv32(&mut self, rd: Reg, rn: Reg, rm: Reg) {
         self.raw(0x1ac0_2000 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
     }
+    /// `LSRV Wd, Wn, Wm` — W form (shift amount = `Wm` bits 4..=0).
     pub fn lsrv32(&mut self, rd: Reg, rn: Reg, rm: Reg) {
         self.raw(0x1ac0_2400 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
     }
+    /// `ASRV Wd, Wn, Wm` — W form (shift amount = `Wm` bits 4..=0).
     pub fn asrv32(&mut self, rd: Reg, rn: Reg, rm: Reg) {
         self.raw(0x1ac0_2800 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
     }
@@ -480,9 +505,11 @@ impl Emit {
                 | rd.idx(),
         );
     }
+    /// `MUL Wd, Wn, Wm` (`MADD` with `wzr`).
     pub fn mul32(&mut self, rd: Reg, rn: Reg, rm: Reg) {
         self.madd32(rd, rn, rm, XZR);
     }
+    /// `MSUB Wd, Wn, Wm, Wa`: `Wa - Wn * Wm`.
     pub fn msub32(&mut self, rd: Reg, rn: Reg, rm: Reg, ra: Reg) {
         self.raw(
             0x1b00_8000
@@ -492,9 +519,13 @@ impl Emit {
                 | rd.idx(),
         );
     }
+    /// `SDIV Wd, Wn, Wm`. AArch64 returns 0 for a zero divisor; callers
+    /// handle RISC-V's divide-by-zero result separately.
     pub fn sdiv32(&mut self, rd: Reg, rn: Reg, rm: Reg) {
         self.raw(0x1ac0_0c00 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
     }
+    /// `UDIV Wd, Wn, Wm`. AArch64 returns 0 for a zero divisor; callers
+    /// handle RISC-V's divide-by-zero result separately.
     pub fn udiv32(&mut self, rd: Reg, rn: Reg, rm: Reg) {
         self.raw(0x1ac0_0800 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
     }
@@ -563,18 +594,25 @@ impl Emit {
     pub fn fmul_s(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.fp_2src(0b00, 0b0000, rd, rn, rm); }
     /// `FDIV Sd, Sn, Sm`.
     pub fn fdiv_s(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.fp_2src(0b00, 0b0001, rd, rn, rm); }
-    /// `FMINNM Sd, Sn, Sm` — minimum-number; non-NaN wins over a
-    /// non-signaling NaN per IEEE 754-2008 (matches RV64F semantics).
+    /// `FMINNM Sd, Sn, Sm` — IEEE 754-2008 minNum: if exactly one operand is
+    /// a quiet NaN, returns the other. Differs from RISC-V `fmin.s` when an
+    /// operand is a signaling NaN and in the NaN returned when both are NaN.
     pub fn fminnm_s(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.fp_2src(0b00, 0b0111, rd, rn, rm); }
-    /// `FMAXNM Sd, Sn, Sm`.
+    /// `FMAXNM Sd, Sn, Sm` — IEEE 754-2008 maxNum, with the same NaN
+    /// differences from RISC-V as [`fminnm_s`](Self::fminnm_s).
     pub fn fmaxnm_s(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.fp_2src(0b00, 0b0110, rd, rn, rm); }
 
     /// `FADD Dd, Dn, Dm` — double-precision add.
     pub fn fadd_d(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.fp_2src(0b01, 0b0010, rd, rn, rm); }
+    /// `FSUB Dd, Dn, Dm`.
     pub fn fsub_d(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.fp_2src(0b01, 0b0011, rd, rn, rm); }
+    /// `FMUL Dd, Dn, Dm`.
     pub fn fmul_d(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.fp_2src(0b01, 0b0000, rd, rn, rm); }
+    /// `FDIV Dd, Dn, Dm`.
     pub fn fdiv_d(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.fp_2src(0b01, 0b0001, rd, rn, rm); }
+    /// `FMINNM Dd, Dn, Dm`; see [`fminnm_s`](Self::fminnm_s).
     pub fn fminnm_d(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.fp_2src(0b01, 0b0111, rd, rn, rm); }
+    /// `FMAXNM Dd, Dn, Dm`; see [`fmaxnm_s`](Self::fmaxnm_s).
     pub fn fmaxnm_d(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.fp_2src(0b01, 0b0110, rd, rn, rm); }
 
     /// `FSQRT Sd, Sn` — single-precision square root. Encoding
