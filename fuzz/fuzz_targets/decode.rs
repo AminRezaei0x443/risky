@@ -1,6 +1,5 @@
 #![no_main]
-//! Fuzz the instruction decoder + RVC decompressor: no panic on any
-//! 32-bit word / 16-bit compressed halfword.
+//! Exercise arbitrary standard words and compressed halfwords.
 use libfuzzer_sys::fuzz_target;
 fuzz_target!(|data: &[u8]| {
     if data.len() >= 4 {
@@ -9,6 +8,10 @@ fuzz_target!(|data: &[u8]| {
     }
     if data.len() >= 2 {
         let c = u16::from_le_bytes([data[0], data[1]]);
-        let _ = risky_core::rvc::decompress(c);
+        let word = risky_core::rvc::decompress(c);
+        if word != 0 {
+            assert_eq!(word & 3, 3);
+            assert!(!matches!(risky_core::decode(word), risky_core::Instr::Illegal));
+        }
     }
 });

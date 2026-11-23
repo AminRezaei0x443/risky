@@ -101,7 +101,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "risky-core"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "libm",
  "thiserror",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "risky-elf"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "risky-core",
  "risky-memory",
@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "risky-memory"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "risky-core",
  "thiserror",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "risky-runtime"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "risky-core",
  "risky-elf",
