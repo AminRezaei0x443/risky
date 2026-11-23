@@ -12,9 +12,9 @@
 //! Each `assert_*::<T>()` line is a compile-time check; if `T` ever
 //! loses the required bound, this file stops compiling.
 
-use risky_runtime::{
-    CancelToken, Limits, Module, RunOutcome, Runtime, RuntimeConfig, Snapshot, Tracer,
-};
+#[cfg(feature = "snapshot")]
+use risky_runtime::Snapshot;
+use risky_runtime::{CancelToken, Limits, Module, RunOutcome, Runtime, RuntimeConfig, Tracer};
 
 const fn assert_send<T: Send>() {}
 const fn assert_send_sync<T: Send + Sync>() {}
@@ -26,6 +26,7 @@ fn threading_bounds() {
     assert_send_sync::<RuntimeConfig>();
     assert_send_sync::<Limits>();
     assert_send_sync::<CancelToken>();
+    #[cfg(feature = "snapshot")]
     assert_send_sync::<Snapshot>();
     assert_send_sync::<RunOutcome>();
 
