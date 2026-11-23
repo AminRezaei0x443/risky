@@ -538,3 +538,44 @@ mod tests {
         assert!(matches!(err, MemFault::PermissionDenied { .. }));
     }
 }
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn checked_access_respects_mapping() {
+        const SIZE: usize = 16;
+        let base: u64 = kani::any();
+        kani::assume(base <= u64::MAX - SIZE as u64);
+        let start: u64 = kani::any();
+        let end: u64 = kani::any();
+        kani::assume(start < end && end <= SIZE as u64);
+        let mapped = Perm(kani::any::<u8>() & 7);
+        let wanted = Perm(kani::any::<u8>() & 7);
+        let addr: u64 = kani::any();
+        let width: u64 = kani::any();
+        kani::assume(matches!(width, 1 | 2 | 4 | 8));
+
+        let mut arena = ContigArena::new(base, SIZE);
+        assert!(arena.map(base + start, (end - start) as usize, mapped).is_ok());
+        if kani::any() {
+            assert!(arena.region_at(base + start).is_some());
+        }
+
+        // Use a wider domain so the reference interval cannot wrap.
+        let access_end = u128::from(addr) + u128::from(width);
+        let expected = addr >= base + start
+            && access_end <= u128::from(base + end)
+            && mapped.0 & wanted.0 == wanted.0;
+        let result = arena.check_access(addr, width, wanted);
+        assert_eq!(result.is_ok(), expected);
+        kani::cover!(result.is_ok());
+        kani::cover!(result.is_err());
+        if let Ok(offset) = result {
+            assert_eq!(base + offset as u64, addr);
+            assert!(offset + width as usize <= arena.size());
+        }
+    }
+}
