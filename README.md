@@ -9,36 +9,86 @@ The default build provides reference and predecoded interpreters. Linux userspac
 compatibility and native compilation are optional. Risky runs compatible RISC-V
 programs; it does not provide a complete Linux operating system.
 
+Risky 0.9.0 is experimental beta software. Agents develop the project with
+human supervision at each stage. Before 1.0.0, we plan broader testing under
+real workloads and stronger, reproducible verification of the runtime.
+
+## Roadmap
+
+- Run MCP tools and tools authored by agents with explicit host permissions.
+- Embed Risky in reinforcement-learning environments that need sandboxed tool execution.
+- Record which permissions a tool requested, received, and used, including denials.
+- Formally verify the runtime in layers, starting with guest instruction semantics
+  and memory confinement. See [security and assurance](SECURITY.md).
+
+## Why RISC-V?
+
+RISC-V lets Risky reuse native toolchains, ELF binaries, and supported Linux
+userspace interfaces. This gives us a route to ports that need the native
+register and memory model, including existing programs that would otherwise
+need work to target WebAssembly.
+
+RISC-V also gives us a path to proving artifact production with zkVMs such as
+[SP1](https://docs.succinct.xyz/). A tool built for the zkVM's supported ISA and
+host interface could prove that a particular computation produced a committed
+artifact digest. That integration is on the roadmap.
+
+Predecoding and native compilation give us room to tune throughput and startup
+cost independently. See [benchmarks](BENCHMARKS.md) for measured tradeoffs.
+
 ## Library usage
 
-In a workspace checkout:
+The planned crates.io release uses the following dependencies.
 
 ```toml
 [dependencies]
-risky-runtime = { path = "crates/risky-runtime", features = ["linux"] }
+risky-runtime = { version = "0.9.0", features = ["linux"] }
+risky-syscall = "0.9.0"
 ```
 
+This example lets a compatible guest read and stat files under `/data/`.
+The read-only mount enforces the restriction on writes. Use a host-controlled
+`input` directory. Guest standard output is captured, and the run has limits on
+instructions, syscalls, output bytes, and wall time.
+
 ```rust,no_run
-use risky_runtime::{Engine, Limits, Module, ModuleConfig, Runtime};
+use risky_runtime::{
+    Cap, Caps, FileOps, Limits, Module, ModuleConfig, PathPattern, RunOutcome,
+    Runtime, RuntimeConfig,
+};
+use risky_syscall::{LinuxLike, vfs_v2::{HostDirFs, MountTable}};
+use std::time::Duration;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let module = Module::from_elf(std::fs::read("guest.elf")?, &ModuleConfig::new())?;
-    let mut runtime = Runtime::builder()
-        .engine(Engine::best())
-        .limits(Limits {
+    let caps = Caps::empty().grant(Cap::File {
+        paths: vec![PathPattern::Prefix("/data/".into())],
+        ops: FileOps { read: true, write: false, stat: true },
+    });
+    let config = RuntimeConfig {
+        caps,
+        limits: Limits {
             instruction_limit: 10_000_000,
+            syscall_limit: 10_000,
+            output_byte_limit: 64 * 1024,
+            wall_deadline: Some(Duration::from_secs(2)),
             ..Limits::default()
-        })
-        .build(&module)?;
-    println!("{:?}", runtime.run_engine());
+        },
+        ..RuntimeConfig::default()
+    };
+    let mount = HostDirFs::new("input").map_err(std::io::Error::other)?;
+    let mut handler = LinuxLike::new().with_vfs(MountTable::new().mount("/data", mount));
+    handler.passthrough_io = false;
+
+    let mut runtime = Runtime::instantiate_with(&module, config, handler)?;
+    let outcome = runtime.run_engine();
+    if !matches!(outcome, RunOutcome::Exited(0)) {
+        return Err(format!("guest execution failed: {outcome:?}").into());
+    }
+    print!("{}", String::from_utf8_lossy(&runtime.syscalls.captured_stdout));
     Ok(())
 }
 ```
-
-This configuration starts the Linux userspace adapter without granting file,
-network, or process capabilities. Grant only the capabilities your guest needs
-and configure the corresponding host adapter. The Linux adapter supports captured
-or passthrough standard output; host filesystem access requires an explicit VFS.
 
 For a custom guest ABI, omit `linux` and provide a `SyscallHandler` through
 `Runtime::instantiate_with` or `RuntimeBuilder::build_with`. With no features, the
@@ -97,6 +147,9 @@ The CLI grants permissive capabilities for trusted local workloads. Applications
 running untrusted guests should use the library and configure explicit grants.
 
 ## Development
+
+Contributions are welcome. Start with a design proposal as described in the
+[contribution guide](CONTRIBUTING.md).
 
 Requires Rust 1.90 or later. A plain `cargo build` or `cargo test` selects
 `risky-runtime`; use `--workspace` to include every member.

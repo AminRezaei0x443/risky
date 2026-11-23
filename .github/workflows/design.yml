@@ -1,0 +1,28 @@
+name: Design proposal length
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  proposal-length:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check added proposals
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git diff --name-only --no-renames --diff-filter=A -z "$BASE_SHA...$HEAD_SHA" -- ':(glob)design/*.md' > "$RUNNER_TEMP/proposals"
+          while IFS= read -r -d '' proposal; do
+            lines=$(git show "$HEAD_SHA:$proposal" | awk 'END { print NR }')
+            if [ "$lines" -ge 300 ]; then
+              printf '%s has %s lines. Initial proposals must have fewer than 300.\n' "$proposal" "$lines"
+              exit 1
+            fi
+          done < "$RUNNER_TEMP/proposals"
