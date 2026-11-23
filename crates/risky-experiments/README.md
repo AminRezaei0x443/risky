@@ -1,8 +1,8 @@
 # risky-experiments
 
-Research implementations for scheduling, signals, network polling, and gas metering.
+Experimental, unpublished research models of scheduling, signals, network polling, and gas metering.
 
-The models exercise possible runtime behavior independently of the production execution path. The scheduler is related to the finite futex models in `tools/tla`, and the signal-set code contains Kani proof harnesses. Run the crate's tests and use `cargo kani -p risky-experiments` for the signal-set properties.
+The models are not wired into `risky-runtime` or its Linux adapter; they test possible runtime designs in isolation. The scheduler follows the same protocol as the finite futex models in `tools/tla`, which are not mechanically linked to the code, and the signal-set code contains Kani proof harnesses. Run the crate's tests, and use `cargo kani -p risky-experiments` for the signal-set properties.
 
 From the repository root:
 

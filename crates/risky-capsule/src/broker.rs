@@ -1,49 +1,64 @@
-//! Credential & resource broker (handles, not secrets).
+//! Host-side model of egress authorization with credential injection.
 //!
-//! The host owns secrets and the network; the guest gets **unforgeable
-//! handles**. A [`SecretHandle`] is an opaque `u64` — it carries no secret
-//! bytes, so the raw token never enters the guest address space. The
-//! [`Broker`] authorizes each egress request against the capsule's *effective*
-//! `Net` caps and injects the credential host-side, closing the
-//! "valid token, wrong endpoint" gap that pure sandboxing leaves open.
+//! The host keeps secrets; a guest would hold only a [`SecretHandle`], an
+//! index that carries no secret bytes. [`Broker::authorize`] checks an
+//! egress request against a list of allowed endpoints (typically the
+//! effective `Net` caps) and, if a handle is supplied, returns the
+//! credential for the host's HTTP client to attach.
+//!
+//! This module is not connected to the runtime or the gateway; an embedder
+//! must route guest network requests to it. Handles are sequential indices,
+//! so they are guessable. What prevents misuse is that a secret is released
+//! only for the host it is bound to, and a handle the broker did not issue is
+//! denied.
 
 use crate::NetSpec;
 
-/// An opaque reference to a host-held secret. Contains no secret material; the
-/// guest may hold and pass it, but only the [`Broker`] can resolve it.
+/// A reference to a secret registered with [`Broker::add_secret`]: the
+/// index of the secret in its broker. Contains no secret material.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SecretHandle(u64);
 
 impl SecretHandle {
-    /// The opaque id the guest sees.
+    /// The index, for passing to a guest.
     #[must_use]
     pub fn id(self) -> u64 {
         self.0
     }
+
+    /// A handle from an id received from a guest. The id is not validated
+    /// here; [`Broker::authorize`] denies ids it did not issue.
+    #[must_use]
+    pub fn from_id(id: u64) -> Self {
+        Self(id)
+    }
 }
 
-/// A guest egress attempt, as seen at the mediated boundary.
+
+/// An outbound request to authorize.
 #[derive(Clone, Debug)]
 pub struct EgressRequest {
-    /// Target host name.
+    /// Target host name, compared as a string.
     pub host: String,
     /// Target port.
     pub port: u16,
-    /// HTTP method (`GET`, `POST`, …).
+    /// HTTP method. Not used by [`Broker::authorize`].
     pub method: String,
-    /// Request path.
+    /// Request path. Not used by [`Broker::authorize`].
     pub path: String,
 }
 
 /// The broker's decision on an egress request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EgressDecision {
-    /// Allowed; `auth` is the header the host injects (never shown to the guest).
+    /// The request may proceed.
     Allow {
-        /// `Authorization` header value, host-side only. `None` if no secret.
+        /// `"Bearer <secret>"` for the host to send as the `Authorization`
+        /// header, or `None` if no known handle was supplied. Do not expose
+        /// it to the guest.
         auth: Option<String>,
     },
-    /// Denied, with a reason.
+    /// The request is refused, with a human-readable reason.
     Deny(String),
 }
 
@@ -52,7 +67,7 @@ fn net_allows(caps: &[NetSpec], host: &str, port: u16) -> bool {
         .any(|c| (c.host == "*" || c.host == host) && (c.port == 0 || c.port == port))
 }
 
-/// Host-side owner of secrets and egress mediation.
+/// A table of secrets, each bound to one host name (or `"*"` for any host).
 #[derive(Default)]
 pub struct Broker {
     // (name, value, host-for-injection). Never exposed to the guest.
@@ -66,8 +81,8 @@ impl Broker {
         Self::default()
     }
 
-    /// Register a secret usable when dialing `host`, returning the opaque handle
-    /// the guest will hold.
+    /// Register `value` for requests to `host` (or any host, for `"*"`) and
+    /// return its handle. `name` is a label that is stored but not used.
     pub fn add_secret(
         &mut self,
         name: impl Into<String>,
@@ -83,10 +98,14 @@ impl Broker {
         self.secrets.get(h.0 as usize)
     }
 
-    /// Authorize an egress request against the capsule's *effective* `Net` caps
-    /// and, if a handle is supplied and its bound host matches, inject the
-    /// credential host-side. The returned `auth` string is for the host's HTTP
-    /// client only — it is never returned to the guest.
+    /// Decide `req`.
+    ///
+    /// Denies unless some entry of `effective_net` matches `req.host` and
+    /// `req.port` (`"*"` host and port 0 are wildcards). If `secret` is
+    /// given, denies unless it refers to a secret registered with this
+    /// broker that is bound to `req.host` or `"*"`, and otherwise returns the
+    /// secret as a bearer token. With no `secret`, an allowed request carries
+    /// no credential.
     #[must_use]
     pub fn authorize(
         &self,
@@ -100,12 +119,17 @@ impl Broker {
                 req.host, req.port
             ));
         }
-        let auth = match secret.and_then(|h| self.resolve(h)) {
-            Some((_, value, bound_host)) if *bound_host == req.host || bound_host == "*" => {
+        let auth = match secret.map(|h| (h, self.resolve(h))) {
+            Some((_, Some((_, value, bound_host))))
+                if *bound_host == req.host || bound_host == "*" =>
+            {
                 Some(format!("Bearer {value}"))
             }
-            Some(_) => {
+            Some((_, Some(_))) => {
                 return EgressDecision::Deny("secret not bound to this host".into());
+            }
+            Some((h, None)) => {
+                return EgressDecision::Deny(format!("unknown secret handle {}", h.id()));
             }
             None => None,
         };
@@ -113,8 +137,8 @@ impl Broker {
     }
 }
 
-/// A response-field allowlist filter. The host drops any top-level key the
-/// capsule is not permitted to observe before handing the response back.
+/// The `(key, value)` pairs of `obj` whose key is in `allowed`, in their
+/// original order.
 #[must_use]
 pub fn filter_response_fields(obj: &[(String, String)], allowed: &[&str]) -> Vec<(String, String)> {
     obj.iter()
@@ -160,6 +184,24 @@ mod tests {
         assert_eq!(
             b.authorize(&caps(), &req("api.github.com", 443), None),
             EgressDecision::Allow { auth: None }
+        );
+    }
+
+    #[test]
+    fn unknown_handle_is_denied() {
+        // Previously a handle the broker never issued was treated as "no
+        // secret" and the request was allowed.
+        let b = Broker::new();
+        let forged = SecretHandle::from_id(7);
+        assert!(matches!(
+            b.authorize(&caps(), &req("api.github.com", 443), Some(forged)),
+            EgressDecision::Deny(_)
+        ));
+        let mut issued = Broker::new();
+        let h = issued.add_secret("tok", "v", "api.github.com");
+        assert_eq!(
+            issued.authorize(&caps(), &req("api.github.com", 443), Some(SecretHandle::from_id(h.id()))),
+            EgressDecision::Allow { auth: Some("Bearer v".into()) }
         );
     }
 

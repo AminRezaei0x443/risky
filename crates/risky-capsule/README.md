@@ -1,8 +1,8 @@
 # risky-capsule
 
-Signed guest packages, permission manifests, and host admission policy.
+Signed guest packages, capability manifests, and host admission policy. Experimental: the container format and capability grammar may change incompatibly.
 
-Use `SignedCapsule::from_bytes` to decode a package and `verify` with a trusted signer set to authenticate it. Use `policy::Policy` to evaluate the requested capabilities against host policy before running the guest. The capsule CLI supports local authoring and inspection.
+Use `SignedCapsule::from_bytes` to decode a package and `verify` with a non-empty trusted signer set to authenticate it; an empty set accepts any correctly signed capsule, including a self-signed one. Use `policy::Policy` to check or narrow the requested capabilities before running the guest. This crate enforces nothing at run time: `risky-gateway` converts the manifest into `risky-runtime` capabilities, and the runtime documentation describes what is enforced. The `capsule` binary supports key generation, authoring, signing, verification, and inspection.
 
 From the repository root:
 

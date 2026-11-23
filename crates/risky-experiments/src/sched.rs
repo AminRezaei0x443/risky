@@ -1,50 +1,66 @@
-//! Deterministic green-thread scheduler.
+//! Model of a deterministic, single-host-thread green-thread scheduler.
 //!
-//! Guest threads (`clone`-spawned, pthread-shaped) are multiplexed on
-//! **one host thread**, preempted at a fixed instruction quantum — the
-//! same batch boundary the fast/JIT engines already use for limit
-//! checks. Round-robin with a fixed quantum makes the schedule a pure
-//! function of retired instructions ⇒ **fully deterministic and
-//! replayable**, and the whole thing runs `!Sync` with no cross-thread
-//! memory model to reason about.
+//! Threads are scripts of [`Action`]s (computation, futex wait and wake,
+//! yield, sleep, spawn, exit) run round-robin by [`Scheduler::run`] against
+//! a shared futex word map. The schedule depends only on the scripts, the
+//! quantum, and the budget, so a run always produces the same trace.
 //!
-//! This module is the scheduler **protocol**, modeled independently of
-//! CPU execution so it is exhaustively testable (and is the artifact
-//! the TLA+ spec mirrors). A thread's behavior is a script of
-//! [`Action`]s; [`Scheduler::run`] interprets them against a shared
-//! futex word-map, producing a deterministic trace. In the full runtime
-//! each `Action` corresponds to a slice of real guest execution
-//! (`Compute` = instructions retired between syscalls; `FutexWait` etc.
-//! = the guest's `futex`/`clone`/`exit` syscalls). The coordination
-//! logic — round-robin, futex wait/wake, deadlock detection, the global
-//! instruction budget shared across threads — is identical either way.
+//! The runtime does not use this: `LinuxLike` returns `-EAGAIN` for
+//! `futex` and does not implement `clone`. The TLA+ futex models in
+//! `tools/tla` describe the same protocol but are not mechanically linked to
+//! this code.
+//!
+//! Preemption happens between actions: a thread runs actions until the
+//! [`Action::Compute`] instructions it retired in this turn reach the
+//! quantum, or it blocks, sleeps, yields, or exits. A single `Compute` is
+//! never split.
+//!
+//! ```
+//! use risky_experiments::sched::{Action, Outcome, Scheduler};
+//!
+//! // The main thread spawns a worker and joins it through its clear-tid word.
+//! let mut sched = Scheduler::new(
+//!     vec![
+//!         Action::Spawn {
+//!             program: vec![Action::Compute(100), Action::Exit { code: 0 }],
+//!             clear_tid: Some(0x100),
+//!         },
+//!         Action::FutexWait { addr: 0x100, val: 1 },
+//!         Action::Exit { code: 7 },
+//!     ],
+//!     50,  // quantum
+//!     0,   // unlimited budget
+//! );
+//! sched.set_word(0x100, 1);
+//! assert_eq!(sched.run(), Outcome::AllExited(7));
+//! assert_eq!(sched.global_retired(), 100);
+//! ```
 
 use std::collections::VecDeque;
 
-/// Guest thread id (the `clone`/`gettid` value; main thread is 1).
+/// Thread id. The main thread is 1; spawned threads count up from 2.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Tid(
     /// The raw thread id value.
     pub u32,
 );
 
-/// One step of a thread's behavior. In the real runtime these are the
-/// boundaries between guest syscalls; here they are scripted so the
-/// scheduler is testable in isolation.
+/// One scripted step of a thread.
 #[derive(Clone, Debug)]
 pub enum Action {
-    /// Retire `n` guest instructions of pure computation.
+    /// Retire `n` instructions. If the global budget runs out first, the
+    /// remainder stays at the head of the thread's script.
     Compute(u64),
-    /// `futex(addr, FUTEX_WAIT, val)` — block iff `mem[addr] == val`.
+    /// Block if the word at `addr` (0 if never set) equals `val`;
+    /// otherwise continue with the next action.
     FutexWait {
         /// Guest futex word address.
         addr: u64,
         /// Value the caller expects; blocks only if it still matches.
         val: u64,
     },
-    /// `futex(addr, FUTEX_WAKE, count)` — wake up to `count` waiters on
-    /// `addr`. First sets `mem[addr] = new` so a racing waiter sees the
-    /// updated word (models the store-then-wake pattern).
+    /// Store `new` at `addr`, then wake up to `count` threads blocked on
+    /// `addr`. The waker keeps running.
     FutexWake {
         /// Guest futex word address.
         addr: u64,
@@ -53,25 +69,30 @@ pub enum Action {
         /// Maximum number of waiters to wake.
         count: u32,
     },
-    /// `sched_yield` — go to the back of the run queue.
+    /// End the turn and move to the back of the run queue.
     Yield,
-    /// Sleep for `ticks` scheduler ticks (nanosleep, instruction-clock).
+    /// Sleep until the scheduler tick reaches `tick + ticks`. The tick
+    /// advances only when no thread is runnable, jumping to the earliest
+    /// wake-up; it is not tied to retired instructions.
     Sleep {
         /// Scheduler ticks to sleep before becoming runnable again.
         ticks: u64,
     },
-    /// `clone` — spawn a child thread running `program`. The child's
-    /// `CHILD_CLEARTID` futex word is `clear_tid` (woken on child exit).
+    /// Start a child thread running `program`, appended to the run queue.
+    /// The parent continues.
     Spawn {
         /// The child thread's action script.
         program: Vec<Action>,
-        /// Optional `CHILD_CLEARTID` futex word, zeroed+woken on exit.
+        /// Word set to 0, with all its waiters woken, when the child exits
+        /// (as with `CLONE_CHILD_CLEARTID`).
         clear_tid: Option<u64>,
     },
-    /// `exit` — this thread ends with `code`. Its `clear_tid` futex (if
-    /// any) is zeroed and woken (models `pthread_join`).
+    /// End this thread with `code` and clear its `clear_tid` word, if any.
+    /// A script that runs out of actions exits with 0. Other threads keep
+    /// running after the main thread exits.
     Exit {
-        /// Thread exit code (the main thread's becomes the run outcome).
+        /// Exit code. The main thread's is reported by
+        /// [`Outcome::AllExited`].
         code: i32,
     },
 }
@@ -95,16 +116,17 @@ struct Thread {
 /// How a [`Scheduler::run`] terminated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// All threads exited. Carries the main thread's (tid 1) exit code.
+    /// Every thread exited. Carries the main thread's exit code.
     AllExited(i32),
-    /// The global instruction budget was reached.
+    /// The global instruction budget was used up before every thread
+    /// exited.
     BudgetExhausted,
-    /// Every live thread is blocked on a futex and no timer is pending —
-    /// a genuine deadlock, surfaced instead of hanging.
+    /// No thread is runnable or sleeping, and at least one is blocked on a
+    /// futex.
     Deadlock,
 }
 
-/// A single trace event, for determinism assertions.
+/// One entry of the scheduler's trace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
     /// Thread that produced the event.
@@ -134,7 +156,8 @@ pub enum EventKind {
     Exited(i32),
 }
 
-/// The deterministic green-thread scheduler.
+/// The scheduler model. Create with [`Scheduler::new`] and call
+/// [`run`](Self::run) once.
 pub struct Scheduler {
     threads: Vec<Thread>,
     /// Round-robin run queue of runnable tids (indices into `threads`).
@@ -143,8 +166,7 @@ pub struct Scheduler {
     mem: std::collections::BTreeMap<u64, u64>,
     /// Instructions per quantum before preemption.
     quantum: u64,
-    /// Global budget across ALL threads (0 = unlimited). A plugin can't
-    /// multiply its cycles by spawning threads — one budget per runtime.
+    /// Global budget across all threads (0 = unlimited).
     budget: u64,
     /// Cumulative instructions retired across all threads.
     global_retired: u64,
@@ -156,9 +178,10 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
-    /// Build a scheduler whose main thread (tid 1) runs `main_program`.
-    /// `quantum` instructions run before preemption; `budget` caps total
-    /// retired across all threads (0 = unlimited).
+    /// A scheduler whose main thread (tid 1) runs `main_program`. A thread's
+    /// turn ends once it has retired at least `quantum` instructions in it.
+    /// `budget` caps instructions retired by all threads together
+    /// (0 = unlimited).
     #[must_use]
     pub fn new(main_program: Vec<Action>, quantum: u64, budget: u64) -> Self {
         let main = Thread {
@@ -183,12 +206,18 @@ impl Scheduler {
         }
     }
 
-    /// Preset a futex word (e.g. a mutex initialized locked).
+    /// Replace the global instruction budget (0 = unlimited), for example to
+    /// continue after [`Outcome::BudgetExhausted`].
+    pub fn set_budget(&mut self, budget: u64) {
+        self.budget = budget;
+    }
+
+    /// Set the futex word at `addr` before running.
     pub fn set_word(&mut self, addr: u64, val: u64) {
         self.mem.insert(addr, val);
     }
 
-    /// The recorded event trace (determinism + fairness assertions).
+    /// Events recorded so far, in order.
     #[must_use]
     pub fn trace(&self) -> &[Event] {
         &self.trace
@@ -200,7 +229,7 @@ impl Scheduler {
         self.global_retired
     }
 
-    /// Per-thread retired counts, sorted by tid (audit attribution).
+    /// Instructions retired by each thread, sorted by tid.
     #[must_use]
     pub fn per_thread_retired(&self) -> Vec<(Tid, u64)> {
         let mut v: Vec<_> = self.threads.iter().map(|t| (t.tid, t.retired)).collect();
@@ -246,7 +275,14 @@ impl Scheduler {
         woken
     }
 
-    /// Run to completion (or budget/deadlock). Deterministic.
+    /// Run until every thread exits, the budget is used up, or no thread
+    /// can make progress. Deterministic.
+    ///
+    /// After [`Outcome::BudgetExhausted`], the interrupted thread stays at the
+    /// head of the run queue; raise the budget with
+    /// [`set_budget`](Self::set_budget) and call `run` again to continue. Its
+    /// turn restarts with a fresh quantum. Calling `run` without raising the
+    /// budget returns `BudgetExhausted` again.
     pub fn run(&mut self) -> Outcome {
         loop {
             // Pick the next runnable thread.
@@ -298,6 +334,9 @@ impl Scheduler {
             let mut used = 0u64;
             loop {
                 if self.budget != 0 && self.global_retired >= self.budget {
+                    // Keep the interrupted thread at the head of the run
+                    // queue so a later `run` resumes it.
+                    self.runq.push_front(cur);
                     return Outcome::BudgetExhausted;
                 }
                 let Some(action) = self.threads[cur].program.front().cloned() else {
@@ -309,14 +348,18 @@ impl Scheduler {
                     break;
                 };
                 match action {
-                    Action::Compute(n) => {
+                    Action::Compute(requested) => {
                         self.threads[cur].program.pop_front();
-                        // Clamp to the remaining budget so accounting is exact.
+                        // Clamp to the remaining budget so accounting is exact,
+                        // and keep the unretired remainder for a later run.
                         let n = if self.budget != 0 {
-                            n.min(self.budget - self.global_retired)
+                            requested.min(self.budget - self.global_retired)
                         } else {
-                            n
+                            requested
                         };
+                        if n < requested {
+                            self.threads[cur].program.push_front(Action::Compute(requested - n));
+                        }
                         self.threads[cur].retired += n;
                         self.global_retired += n;
                         used += n;

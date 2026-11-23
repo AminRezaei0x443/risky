@@ -1,8 +1,8 @@
 # risky-cli
 
-Command-line runner for trusted local RISC-V guest ELF files.
+Command-line runner (`risky`) for trusted local RISC-V guest ELF files.
 
-Run a guest with the command below. Build with `--features jit` and add `--engine jit` to select native execution on a supported host. The CLI grants broad capabilities. Use the runtime library and explicit grants to embed restricted guests.
+`risky run` uses the reference interpreter by default. Build with `--features jit` and add `--engine jit` to select native execution on an x86-64 or AArch64 host. The CLI grants every capability, forwards guest output to the terminal, and sets only an instruction limit; guests see no host files. Use the runtime library and explicit grants to embed restricted guests. `risky test` runs riscv-tests style binaries.
 
 From the repository root:
 
