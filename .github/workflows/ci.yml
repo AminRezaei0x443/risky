@@ -121,6 +121,14 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y gcc-riscv64-linux-gnu
       - run: bash scripts/build-riscv-tests.sh
       - run: cargo test --locked -p risky-runtime --features linux,jit --test upstream_riscv_tests -- --nocapture
+      - name: Engines agree on outcome, registers, and memory
+        run: cargo test --locked -p risky-runtime --features linux,jit --test differential -- --nocapture --test-threads=1
+      - name: riscv-arch-test signatures against Sail
+        env:
+          RISKY_REQUIRE_ARCH_TEST: "1"
+        run: |
+          bash scripts/build-arch-tests.sh
+          cargo test --locked -p risky-runtime --features jit --test arch_test -- --nocapture
       - name: Compare integer execution with Sail
         if: matrix.runner == 'ubuntu-24.04'
         run: |

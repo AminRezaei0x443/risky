@@ -1,0 +1,86 @@
+name: Assurance
+
+# Model checking, proof harnesses, Miri, and short fuzz runs. These need
+# extra toolchains, so they run separately from the main CI workflow.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  NIGHTLY: nightly-2026-08-21
+
+jobs:
+  tla:
+    name: TLA+ models
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check every configuration against its expected result
+        run: bash scripts/check-tla.sh
+
+  kani:
+    name: Kani proof harnesses
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust and Kani
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+      - name: Verify harnesses
+        run: |
+          for crate in risky-memory risky-elf risky-runtime risky-experiments; do
+            cargo kani -p "$crate"
+          done
+
+  miri:
+    name: Miri
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust nightly with Miri
+        run: |
+          rustup toolchain install "$NIGHTLY" --profile minimal --component miri,rust-src
+          cargo +"$NIGHTLY" miri setup
+      - name: Memory backends, decoder, and ELF parser under Miri
+        run: |
+          cargo +"$NIGHTLY" miri test --locked -p risky-memory --all-features --lib
+          cargo +"$NIGHTLY" miri test --locked -p risky-core --all-features --lib
+          cargo +"$NIGHTLY" miri test --locked -p risky-elf --all-features --lib
+
+  fuzz:
+    name: Fuzz smoke (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [decode, elf_parse, module_from_elf, elf_load, arena_ops, engine_diff, capsule_decode]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust nightly, cargo-fuzz, and the RISC-V toolchain
+        run: |
+          rustup toolchain install "$NIGHTLY" --profile minimal
+          rustup toolchain install stable --profile minimal --target riscv64imac-unknown-none-elf
+          rustup default stable
+          cargo install --locked cargo-fuzz --version 0.13.2
+          sudo apt-get update && sudo apt-get install -y binutils-riscv64-linux-gnu
+      - name: Seed corpora
+        run: bash scripts/seed-fuzz.sh
+      - name: Fuzz for two minutes
+        run: |
+          args="-max_total_time=120"
+          if [ "${{ matrix.target }}" = decode ]; then args="$args -max_len=4"; fi
+          cargo +"$NIGHTLY" fuzz run "${{ matrix.target }}" -- $args
+      - name: Keep failing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
