@@ -1,4 +1,4 @@
-//! M12.6 — host-driven buffer ABI: `read_guest`/`write_guest`,
+//! Host-driven buffer ABI: `read_guest`/`write_guest`,
 //! `host_alloc`/`host_free`, and `declare_calls!` with slice args.
 
 use std::path::PathBuf;

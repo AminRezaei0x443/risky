@@ -1,14 +1,11 @@
-//! risky-memory: guest memory backends.
+//! Guest memory backends with bounds and permission checks.
 //!
-//! Two backends, both implementing `risky_core::GuestMemory`:
+//! [`ContigArena`] stores guest bytes in one contiguous allocation and tracks
+//! permissions by region. It is the default runtime backend.
 //!
-//! * [`ContigArena`] — single byte vector with per-region permission
-//!   tracking + last-matched region cache. Fastest for small programs
-//!   that fit in one contiguous arena; default for the runtime.
-//! * [`SparsePages`] — 4 KiB pages indexed by guest page number, lazily
-//!   allocated. Supports `mmap` at arbitrary high guest addresses. Per
-//!   DESIGN-v1, Runtime integration is M4 work; M3 ships SparsePages
-//!   as a tested-in-isolation backend.
+//! With the `sparse` feature, `SparsePages` stores independently allocated 4 KiB
+//! pages and supports copy-on-write cloning. Both backends implement
+//! [`GuestMemory`] and the loader mapping contract.
 
 pub mod arena;
 #[cfg(feature = "sparse")]

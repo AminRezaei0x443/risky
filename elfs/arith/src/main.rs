@@ -1,4 +1,4 @@
-//! Tiny RV64I arithmetic test program for the risky M0 runtime.
+//! Tiny RV64I arithmetic test program for the risky runtime.
 //!
 //! `_start` is a `#[unsafe(naked)]` function so the body is verbatim asm —
 //! no compiler-generated prologue / register spills that could sneak in
@@ -30,7 +30,7 @@ fn panic(_: &PanicInfo) -> ! {
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     // RVC is allowed — the assembler may emit compressed encoding where
-    // applicable. risky decodes it as of M1.
+    // applicable. Risky supports compressed instruction decoding.
     naked_asm!(
         // a0 = accumulator, a1 = counter, a2 = limit
         "li   a0, 0",

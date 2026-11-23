@@ -1,5 +1,8 @@
-//! Immutable, parsed program. M0 stores the ELF bytes and metadata; future
-//! milestones add predecoded ops, basic-block tables, and code caches.
+//! Immutable executable image and shared decoding state.
+//!
+//! A [`Module`] owns ELF bytes, symbols, and predecoded instructions. Instances
+//! share this immutable state and, when enabled, native code caches. Guest memory
+//! and registers belong to each runtime.
 
 use risky_core::{Predecoded, PredecodedRegion};
 use risky_elf::Elf64;
@@ -76,15 +79,11 @@ impl ModuleConfig {
     }
 }
 
-/// Immutable, parsed program. **Acts as the in-memory code cache per
-/// DESIGN-v1**: ELF bytes and predecoded `Instr` slots are stored in
-/// `Arc`s, so `Module::clone` and `Runtime::instantiate(&module)` are
-/// cheap and never re-parse / re-predecode. One parse, N runtimes.
+/// Parsed ELF image shared by runtime instances.
 ///
-/// For per-instance memory sharing (text/rodata pages across multiple
-/// SparsePages-backed Runtimes), see the `instantiate_sparse_from`
-/// path — currently each instance gets its own page copies; a COW-page
-/// optimization is tracked as M4+ follow-up.
+/// Clones share ELF bytes, decoded instructions, and optional JIT caches.
+/// Each new runtime loads its own guest memory. With `sparse` and `snapshot`,
+/// `Runtime::instantiate_sparse_from` can share a template's pages copy-on-write.
 #[derive(Clone)]
 pub struct Module {
     pub(crate) bytes: Arc<[u8]>,
@@ -106,7 +105,7 @@ pub struct Module {
     /// previously a private per-Runtime cache that recompiled for every
     /// instance) lets multiple SparsePages instances share compiled blocks.
     /// In-memory only for now — on-disk persistence waits on cross-process
-    /// helper relocation (M11.9 notes).
+    /// helper relocation.
     #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     #[cfg(feature = "sparse")]
     pub(crate) jit_cache_sparse: Arc<crate::jit::JitBlockCache>,
@@ -133,7 +132,7 @@ pub enum ModuleError {
     #[error("elf parse: {0}")]
     Elf(#[from] risky_elf::ElfError),
     /// The `.risky` blob did not start with the expected magic, used an
-    /// unknown format version, or failed to deserialize (M14).
+    /// unknown format version, or failed to deserialize.
     #[error("invalid .risky image")]
     RiskyFormat,
     /// The requested hybrid AOT image could not be read, validated, or
@@ -143,12 +142,12 @@ pub enum ModuleError {
     Aot(#[from] crate::aot::AotError),
 }
 
-/// M14 `.risky` magic + format version. Bump the trailing version when the
+/// `.risky` magic + format version. Bump the trailing version when the
 /// `RiskyImage` layout changes; older blobs then fail to load (a miss).
 #[cfg(feature = "image-cache")]
 const RISKY_MAGIC: &[u8; 8] = b"RISKYv01";
 
-/// Pre-laid-out program image (M14). Holds everything `Module::from_elf`
+/// Pre-laid-out program image. Holds everything `Module::from_elf`
 /// computes — entry, symbols, page size, and the *predecoded* slot tables —
 /// so `from_risky` skips both ELF parsing and the predecode pass. The raw ELF
 /// `bytes` are kept too because `Runtime::instantiate` still streams the
@@ -245,7 +244,7 @@ impl Module {
         })
     }
 
-    /// M14: serialize this Module into a pre-laid-out `.risky` blob — entry,
+    /// serialize this Module into a pre-laid-out `.risky` blob — entry,
     /// symbols, page size, the *predecoded* slot tables, and the ELF bytes —
     /// so a later [`Module::from_risky`] skips ELF parsing and the predecode
     /// pass. Version-tagged; this is what a `risky-compile` step would emit.
@@ -278,7 +277,7 @@ impl Module {
         out
     }
 
-    /// M14: reconstruct a Module from a `.risky` blob, skipping the ELF parse
+    /// reconstruct a Module from a `.risky` blob, skipping the ELF parse
     /// and the predecode pass. Honors `cfg` for the page-size override and the
     /// OnDisk JIT cache directory, exactly like [`Module::from_elf`]. Returns
     /// [`ModuleError::RiskyFormat`] on a bad magic / version / payload.

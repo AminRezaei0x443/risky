@@ -53,8 +53,7 @@ fn musl_hello_on_sparse_backend() {
     assert_eq!(rt.syscalls.captured_stdout, b"hello from musl\n");
 }
 
-/// M10.6: SparsePages JIT now compiles + dispatches. Helper-only
-/// path (no inline fast-path until M10.6b lands the page-walk).
+/// Verify sparse guest memory under native dispatch.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[test]
 fn jit_engine_works_on_sparse_backend_arith() {
@@ -97,7 +96,7 @@ fn fast_engine_works_on_sparse_backend() {
     assert!(matches!(rt.run_fast(), RunOutcome::Exited(98)));
 }
 
-/// M11.9: the SparsePages JIT cache now lives on the Module, so a second
+/// the SparsePages JIT cache now lives on the Module, so a second
 /// SparsePages instance reuses the first's compiled blocks instead of
 /// recompiling. A `CompileCounter` tracer proves the second run pays zero
 /// cold-start compiles.

@@ -1,4 +1,4 @@
-//! M17.3 — runtime-level copy-on-write instantiation.
+//! Runtime-level copy-on-write instantiation.
 //! `Runtime::instantiate_sparse_from` spawns instances that share a
 //! template's memory image; pages copy only on first write.
 

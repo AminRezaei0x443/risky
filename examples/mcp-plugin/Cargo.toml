@@ -10,7 +10,7 @@ name = "mcp-plugin"
 path = "src/main.rs"
 
 [dependencies]
-risky-runtime = { workspace = true, features = ["linux"] }
+risky-runtime = { workspace = true, features = ["linux", "typed"] }
 
 [lints]
 workspace = true

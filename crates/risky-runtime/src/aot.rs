@@ -1,6 +1,6 @@
 //! Offline discovery and compilation support for hybrid native AOT images.
 //!
-//! M27 starts with a deliberately inspectable coverage audit. It answers
+//! The coverage audit reports
 //! which bytes in a static RV64 ELF have function metadata, which decoded
 //! operations the current wide Cranelift lowering accepts, and where a
 //! hybrid image must retain baseline-JIT exits.

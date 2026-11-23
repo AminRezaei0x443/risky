@@ -19,7 +19,7 @@ pub struct Cpu64 {
     pub reservation: Option<Reservation>,
     /// Sparse CSR file — read returns stored value or default; write stores.
     /// Special CSRs (mhartid, cycle/time/instret, fcsr) are computed on the
-    /// fly by `read_csr`. M1 doesn't enforce any privilege checks.
+    /// fly by `read_csr`. This userspace model does not enforce privilege levels.
     pub csrs: BTreeMap<u16, u64>,
     /// Floating-point control/status register. F/D mirror via CSRs 1/2/3.
     pub fcsr: u32,

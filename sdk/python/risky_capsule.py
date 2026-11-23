@@ -1,4 +1,4 @@
-"""risky-capsule Python SDK (M33) — author a tool, emit its manifest.
+"""risky-capsule Python SDK — author a tool, emit its manifest.
 
 A tool author writes an ordinary Python function and decorates it with the
 capabilities it needs. The decorator records a declarative permission manifest;
@@ -72,7 +72,7 @@ def tool(
             "fuel": int(fuel),
             "mem_bytes": int(mem_bytes),
             "caps": caps,
-            # `secrets` are host-brokered handles (M32); recorded for the host,
+            # `secrets` are host-brokered handles; recorded for the host,
             # never embedded as values.
             "secrets": list(secrets or []),
         }

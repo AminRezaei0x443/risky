@@ -1,11 +1,11 @@
-//! M34 — the MCP gateway: run a signed capsule per tool call.
+//! The MCP gateway: run a signed capsule per tool call.
 //!
 //! Three pieces:
 //! - [`caps_from_manifest`] bridges the capsule's effective [`ManifestSpec`]
-//!   (M29/M30) to the runtime's [`Caps`].
+//! to the runtime's [`Caps`].
 //! - [`run_capsule`] instantiates a fresh [`Runtime`] with those caps and an
 //!   attached [`AuditLog`], runs the guest, and returns its output plus the
-//!   tamper-evident audit head (M31).
+//! tamper-evident audit head.
 //! - [`mcp`] speaks JSON-RPC: `initialize`, `tools/list`, `tools/call`. Each
 //!   `tools/call` gets a fresh instance — per-call reset by construction.
 
@@ -84,7 +84,7 @@ pub struct RunReport {
     pub instret: u64,
     /// Outcome code (exit code, or a negative sentinel).
     pub code: i64,
-    /// The full audit chain (for behavioral certification, M35.2).
+    /// The full audit chain for behavioral certification.
     pub audit: Vec<AuditRecord>,
 }
 
@@ -142,7 +142,7 @@ pub fn run_capsule(
     })
 }
 
-/// M35.2 — behavioral certification: run a capsule against canary/adversarial
+/// behavioral certification: run a capsule against canary/adversarial
 /// inputs and check its *observed* behavior against its *declared* manifest.
 pub mod certify {
     use std::collections::BTreeSet;
@@ -268,8 +268,8 @@ pub mod mcp {
     pub struct Registry {
         /// Registered tools.
         pub tools: Vec<ToolEntry>,
-        /// Host policy intersected with each capsule's manifest at call time
-        /// (M30). `None` = grant the manifest as declared.
+        /// Host policy intersected with each capsule's manifest at call time.
+        /// `None` grants the manifest as declared.
         pub policy: Option<Policy>,
         /// If set, `tools/call` requires a matching bearer token.
         pub auth_token: Option<String>,
@@ -291,7 +291,7 @@ pub mod mcp {
             self.tools.push(tool);
         }
 
-        /// Set the call-time host policy (M30).
+        /// Set the call-time host policy.
         #[must_use]
         pub fn with_policy(mut self, policy: Policy) -> Self {
             self.policy = Some(policy);

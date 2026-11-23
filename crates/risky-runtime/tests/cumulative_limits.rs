@@ -1,4 +1,4 @@
-//! M12.7 — cumulative `LimitState`. `instruction_limit` /
+//! Cumulative `LimitState`. `instruction_limit` /
 //! `syscall_limit` / `output_byte_limit` / `wall_deadline` apply
 //! across the Runtime's lifetime instead of per-call.
 

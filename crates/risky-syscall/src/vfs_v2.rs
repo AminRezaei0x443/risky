@@ -1,8 +1,8 @@
-//! M18 — VFS v2: mount table, confined host-directory backend, and
+//! VFS v2: mount table, confined host-directory backend, and
 //! per-fd rights.
 //!
 //! This layer sits behind the [`crate::vfs::VirtualFs`] trait (whose
-//! surface M18 widens with default-`Unsupported` methods, so the M3
+//! surface includes default-`Unsupported` methods, so the
 //! `Empty`/`InMemory` backends keep compiling). Three pieces:
 //!
 //! - [`MountTable`] routes guest paths to child backends by longest
@@ -21,13 +21,13 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::vfs::{mode, VfsError, VfsStat, VirtualFs, O_RDWR, O_WRONLY};
 
-/// Linux open-flag bits M18 honors beyond the access mode.
+/// Linux open-flag bits supported beyond the access mode.
 pub const O_CREAT: i32 = 0o100;
 pub const O_TRUNC: i32 = 0o1000;
 pub const O_APPEND: i32 = 0o2000;
 pub const O_DIRECTORY: i32 = 0o200000;
 
-/// Rights frozen onto an fd at open time (M18 Capsicum-style model).
+/// Rights frozen onto an fd at open time (Capsicum-style model).
 /// Hot-path ops check these bits; they never re-walk a path pattern.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct FileRights {

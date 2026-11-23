@@ -183,7 +183,7 @@ pub fn addr_store_u16_sparse() -> usize { jit_store_u16_sparse as *const () as u
 pub fn addr_store_u32_sparse() -> usize { jit_store_u32_sparse as *const () as usize }
 pub fn addr_store_u64_sparse() -> usize { jit_store_u64_sparse as *const () as usize }
 
-// ---- A-extension helpers (M10.2).
+// ---- A-extension helpers.
 //
 // All atomic helpers share a common shape with the load/store family:
 // they take (cpu, arena, addr, [rs2_val,] pc), perform the op, set
@@ -402,18 +402,17 @@ pub fn addr_sc_d_sparse() -> usize { jit_sc_d_sparse as *const () as usize }
 pub fn addr_amo_w_sparse() -> usize { jit_amo_w_sparse as *const () as usize }
 pub fn addr_amo_d_sparse() -> usize { jit_amo_d_sparse as *const () as usize }
 
-// ---- M10.3 F/D floating-point dispatch helper.
+// ---- F/D floating-point dispatch helper.
 //
 // Instead of bespoke helpers for every RV64F/D op (50+ in total),
-// the JIT routes every FP instruction through a single dispatcher:
+// the JIT can route FP instructions through a shared fallback dispatcher:
 // pass an opcode tag plus packed operand bytes (rd, rs1, rs2, rs3)
 // plus the memory-immediate (for Flw/Fsw/Fld/Fsd), re-build the
 // canonical `Instr` enum in the helper, and call into the existing
 // interp's `step_with_instr` to execute it. This delegates *all*
 // the fiddly FP semantics — NaN-boxing, rounding modes, exception-
 // flag accumulation, conversion saturation — to the interp, which
-// has the tested implementation already. (Native FP emission can
-// land as M10.3b once the correctness path is in place.)
+// provides the fallback implementation for operations without native emission.
 //
 // The helper saves and restores `cpu.pc` and `cpu.instret` across
 // the call because the interp's `execute` advances both, and the
@@ -618,7 +617,7 @@ pub fn pack_regs(rd: u8, rs1: u8, rs2: u8, rs3: u8) -> u32 {
     (u32::from(rd) << 24) | (u32::from(rs1) << 16) | (u32::from(rs2) << 8) | u32::from(rs3)
 }
 
-// ---- M10.5 CSR + privileged-system dispatch.
+// ---- CSR + privileged-system dispatch.
 //
 // Same interp-delegation trick as the FP dispatcher: a single
 // helper rebuilds the canonical `Instr` from a tag + packed

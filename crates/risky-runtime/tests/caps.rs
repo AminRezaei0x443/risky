@@ -1,5 +1,6 @@
-//! M13.1 — capability vocabulary + builder integration. Enforcement
-//! lands in M13.2; for now these tests only verify the API shape.
+//! Capability vocabulary and builder configuration tests.
+//!
+//! Runtime authorization is exercised separately by the capability-gating tests.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -68,8 +69,7 @@ fn caps_chain_grants() {
 
 #[test]
 fn default_config_is_deny_by_default() {
-    // M13.6: the default is now secure-by-default — Caps::empty(). Pre-M13
-    // callers opt back in with `.caps(Caps::permissive_legacy())`.
+    // Default configurations have no capability grants.
     let cfg = RuntimeConfig::default();
     assert!(cfg.caps.is_empty(), "default caps must be empty (default-deny)");
     assert_eq!(Caps::permissive_legacy().len(), 7);
@@ -87,7 +87,7 @@ fn builder_caps_setter() {
         .build(&module)
         .unwrap();
     // No enforcement yet — the runtime constructs and runs as usual.
-    // M13.2 will add the gating tests.
+    // Enforcement is covered by the capability-gating tests.
 }
 
 #[test]
@@ -123,7 +123,7 @@ fn cap_variants_construct() {
     let _: Cap = Cap::Cycles { max: 0 };
 }
 
-/// M13.7: PathPattern matching (exact / prefix / glob) and Cap::File scope.
+/// PathPattern matching (exact / prefix / glob) and Cap::File scope.
 #[test]
 fn path_pattern_matching_and_file_scope() {
     use risky_runtime::{Cap, Caps, FileOps, PathPattern};

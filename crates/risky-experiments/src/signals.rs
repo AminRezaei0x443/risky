@@ -1,21 +1,8 @@
-//! M20 — synthetic signals + virtual timers.
+//! Standalone model of signal sets, delivery, and virtual timers.
 //!
-//! The minimal signal machinery real runtimes actually use — handler
-//! bookkeeping, self-directed delivery, and virtual timers — without
-//! pretending to be a full POSIX implementation. Like the M19
-//! [`sched`](crate::sched) scheduler this is modeled as a pure state
-//! machine so it is exhaustively testable: delivery decisions are made
-//! at *batch boundaries* (the same site the scheduler preempts and the
-//! engines check limits), so a `SignalState` step is exactly what the
-//! run loop would consult once per batch.
-//!
-//! Scope, matching `docs/roadmap-m18-m21.md` M20:
-//! - `rt_sigaction`/`rt_sigprocmask` → real per-process handler table +
-//!   per-thread mask bookkeeping.
-//! - Self-directed delivery only (`kill`/`tkill` to self) — there is no
-//!   external process to signal.
-//! - Virtual timers driven by the instruction-count clock (SIGALRM).
-//! - Opt-in fault→`SIGSEGV` delivery (default stays a hard trap).
+//! Models handler registration, blocked masks, self-directed delivery, and
+//! instruction-count timers. This is not wired into the Linux runtime adapter.
+//! The signal-set primitives include Kani proof harnesses.
 
 /// A set of signals as a bitmask (signals 1..=64, bit `sig-1`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -417,7 +404,7 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------
-// M22 — Kani bounded proofs of the SigSet bitset logic.
+// Kani bounded proofs of the SigSet bitset logic.
 // ---------------------------------------------------------------------
 #[cfg(kani)]
 mod kani_proofs {

@@ -1,21 +1,12 @@
-//! Sparse-pages memory backend.
+//! Sparse guest memory with copy-on-write pages.
 //!
-//! 4 KiB pages indexed by page number in a `BTreeMap`. Pages are
-//! allocated lazily on `map`; access to an unmapped page faults as
-//! `PermissionDenied { have: Perm::NONE }`.
+//! Pages are allocated on mapping and indexed by guest page number. Unmapped
+//! accesses fault. Clones share page buffers until a write requires a private
+//! copy. Permission changes invalidate the cached page metadata used by native
+//! memory helpers; shared pages never advertise an unchecked writable pointer.
 //!
-//! Trade-offs vs [`crate::ContigArena`]:
-//!
-//! * `+` Supports `mmap` at arbitrary high guest addresses (no arena ceiling).
-//! * `+` Cheap snapshot/reset basis (dirty bit per page; future M4 will
-//!   use copy-on-write between instances).
-//! * `−` Per-access lookup is `O(log N)` over the BTreeMap rather than
-//!   the cache-hit `O(1)` of `ContigArena`'s region cache.
-//! * `−` Cross-page accesses are split into two lookups.
-//!
-//! M3 ships SparsePages with full `GuestMemory` conformance and admin
-//! methods (`map`/`protect`/`unmap`) matching `ContigArena`. Runtime
-//! integration is M4 work (Runtime becoming generic over the backend).
+//! Unlike [`crate::ContigArena`], guest addresses need not fit one contiguous
+//! host allocation. Page lookup and cross-page accesses have additional overhead.
 
 use core::cell::Cell;
 use risky_core::{GuestMemory, LoaderMemory, MemFault, Perm};
@@ -33,7 +24,7 @@ struct Page {
     /// Per-page generation bumped on permission changes so the future
     /// JIT can invalidate cached code mappings.
     generation: u32,
-    /// M17: `Arc` so cloning a `SparsePages` (e.g. instantiating another
+    /// `Arc` so cloning a `SparsePages` (e.g. instantiating another
     /// instance of the same module) shares the page byte buffer copy-on-write.
     /// The first write to a shared page copies it via `Arc::make_mut`.
     data: Arc<[u8; PAGE_SIZE as usize]>,
@@ -74,7 +65,7 @@ pub struct SparsePages {
     /// Global mutation counter bumped on every map/protect/unmap.
     generation: u32,
 
-    // ---- M10.6b JIT inline page-walk cache.
+    // ---- JIT inline page-walk cache.
     //
     // The JIT-emitted code reads these three fields through the
     // arena pointer (x22) on every memory access. On a hit (`addr >>
@@ -124,7 +115,7 @@ impl SparsePages {
         }
     }
 
-    /// M17: copy-on-write clone. Shares every page's byte buffer with `self`
+    /// copy-on-write clone. Shares every page's byte buffer with `self`
     /// via `Arc` (cheap — no page bytes copied), so instantiating many
     /// instances of one module costs ~one image, not N. The first write to a
     /// shared page copies just that page. The fresh instance starts with an
@@ -147,7 +138,7 @@ impl SparsePages {
         self.pages.len()
     }
 
-    /// M17 diagnostics: how many resident pages are still shared copy-on-write
+    /// diagnostics: how many resident pages are still shared copy-on-write
     /// with another `SparsePages` (i.e. their byte buffer has >1 owner). After
     /// a CoW write to a page it drops out of this count.
     #[must_use]
@@ -163,7 +154,7 @@ impl SparsePages {
     /// page short-circuit the helper. Skipped (caller responsibility)
     /// when the page is being mutated via `map`/`unmap`/`protect`.
     ///
-    /// M17.4 CoW safety: the cached perm **never advertises W for a
+    /// CoW safety: the cached perm **never advertises W for a
     /// shared page**. The aarch64 inline-store fast path writes through
     /// `jit_page_host` without consulting the `Arc` refcount, so a
     /// still-shared page must fall to the store helper — whose
@@ -685,7 +676,7 @@ mod tests {
 
     #[test]
     fn jit_cache_never_advertises_w_for_shared_pages() {
-        // M17.4: the aarch64 inline-store fast path writes through
+        // the aarch64 inline-store fast path writes through
         // `jit_page_host` without a CoW check, so the cached perm must
         // drop W while the page is shared — forcing the store helper,
         // which does the `make_mut` copy.

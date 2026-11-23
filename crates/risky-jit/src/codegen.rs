@@ -5,7 +5,7 @@
 //!
 //! Compiled block: `extern "C" fn(cpu: *mut Cpu64, arena: *mut ContigArena) -> u64`.
 //! - `x0`: pointer to the guest CPU state.
-//! - `x1`: pointer to the guest memory backend (only ContigArena in M6).
+//! - `x1`: pointer to the selected guest memory backend.
 //! - Returns: the "stop reason" code (`STOP_*` constants). The runtime
 //!   inspects the code + reads `cpu.pc` to decide whether to call the
 //!   next block, fall back to the interpreter, or exit.
@@ -16,9 +16,8 @@
 //!
 //! ## Register strategy
 //!
-//! M5 baseline: no register allocation — every guest register read
-//! reloads from memory (`cpu.xregs[i]`) and every write stores back.
-//! Slow but correct and small. Hot-register pinning lands in a follow-up.
+//! Register pinning retains selected guest values within a block. Helpers
+//! and exits synchronize guest state through `Cpu64`.
 //!
 //! ## Coverage
 //!
@@ -211,7 +210,7 @@ const LOAD_BASE_REG: Reg = Reg(23);
 const LOAD_SIZE_REG: Reg = Reg(24);
 const LOAD_HOST_PTR_REG: Reg = Reg(25);
 
-/// M10.6b: SparsePages JIT page-walk cache. The prologue loads
+/// SparsePages JIT page-walk cache. The prologue loads
 /// `arena.jit_page_{num,host,perm}` into these slots for any block
 /// that touches memory under the SparsePages backend. Inline
 /// load/store ops then probe the snapshot before falling to the
@@ -221,7 +220,7 @@ const SPARSE_PAGE_NUM_REG: Reg = Reg(26);
 const SPARSE_PAGE_HOST_REG: Reg = Reg(27);
 const SPARSE_PAGE_PERM_REG: Reg = Reg(28);
 
-/// Per-block live-range register allocator (M8.2). Replaces the
+/// Per-block live-range register allocator. Replaces the
 /// previous static-pinning scheme: each host slot can serve multiple
 /// guest regs over the block's lifetime as long as their live ranges
 /// don't overlap. The plan precomputes per-op mappings + transition
@@ -277,7 +276,7 @@ impl Pinning {
 ///
 /// Two ranges sharing a slot are guaranteed non-overlapping by
 /// construction (the chosen slot's prior end < new range's start).
-/// Compared to the M7 static pinning (top-N by use count), this
+/// Compared to the static pinning (top-N by use count), this
 /// admits many more pinned guests when their live ranges are short
 /// and disjoint (e.g. SHA-256 round intermediates).
 fn pin_for_ops(
@@ -395,9 +394,8 @@ fn pin_for_ops(
 ///
 /// `backend` selects the helper-address table for memory/FP/atomic
 /// ops and toggles the inline fast-path emission:
-/// `ContigArena` uses the region-cache check; `SparsePages` skips
-/// the inline path entirely (every memory op is a helper call until
-/// M10.6b lands the inline page-walk).
+/// `ContigArena` uses a region-cache check; `SparsePages` uses cached page
+/// metadata. Cache misses and unsupported access shapes call checked helpers.
 #[derive(Copy, Clone, Debug)]
 struct MemKind {
     has_loads: bool,
@@ -424,9 +422,9 @@ impl MemKind {
     /// before falling through to the helper.
     ///
     /// - **ContigArena** uses an inline bounds check against the
-    ///   cached region (M7).
+    /// cached region.
     /// - **SparsePages** uses an inline page-walk against the
-    ///   cached page snapshot (M10.6b).
+    /// cached page snapshot.
     ///
     /// Both opt in when the block has *any* memory op.
     fn use_inline_fastpath(self) -> bool {
@@ -542,8 +540,7 @@ pub enum BackendKind {
     /// load/store fast path probes a cached region.
     ContigArena,
     /// 4 KiB-page-table backend ([`risky_memory::SparsePages`]).
-    /// M10.6 ships the helper-only path — every memory op is a
-    /// helper call. M10.6b adds an inline page-walk fast path.
+    /// Inline accesses check cached page metadata; misses use checked helpers.
     SparsePages,
 }
 
@@ -854,7 +851,7 @@ fn classify_emit(instr: &Instr) -> EmitOutcome {
 /// collect ops first so we can compute pinning, then emits with that
 /// pinning in effect.
 ///
-/// **Static superblock extension (M7 traces):** when a `JAL` or
+/// **Static superblock extension (traces):** when a `JAL` or
 /// `FusedAuipcJalr` terminator targets a constant PC we haven't yet
 /// visited in this scan and the budget allows, the scan inlines the
 /// target's body in place of the terminator. The JAL/JALR's link-reg
@@ -932,7 +929,7 @@ fn compile_normal(
         backend,
     };
 
-    // M8.3.2 routing: any block ending in a recognized terminator
+    // routing: any block ending in a recognized terminator
     // (Branch / Jal / FusedAuipcJalr / Jalr) goes through the IR
     // pipeline. Memory ops in the body are fine — the IR backend
     // mirrors the direct emitter's region cache + fault accounting.
@@ -1116,7 +1113,7 @@ fn save_pairs(pin: &Pinning, mem: MemKind) -> usize {
     let pin_pairs = pin.hosts_used.len().div_ceil(2);
     // The inline fast-path region cache lives in x23-x28 — when in
     // use it forces all 3 callee-save pairs to be saved. Backends
-    // without an inline fast path (SparsePages in M10.6) skip this.
+    // without an inline fast path (SparsePages) skip this.
     if mem.any() && mem.use_inline_fastpath() {
         pin_pairs.max(3)
     } else {
@@ -1168,7 +1165,7 @@ fn emit_normal_prologue(e: &mut Emit, pin: &Pinning, mem: MemKind) {
     e.mov_reg(Reg(21), Reg(0)); // CPU
     e.mov_reg(Reg(22), Reg(1)); // ARENA
     // Note: pinned guest regs are *no longer* loaded here. The
-    // M8.2 LR allocator emits per-LR `PreAction::Reload` entries
+    // LR allocator emits per-LR `PreAction::Reload` entries
     // that fire just before the op where the LR begins. For
     // typical workloads this is functionally identical (every
     // pinned reg's LR starts at op 0) but allows ranges that don't
@@ -1180,7 +1177,7 @@ fn emit_normal_prologue(e: &mut Emit, pin: &Pinning, mem: MemKind) {
     //   has any store op; loads share it via the conservative
     //   single-region path. Loads-only blocks cache the wider LOAD
     //   region instead.
-    // - **SparsePages** (M10.6b): the last-accessed page snapshot —
+    // - **SparsePages** : the last-accessed page snapshot —
     //   page number, host pointer, perm bits. Same callee-save
     //   slots (x26-x28) as ContigArena's STORE region, different
     //   contents.
@@ -1354,13 +1351,13 @@ fn compile_self_loop(
     // back-branch are also reads on every iter).
     let mut pin_ops: Vec<Instr> = body.iter().map(|(_, i, _)| *i).collect();
     pin_ops.push(synthetic_branch(branch));
-    // Self-loop body never contains memory ops in M6 (classifier filters).
+    // The classifier excludes memory operations from self-loop bodies.
     let no_mem = MemKind { has_loads: false, has_stores: false, backend };
     // Self-loop emits its body code once but executes it many times.
     // Packing two LRs onto one slot would require Spill/Reload code in
     // the body, but that code can't reset the slot to LR1 between
     // iterations — so we disable packing here and give each pinned LR
-    // its own slot (M7-equivalent static pinning model).
+    // its own slot (static pinning model).
     let pin = pin_for_ops(&pin_ops, LOOP_PIN_MIN_USES, no_mem, /* pack_lrs = */ false);
 
     let pairs = save_pairs(&pin, no_mem);
@@ -1439,7 +1436,7 @@ fn compile_self_loop(
     }
     debug_assert!(
         fault_branches.is_empty(),
-        "self-loop body shouldn't contain memory ops in M6"
+        "self-loop body must not contain memory operations"
     );
     debug_assert!(
         link_sites_unused.is_empty(),
@@ -1652,7 +1649,7 @@ fn try_emit(
             EmitOutcome::Straight
         }
 
-        // ----- M10.1 ALU completion: shifts, Slt/Sltu, W-form ALU, M-extension.
+        // ----- ALU completion: shifts, Slt/Sltu, W-form ALU, M-extension.
         Instr::Slli { rd, rs1, shamt } => { emit_shift_imm64(e, pin, op_idx, rd, rs1, shamt, ShiftOp::Sll); EmitOutcome::Straight }
         Instr::Srli { rd, rs1, shamt } => { emit_shift_imm64(e, pin, op_idx, rd, rs1, shamt, ShiftOp::Srl); EmitOutcome::Straight }
         Instr::Srai { rd, rs1, shamt } => { emit_shift_imm64(e, pin, op_idx, rd, rs1, shamt, ShiftOp::Sra); EmitOutcome::Straight }
@@ -1688,7 +1685,7 @@ fn try_emit(
         Instr::Remw { rd, rs1, rs2 } => { emit_div_or_rem_w(e, pin, op_idx, rd, rs1, rs2, DivKind::RemS); EmitOutcome::Straight }
         Instr::Remuw { rd, rs1, rs2 } => { emit_div_or_rem_w(e, pin, op_idx, rd, rs1, rs2, DivKind::RemU); EmitOutcome::Straight }
 
-        // ----- M10.2: A-extension. Each helper-call path mirrors the
+        // ----- A-extension. Each helper-call path mirrors the
         // load/store family — fault state goes through `fault_branches`,
         // result lands in `rd` via `emit_store_xreg`.
         Instr::LrW { rd, rs1 } => { emit_lr_call(e, pin, op_idx, fault_branches, pc, rd, rs1, /*width_d=*/false, mem.backend); EmitOutcome::Straight }
@@ -1714,12 +1711,12 @@ fn try_emit(
         Instr::AmoMinuD { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MIN_U, true, mem.backend); EmitOutcome::Straight }
         Instr::AmoMaxuD { rd, rs1, rs2 } => { emit_amo_call(e, pin, op_idx, fault_branches, pc, rd, rs1, rs2, crate::helpers::AMO_MAX_U, true, mem.backend); EmitOutcome::Straight }
 
-        // ----- M10.3 RV64F single-precision FP. All ops route through
+        // ----- RV64F single-precision FP. All ops route through
         // the `jit_fp_step` dispatcher (see helpers.rs). Memory ops
         // need a fault check; pure FP ops don't.
         Instr::Flw { rd, rs1, imm } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FLW, rd, rs1, 0, 0, imm, rs1, 0, true); EmitOutcome::Straight }
         Instr::Fsw { rs1, rs2, imm } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSW, 0, rs1, rs2, 0, imm, rs1, 0, true); EmitOutcome::Straight }
-        // M10.3b: native FP arithmetic. Each emits ~10 host
+        // native FP arithmetic. Each emits ~10 host
         // instructions inline (FPSR clear + load operands + arith op
         // + NaN-box wrap + store + FPSR → fcsr propagate).
         //
@@ -1733,14 +1730,14 @@ fn try_emit(
         Instr::FmulS { rd, rs1, rs2 } => { emit_fop_s(e, rd, rs1, rs2, FArithS::Mul); EmitOutcome::Straight }
         Instr::FdivS { rd, rs1, rs2 } => { emit_fop_s(e, rd, rs1, rs2, FArithS::Div); EmitOutcome::Straight }
         Instr::FsqrtS { rd, rs1 } => { emit_fsqrt_s(e, rd, rs1); EmitOutcome::Straight }
-        // M10.3c-revert: native FMIN/FMAX needs an inline NaN-box
+        // Native FMIN/FMAX needs an inline NaN-box
         // read check on each operand (the dispatch path does it via
         // `read_f32_bits`'s canonical-NaN substitution). Adding 6-8
         // inline ops per operand makes native FMIN slower than
         // dispatch — keep them dispatched.
         Instr::FminS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMIN_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
         Instr::FmaxS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMAX_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
-        // M10.3c-revert: single-precision sign-injection needs an
+        // Single-precision sign-injection needs an
         // inline NaN-box read check on both rs1 and rs2 (the spec
         // reads non-NaN-boxed values as canonical qNaN). Adding
         // that check makes native fsgnj.s slower than dispatch;
@@ -1764,7 +1761,7 @@ fn try_emit(
         Instr::FcvtSWu { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_S_WU, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
         Instr::FcvtSL { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_S_L, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
         Instr::FcvtSLu { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCVT_S_LU, rd, rs1, 0, 0, 0, rs1, 0, false); EmitOutcome::Straight }
-        // M10.3c: native FMV (pure bit-move, no FP semantics).
+        // native FMV (pure bit-move, no FP semantics).
         Instr::FmvXW { rd, rs1 } => { emit_fmv_x_w(e, pin, op_idx, rd, rs1); EmitOutcome::Straight }
         Instr::FmvWX { rd, rs1 } => { emit_fmv_w_x(e, pin, op_idx, rd, rs1); EmitOutcome::Straight }
         Instr::FeqS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FEQ_S, rd, rs1, rs2, 0, 0, 0, rd, false); EmitOutcome::Straight }
@@ -1772,10 +1769,10 @@ fn try_emit(
         Instr::FleS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FLE_S, rd, rs1, rs2, 0, 0, 0, rd, false); EmitOutcome::Straight }
         Instr::FclassS { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCLASS_S, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
 
-        // ----- M10.3 RV64D — wired now via the same dispatcher.
+        // ----- RV64D operations and fallback dispatch.
         Instr::Fld { rd, rs1, imm } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FLD, rd, rs1, 0, 0, imm, rs1, 0, true); EmitOutcome::Straight }
         Instr::Fsd { rs1, rs2, imm } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSD, 0, rs1, rs2, 0, imm, rs1, 0, true); EmitOutcome::Straight }
-        // M10.3b: native FP arithmetic (D form, no NaN-box wrap).
+        // native FP arithmetic (D form, no NaN-box wrap).
         // FMIN/FMAX stay on dispatch — same sNaN payload issue as F.
         Instr::FaddD { rd, rs1, rs2 } => { emit_fop_d(e, rd, rs1, rs2, FArithD::Add); EmitOutcome::Straight }
         Instr::FsubD { rd, rs1, rs2 } => { emit_fop_d(e, rd, rs1, rs2, FArithD::Sub); EmitOutcome::Straight }
@@ -1808,7 +1805,7 @@ fn try_emit(
         Instr::FleD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FLE_D, rd, rs1, rs2, 0, 0, 0, rd, false); EmitOutcome::Straight }
         Instr::FclassD { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FCLASS_D, rd, rs1, 0, 0, 0, 0, rd, false); EmitOutcome::Straight }
 
-        // ----- M10.5 CSR + privileged-system. Reg-form CSRs read
+        // ----- CSR + privileged-system. Reg-form CSRs read
         // rs1; all CSR ops write rd. MRET/SRET are terminators that
         // hand pc back to the runtime via STOP_NEXT_BLOCK.
         Instr::Csrrw { rd, rs1, csr } => { emit_csr_call(e, pin, mem, op_idx, pc, crate::helpers::COP_CSRRW, rd, rs1, csr, rs1); EmitOutcome::Straight }
@@ -1969,7 +1966,7 @@ fn emit_load_call(
 /// the unconditional `b` site jumping over the slow path.
 ///
 /// **ContigArena** emits one bounds-check + the load.
-/// **SparsePages** (M10.6b) emits a page-num check, a perm bit
+/// **SparsePages** emits a page-num check, a perm bit
 /// check, an optional page-boundary check, and the load.
 fn emit_inline_load(e: &mut Emit, mem: MemKind, kind: LoadKind) -> (Vec<usize>, Option<usize>) {
     let mut to_slow: Vec<usize> = Vec::new();
@@ -2292,7 +2289,7 @@ fn emit_jalr_ic(
     e.patch(to_slow_miss, 0x54000000 | (imm19 << 5) | (Cond::NE as u32));
 }
 
-/// Patch a placeholder `b.cond` at `site` to target `label`. M10.6b
+/// Patch a placeholder `b.cond` at `site` to target `label`.
 /// migrated the inline-load/store sites to [`patch_inline_to_slow`]
 /// (which handles multiple cond-codes per probe), but this one-shot
 /// helper is still used by other emit paths (branch terminators,
@@ -2403,7 +2400,7 @@ fn emit_cset(e: &mut Emit, rd: Reg, cond: Cond) {
     e.raw(0x9a800400 | (XZR.idx() << 16) | (inv << 12) | (XZR.idx() << 5) | rd.idx());
 }
 
-// ---- M10.1 emit helpers
+// ---- emit helpers
 //
 // All of these follow the same shape: pull the source operands via
 // `src_host`, resolve the destination via `dst_host`, emit the host
@@ -2637,7 +2634,7 @@ fn emit_div_or_rem_w(e: &mut Emit, pin: &Pinning, op_idx: usize, rd: u8, rs1: u8
     finish_dst(e, rd, dst, needs_store);
 }
 
-// ---- M10.2 atomic emit helpers (no inline fast path).
+// ---- atomic emit helpers (no inline fast path).
 //
 // Each atomic op is a helper call. The helper does the alignment
 // check, the load/store, reservation bookkeeping, and any fault
@@ -2744,13 +2741,13 @@ fn emit_amo_call(
     emit_store_xreg(e, pin, op_idx, rd, T_RD);
 }
 
-// ---- M10.3 FP dispatch emitter.
+// ---- FP dispatch emitter.
 //
 // All RV64F/D ops route through a single `jit_fp_step` helper that
 // re-builds an `Instr` from `(op_id, regs, imm)` and executes via
 // the interp. This gives correctness for the entire FP surface in
 // one helper at the cost of a per-op helper call. Native FP
-// emission is M10.3b's job.
+// Native emission is handled by the backend.
 //
 // The helper reads/writes `cpu.xregs` directly through the cpu
 // pointer, so any x-reg the FP op touches must be flushed (read
@@ -2803,7 +2800,7 @@ fn emit_fp_call(
     }
 }
 
-// ---- M10.5 CSR + privileged-system emit helpers.
+// ---- CSR + privileged-system emit helpers.
 
 /// Emit a CSR op via the `jit_csr_step` dispatcher. Mirrors
 /// `emit_fp_call` but uses the CSR helper and threads `csr` as a
@@ -2846,7 +2843,7 @@ fn emit_csr_call(
     }
 }
 
-// ---- M10.3b native FP emission.
+// ---- native FP emission.
 //
 // AArch64 has IEEE 754 scalar FP that bit-matches RV64F/D for the
 // arithmetic family. We emit `FADD`/`FSUB`/`FMUL`/`FDIV`/`FSQRT`/
@@ -2863,11 +2860,9 @@ fn emit_csr_call(
 //   `orr x_t, w_t, t_tmp`
 //   `str x_t, [cpu, freg_off(rd)]`
 //
-// **NaN-box check on read**: M10.3b's first cut **skips** the
-// upper-32-bits-all-ones validation. Compilers produce NaN-boxed
-// code; the missing check trips only on hand-crafted edge cases
-// in `rv64uf` (caught by the differential runner). If the diff
-// flags it, the inline check lands as M10.3c.
+// **NaN-box check on read**: native arithmetic skips validation of the
+// upper 32 bits. Inputs that are not correctly NaN-boxed are a known
+// limitation of this path.
 //
 // **Rounding mode**: native emission uses AArch64's FPCR default
 // (RNE — round-to-nearest, ties to even). RV64F's frm = RNE is
@@ -2971,7 +2966,7 @@ fn fcsr_off() -> u32 {
     core::mem::offset_of!(Cpu64, fcsr) as u32
 }
 
-// ---- M10.3c: native FMV (bit-move), sign-injection, FMIN/FMAX.
+// ---- native FMV (bit-move), sign-injection, FMIN/FMAX.
 
 /// `Fmv.X.W rd, rs1`: rd = sign-extended low 32 bits of f-reg[rs1].
 /// RV64F semantics: bit copy with no NaN-box check.
@@ -3039,7 +3034,7 @@ fn emit_fsgnj_d(e: &mut Emit, rd: u8, rs1: u8, rs2: u8, op: SgnjOp) {
     e.str64(T_TMP, CPU_BASE, freg_off(rd));
 }
 
-// M10.3c first cut: FMIN/FMAX explored native emission with
+// first cut: FMIN/FMAX explored native emission with
 // `fcmp`+`fcsel` canonical-NaN substitution, but the missing
 // inline NaN-box read check made tests with non-NaN-boxed inputs
 // diverge from the spec's "read as canonical qNaN" rule. The
@@ -3271,7 +3266,7 @@ fn emit_branch(
 // (CSEL the resulting cpu.pc between taken/nottaken). Block linking
 // replaced that with two separate exits, so CSEL is no longer needed.
 
-// ---- M8.3 IR backend
+// ---- IR backend
 //
 // `compile_ir` is the second of two codegen entry points (the first
 // being `compile_normal`/`compile_self_loop`). Both share the
@@ -3279,8 +3274,8 @@ fn emit_branch(
 // they decide what each host slot holds. `compile_normal` allocates
 // host slots per *guest reg*; `compile_ir` allocates per *SSA value*.
 //
-// Currently `compile_ir` only handles the M8.3 ALU subset (no memory
-// ops, no JALR). Coverage expands in follow-up sub-steps; for now
+// `compile_ir` handles the supported IR operations. Unsupported shapes
+// fall back to the direct emitter;
 // `compile_normal` opportunistically routes ALU-only blocks through
 // here and falls back to its direct emitter for everything else.
 
@@ -3482,7 +3477,7 @@ fn emit_ir_op(
             let _ = host;
         }
 
-        // ---- M10.7 ALU completion: shifts, W-form, M-extension.
+        // ---- ALU completion: shifts, W-form, M-extension.
         IrOp::Sll(a, b) => e.lslv64(host, vh[a.idx()], vh[b.idx()]),
         IrOp::Srl(a, b) => e.lsrv64(host, vh[a.idx()], vh[b.idx()]),
         IrOp::Sra(a, b) => e.asrv64(host, vh[a.idx()], vh[b.idx()]),
@@ -4045,7 +4040,7 @@ mod tests {
         assert_eq!(cpu.x(5), 2);
     }
 
-    /// M10.1 ALU completion — shifts (imm + reg) round-trip the
+    /// ALU completion — shifts (imm + reg) round-trip the
     /// expected results through the JIT.
     #[test]
     fn jit_shifts_imm_and_reg() {
@@ -4068,7 +4063,7 @@ mod tests {
         assert_eq!(cpu.x(5), 8);
     }
 
-    /// M10.1 — Mul, Mulh family, signed/unsigned semantics.
+    /// Mul, Mulh family, signed/unsigned semantics.
     #[test]
     fn jit_mul_family() {
         let prog = [
@@ -4087,7 +4082,7 @@ mod tests {
         assert_eq!(cpu.x(3), 1);
     }
 
-    /// M10.1 — Div/Rem with the RV64 edge cases (div-by-zero
+    /// Div/Rem with the RV64 edge cases (div-by-zero
     /// returns -1; rem-by-zero returns the dividend; INT_MIN/-1 →
     /// INT_MIN; INT_MIN%-1 → 0).
     #[test]
@@ -4111,7 +4106,7 @@ mod tests {
         assert_eq!(cpu.x(6), 10);
     }
 
-    /// M10.1 — W-form ALU sign-extends to 64 bits.
+    /// W-form ALU sign-extends to 64 bits.
     #[test]
     fn jit_w_form_sign_extends() {
         let prog = [
@@ -4128,7 +4123,7 @@ mod tests {
         assert_eq!(cpu.x(1), 0xFFFF_FFFF_FFFF_CFFE);
     }
 
-    /// M10.2 — AMO round-trip: load 0x42 at addr, AMO_ADD it with
+    /// AMO round-trip: load 0x42 at addr, AMO_ADD it with
     /// rs2=7, verify old value in rd and 0x49 in memory.
     #[test]
     fn jit_amo_add_w() {
@@ -4173,7 +4168,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes(le), 0x49);
     }
 
-    /// M10.3 — Flw + FaddS + Fsw round-trip through the JIT.
+    /// Flw + FaddS + Fsw round-trip through the JIT.
     /// Verifies the dispatch path end-to-end on both memory ops
     /// and pure FP arith.
     #[test]
@@ -4218,7 +4213,7 @@ mod tests {
         assert_eq!(result, 3.75);
     }
 
-    /// M10.5 — CSR read / write round-trip via the JIT.
+    /// CSR read / write round-trip via the JIT.
     /// `csrrwi` writes an immediate, then `csrrs x0` reads back the
     /// stored value into a regular x-reg through the CSR helper.
     #[test]

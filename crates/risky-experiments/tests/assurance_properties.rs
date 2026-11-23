@@ -1,11 +1,7 @@
-//! M22 — assurance property tests for the M18–M21 additions.
+//! Property tests for standalone scheduling, signal, and capability models.
 //!
-//! Randomized checks of the load-bearing invariants of the new
-//! scheduler / signal / net-scope logic. These are the *sampled* form
-//! of the M22 plan's Kani/TLA+ proofs: a Kani harness would discharge
-//! them exhaustively over bounded inputs; here we hammer a large random
-//! sample so a regression is caught today, with no proof-tool
-//! dependency.
+//! These sampled checks supplement the small Kani harnesses and finite TLA+
+//! models. They do not establish end-to-end runtime correctness.
 
 use risky_experiments::sched::{Action, Outcome, Scheduler};
 use risky_experiments::signals::{Disposition, NoDelivery, SigSet, SignalState, sig};

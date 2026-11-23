@@ -1,4 +1,4 @@
-//! Print the M27 static hybrid-AOT coverage of an RV64 ELF.
+//! Print the static hybrid-AOT coverage of an RV64 ELF.
 
 #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {

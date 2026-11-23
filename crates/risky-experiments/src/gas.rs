@@ -1,23 +1,8 @@
-//! M23 — gas metering: consensus-grade, weighted, fuel-exact.
+//! Standalone models of weighted gas accounting and deterministic configuration.
 //!
-//! The M23 probe (`tests/gas_probe.rs`) established that instruction
-//! *counting* is already engine-identical, but *enforcement* is lazy
-//! (the abort point depends on the engine and JIT cache warmth). This
-//! module closes the three gaps the roadmap named:
-//!
-//! 1. **Weighted cost** — a [`CostModel`] prices op classes differently
-//!    (a `div`/`load` costs more than an `add`), tracked as [`GasMeter`]
-//!    gas alongside the raw instruction count.
-//! 2. **Fuel-exact enforcement** — [`GasMeter::charge`] is a *pre*-charge:
-//!    a block runs only if its whole cost fits the remaining budget, so
-//!    the abort lands at the **same block boundary in every engine**,
-//!    independent of cache warmth. The cost of a block is a pure
-//!    function of its instructions + model ([`block_cost`]), computed
-//!    identically whether the block is interpreted or JIT-compiled — so
-//!    gas is engine-independent *by construction*.
-//! 3. **Determinism** — [`ConsensusConfig`] pins the nondeterminism
-//!    sources (host clock denied, RNG forced deterministic, block size
-//!    capped, FP path bit-exact) so two hosts agree bit-for-bit.
+//! These types are research utilities, not the runtime's execution budget.
+//! The runtime's instruction limits use engine checkpoints and can overshoot in
+//! accelerated execution. Tests here establish properties of this model only.
 
 use risky_core::decode::Instr;
 
@@ -146,7 +131,7 @@ impl GasMeter {
     /// runs. If it doesn't fit, the meter is unchanged and the block
     /// must NOT execute — so the abort point is exactly this block
     /// boundary, identical in every engine and independent of cache
-    /// warmth (the M23 fix for the probe's cold/warm divergence).
+    /// warmth (the fix for the probe's cold/warm divergence).
     pub fn charge(&mut self, cost: u64) -> Result<(), OutOfGas> {
         if self.limit != 0 && self.used + cost > self.limit {
             return Err(OutOfGas {
@@ -287,7 +272,7 @@ fn is_fp(instr: &Instr) -> bool {
     )
 }
 
-/// M23 consensus configuration: pins every nondeterminism source so two
+/// consensus configuration: pins every nondeterminism source so two
 /// hosts running the same guest agree bit-for-bit. Constructing one that
 /// leaves a nondeterministic source open is refused.
 #[derive(Clone, Debug)]

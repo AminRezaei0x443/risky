@@ -1,8 +1,8 @@
 [build]
 target = "riscv64imac-unknown-none-elf"
 
-# Strip M (mul/div) and A (atomic). C (compressed) is now supported by
-# risky as of M1 so we leave it enabled — Rust/LLVM ignore -C anyway since
+# Strip M (mul/div) and A (atomic). C (compressed) is supported by
+# Risky, so we leave it enabled — Rust/LLVM ignore -C anyway since
 # C is baked into the lp64 ABI.
 [target.riscv64imac-unknown-none-elf]
 rustflags = [

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M25.1 — cross-build a static RV64 CPython (glibc) that risky can run.
+# cross-build a static RV64 CPython (glibc) that risky can run.
 # Minimal: core interpreter + builtin modules; every external-dep C
 # extension is disabled via Modules/Setup.local so no host libs are needed.
 set -euo pipefail

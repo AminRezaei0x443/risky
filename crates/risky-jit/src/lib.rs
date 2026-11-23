@@ -1,10 +1,8 @@
-//! risky-jit: baseline single-pass JIT.
+//! Native baseline compilation for x86_64 and AArch64 hosts.
 //!
-//! M5 shipped the AArch64 backend first. M11 brings up the x86_64
-//! backend so Linux servers can run the JIT natively.
-//!
-//! Public surface is intentionally tiny in M5 — see [`ExecMem`] for the
-//! W^X executable-memory primitive everything else is built on.
+//! Guest basic blocks are lowered to native code and dispatched through a checked
+//! runtime boundary. [`ExecMem`] manages executable memory. The optional
+//! `cranelift` feature provides experimental optimizing compilation.
 
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64;

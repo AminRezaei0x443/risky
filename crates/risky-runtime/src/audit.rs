@@ -1,10 +1,7 @@
-//! M16: a ready-made syscall-audit [`Tracer`].
+//! Syscall discovery and reporting through [`Tracer`].
 //!
-//! Attach a [`SyscallAudit`] to a `Runtime` and run a plugin to discover
-//! exactly which syscalls it reaches (and which capability checks fired).
-//! This is the "run M15 plugins under `tracer=audit-syscalls` to produce a
-//! list of every syscall they touch" tool from the roadmap — useful on its own
-//! for sizing the `LinuxLike` surface a plugin needs.
+//! [`SyscallAudit`] records syscall numbers and arguments for inspection after
+//! execution. Recording is observational and does not grant permissions.
 
 use crate::caps::{CapCheck, CapDecision};
 use crate::tracer::Tracer;

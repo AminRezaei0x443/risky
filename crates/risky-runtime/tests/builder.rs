@@ -1,4 +1,4 @@
-//! M12.8 — `Runtime::builder()` fluent construction.
+//! `Runtime::builder()` fluent construction.
 
 use std::path::PathBuf;
 use std::sync::Arc;

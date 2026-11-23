@@ -139,7 +139,7 @@ impl TraceEngine {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(65_536);
-        // 0 recreates M24.5's permanent-install behavior for comparison.
+        // 0 keeps compiled regions installed permanently.
         let deopt_after = std::env::var("RISKY_TRACE_DEOPT_AFTER")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -315,7 +315,7 @@ impl TraceEngine {
         }
         if self.region_enabled {
             if self.sample_count(pc) < self.region_sample_threshold {
-                // Run the baseline JIT so M26.3 can sample hot linked
+                // Run the baseline JIT so the recorder can sample hot linked
                 // edges. Region formation is driven by those samples,
                 // not by a callback/counter at every block entry.
                 return None;
@@ -328,7 +328,7 @@ impl TraceEngine {
             } else {
                 // Warm candidates with one precise interpreter step. Falling
                 // through to the baseline JIT here can execute an entire
-                // 4,096-linked-block chain after M26.1's inline JALR cache,
+                // 4,096-linked-block chain with the inline JALR cache,
                 // skipping both the requested hotness threshold and an exact
                 // instruction-fuel boundary.
                 return Some(risky_jit::STOP_UNSUPPORTED);

@@ -1,4 +1,4 @@
-//! M13.2 — Mediator trait + first capability gate (`host_alloc`
+//! Mediator trait + first capability gate (`host_alloc`
 //! checked against `Cap::Mem`).
 
 use std::path::PathBuf;
@@ -90,7 +90,7 @@ fn typed_call_with_buffer_allowed_with_cap_mem() {
 
 #[test]
 fn default_is_deny_but_permissive_legacy_opts_back_in() {
-    // M13.6: the default is now Caps::empty() (secure by default), so
+    // the default is now Caps::empty() (secure by default), so
     // host_alloc is DENIED unless a cap is granted...
     let Some(module) = load_callable() else { return };
     let mut deny_rt = Runtime::builder().build(&module).unwrap(); // default = empty
@@ -99,7 +99,7 @@ fn default_is_deny_but_permissive_legacy_opts_back_in() {
         "default config must default-deny host_alloc"
     );
 
-    // ...and pre-M13 callers opt back in with permissive_legacy().
+    //...and existing callers opt back in with permissive_legacy().
     let mut allow_rt = Runtime::builder()
         .caps(Caps::permissive_legacy())
         .build(&module)
@@ -126,7 +126,7 @@ fn cap_mediator_decides_directly() {
     assert!(matches!(allow.check(CapCheck::MemAlloc { len: 32 }), CapDecision::Allow));
 }
 
-/// M13.5: boundary-crossing syscalls are gated by capability kind. The
+/// boundary-crossing syscalls are gated by capability kind. The
 /// mediator denies them when the kind isn't granted (the guest sees -EPERM),
 /// allows them when it is, and never gates non-boundary syscalls.
 #[test]

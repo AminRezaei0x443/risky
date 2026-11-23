@@ -1,43 +1,29 @@
-//! Capability vocabulary and enforcement for the M13 sandbox.
+//! Capability declarations, admission checks, and runtime mediation.
 //!
-//! The pieces, in the order they landed:
+//! [`Caps`] defaults to no grants. [`Manifest`] describes guest requirements;
+//! validation checks that grants cover the declared kinds and scopes.
+//! [`Mediator`] handles allocation and syscall authorization, while the runtime
+//! adds path checks for `openat` and reports decisions through tracer hooks.
 //!
-//! - **Vocabulary** ([`Cap`], [`Caps`], M13.1): declares what a plugin
-//!   is allowed to do, via [`Caps`] + `RuntimeBuilder::caps`.
-//! - **Mediation** ([`Mediator`], [`CapMediator`], M13.2): every
-//!   boundary-crossing operation is checked against the granted set.
-//! - **Auditing** (M13.3): each check fires
-//!   `Tracer::on_cap_check(op, decision)` for a complete audit trail.
-//! - **Manifest validation** ([`Manifest`], M13.4 + M13.8): plugins
-//!   declare required caps; instantiate fails fast on a grant set that
-//!   doesn't cover them — kind *and* scope (see
-//!   [`Manifest::validate`]).
-//! - **Syscall gating** (M13.5): boundary-crossing syscalls map to cap
-//!   kinds via [`syscall_required_cap`]; a deny surfaces as `-EPERM`.
-//! - **Path scoping** (M13.7): `openat` checks the guest-supplied path
-//!   against the granted [`PathPattern`]s.
-//!
-//! # Default-deny
-//!
-//! Since M13.6 the [`RuntimeConfig`](crate::RuntimeConfig) default is
-//! [`Caps::empty`] — secure by default. Pre-M13 callers opt into
-//! [`Caps::permissive_legacy`] explicitly; new code grants only what
-//! the plugin needs.
+//! The default mediator authorizes most operations by capability kind. Backend
+//! implementations remain responsible for resource-specific enforcement; declared
+//! ranges, operation sets, clock precision, and randomness sources are not a
+//! universal implementation of those policies. Custom operations need explicit
+//! host-side validation.
 
 use std::ops::Range;
 use std::time::Duration;
 
-/// One declarative capability the embedder grants to a plugin.
+/// A capability declared by the guest or granted by the host.
 ///
-/// Variants mirror the roadmap M13 deliverables. Not all inner types
-/// are final — M13.2 may refine `PathPattern` and `NetTarget` once
-/// gating implementations land.
+/// Admission checks validate declared scopes; execution-time enforcement depends
+/// on the mediator and host adapter. See the module-level enforcement notes.
 #[derive(Clone, Debug)]
 pub enum Cap {
-    /// Guest may read / write within the given address ranges. The
-    /// arena itself is bounded by `mem_size`; this further restricts
-    /// what guest code can touch via the typed-call buffer ABI or
-    /// direct memory ops.
+    /// Declared guest memory ranges, used during manifest validation.
+    /// The default mediator checks for this capability before host allocation;
+    /// actual accesses are bounded by the memory backend and its permissions.
+    /// The mediator does not enforce these ranges on individual accesses.
     Mem {
         /// Guest address range readable by the plugin.
         read: Range<u64>,
@@ -96,7 +82,7 @@ pub enum PathPattern {
     /// matches every path — used by [`Caps::permissive_legacy`].
     Prefix(String),
     /// Shell-style glob (e.g. `/var/log/*.log`). Glob matching is
-    /// implemented by the M13.2 mediator.
+    /// implemented by the mediator.
     Glob(String),
 }
 
@@ -108,7 +94,7 @@ impl PathPattern {
         PathPattern::Prefix(String::new())
     }
 
-    /// M13.7: does this pattern match `path`? `Exact` is string equality,
+    /// Does this pattern match `path`? `Exact` is string equality,
     /// `Prefix` is `starts_with` (so `Prefix("")` matches everything), and
     /// `Glob` supports `*` (any run, non-`/`-crossing is *not* enforced) and
     /// `?` (any single char).
@@ -121,7 +107,7 @@ impl PathPattern {
         }
     }
 
-    /// M13.8: does this pattern (a *grant*) cover every path that
+    /// Does this pattern (a *grant*) cover every path that
     /// `required` (a manifest requirement) can match?
     ///
     /// Conservative — returns `false` whenever coverage can't be proven
@@ -208,7 +194,7 @@ impl FileOps {
     /// Full filesystem access: read + write + stat.
     pub const ALL: Self = Self { read: true, write: true, stat: true };
 
-    /// M13.8: does this op set (a grant) include every op that
+    /// Does this op set (a grant) include every op that
     /// `required` asks for?
     #[must_use]
     pub const fn covers(self, required: Self) -> bool {
@@ -248,26 +234,25 @@ pub enum RngSource {
 
 /// Set of capabilities granted to a plugin at instantiation.
 ///
-/// Construct via [`Caps::empty`] (default-deny — the M13.2 endpoint)
-/// or [`Caps::permissive_legacy`] (open — the M13.1 default for
-/// migration). Add individual grants with [`Caps::grant`].
+/// Construct via [`Caps::empty`] for default-deny behavior. Add individual
+/// grants with [`Caps::grant`]. [`Caps::permissive_legacy`] explicitly grants
+/// broad access for trusted workloads.
 #[derive(Clone, Debug, Default)]
 pub struct Caps {
     granted: Vec<Cap>,
 }
 
 impl Caps {
-    /// No capabilities granted. Reserved as the future default-deny
-    /// baseline once M13.2 lands enforcement.
+    /// Construct a capability set with no grants. This is the default.
     #[must_use]
     pub fn empty() -> Self {
         Self::default()
     }
 
-    /// Migration helper: grant every capability with a permissive
-    /// pattern. Existing pre-M13 callers get this implicitly via
-    /// [`RuntimeConfig::default`](crate::RuntimeConfig). New code
-    /// should grant only what's needed.
+    /// Grant permissive capabilities for trusted workloads.
+    ///
+    /// This is an explicit opt-in convenience; default configurations use
+    /// [`Caps::empty`]. Prefer individual grants for untrusted guests.
     #[must_use]
     pub fn permissive_legacy() -> Self {
         Self {
@@ -296,7 +281,7 @@ impl Caps {
         self.granted.iter()
     }
 
-    /// M13.7: is `path` within the scope of some granted [`Cap::File`]? True
+    /// Is `path` within the scope of some granted [`Cap::File`]? True
     /// iff at least one `Cap::File` carries a [`PathPattern`] matching `path`.
     /// (`permissive_legacy` grants `PathPattern::any()`, so it matches all.)
     #[must_use]
@@ -307,7 +292,7 @@ impl Caps {
         })
     }
 
-    /// M21: is dialing `host:port` within the scope of some granted
+    /// Is dialing `host:port` within the scope of some granted
     /// [`Cap::Net`]? `NetTarget::Any` matches everything; `Host` matches
     /// by exact name + port; `Cidr` is matched literally by string (no
     /// CIDR math here — conservative, real subnet checks are the
@@ -326,7 +311,7 @@ impl Caps {
         })
     }
 
-    /// M21: is binding/listening on `port` within some granted
+    /// Is binding/listening on `port` within some granted
     /// [`Cap::Net`]?
     #[must_use]
     pub fn allows_listen(&self, port: u16) -> bool {
@@ -349,13 +334,9 @@ impl Caps {
     }
 }
 
-/// A capability check the host performs before crossing the trust
-/// boundary. Each variant names the action and supplies the context
-/// the mediator needs to decide.
+/// An allocation or syscall authorization request presented to the mediator.
 ///
-/// **M13.2:** only `MemAlloc` is wired today (gates
-/// [`Runtime::host_alloc`](crate::Runtime::host_alloc)). Future
-/// M13.x adds variants per syscall as they're implemented.
+/// The runtime additionally checks guest paths for `openat`.
 #[derive(Debug, Clone, Copy)]
 pub enum CapCheck {
     /// Host wants to carve `len` bytes from the guest mmap region
@@ -364,12 +345,12 @@ pub enum CapCheck {
         /// Requested allocation length in bytes.
         len: u64,
     },
-    /// The guest issued a boundary-crossing syscall (M13.5). `nr` is the
+    /// The guest issued a boundary-crossing syscall. `nr` is the
     /// syscall number; `args` are `a0..a5`. Gated on the capability kind the
     /// syscall maps to (see [`syscall_required_cap`]) — `openat`→`File`,
     /// `connect`→`Net`, etc. Non-boundary syscalls (`write`/`exit`/`brk`/…)
     /// are always allowed. Argument-scoped checks (which path, which host)
-    /// are M13.7; M13.5 gates by kind.
+    /// belong to the host adapter; this check gates by capability kind.
     Syscall {
         /// RV64 Linux syscall number (`a7`).
         nr: u64,
@@ -405,7 +386,7 @@ pub enum CapDecision {
     /// returning `-EPERM` from a syscall, or an alloc error from
     /// `host_alloc`).
     Deny(DenyReason),
-    /// M12.11: action denied **and the run must abort**. A syscall gate
+    /// action denied **and the run must abort**. A syscall gate
     /// returning `Halt` ends the run with
     /// [`RunOutcome::Halted`](crate::RunOutcome::Halted) instead of
     /// letting the guest continue past an `-EPERM`. Enable for the
@@ -447,15 +428,11 @@ impl std::fmt::Display for DenyReason {
     }
 }
 
-/// Decides whether an operation is permitted, given the granted
-/// [`Caps`]. The default impl is [`CapMediator`], which interprets
-/// the granted Caps directly. Embedders that need richer policy
-/// (custom audit, decision logging, per-syscall denials) can ship
-/// their own `Mediator`.
+/// Decide whether a host allocation or guest syscall may proceed.
 ///
-/// **M13.2:** the mediator is currently consulted only by
-/// `Runtime::host_alloc`. Future M13.x will route syscall gating
-/// through it.
+/// The runtime invokes this boundary before dispatch and exposes the decision
+/// to tracing. A custom mediator can inspect syscall arguments and apply
+/// additional policy.
 pub trait Mediator: Send + Sync {
     /// Return whether `op` is permitted, given the policy this
     /// mediator encodes.
@@ -465,7 +442,7 @@ pub trait Mediator: Send + Sync {
 /// Default [`Mediator`] — interprets a [`Caps`] set directly.
 ///
 /// `MemAlloc` is allowed iff at least one [`Cap::Mem`] grant exists.
-/// (M13.2 simplification: doesn't yet verify the returned address
+/// (The mediator does not verify that the returned address
 /// falls inside the granted range — `mmap` chooses the address, so
 /// the check would have to be post-hoc.)
 #[derive(Debug, Clone)]
@@ -521,7 +498,7 @@ impl Mediator for CapMediator {
 /// `Cap::File`, instantiation fails fast with a clear error instead
 /// of the guest hitting a denial mid-execution.
 ///
-/// Since M13.8 validation checks kind **and scope**: a required
+/// Validation checks kind **and scope**: a required
 /// `Cap::File` for `/tmp/safe/` is only satisfied by a grant whose
 /// path patterns cover that prefix (see [`Manifest::validate`] for
 /// the per-kind rules).
@@ -538,8 +515,7 @@ impl Mediator for CapMediator {
 ///     });
 /// ```
 ///
-/// Sidecar TOML loading and ELF-embedded manifests are tracked as
-/// M13.x follow-ups — they're sugar over this core API.
+/// Manifests are constructed programmatically using this API.
 #[derive(Clone, Debug, Default)]
 pub struct Manifest {
     required: Caps,
@@ -574,7 +550,7 @@ impl Manifest {
     }
 
     /// Verify the granted [`Caps`] satisfy every requirement, by kind
-    /// **and scope** (M13.8).
+    /// **and scope**.
     ///
     /// A requirement with no same-kind grant fails with
     /// [`ManifestError::Unsatisfied`]. A requirement whose scope is not
@@ -615,7 +591,7 @@ impl Manifest {
     }
 }
 
-/// M13.8: is `req`'s scope covered by the same-kind grants? `Err`
+/// Is `req`'s scope covered by the same-kind grants? `Err`
 /// carries a human-readable description of the first uncovered piece.
 fn requirement_covered(req: &Cap, grants: &[&Cap]) -> Result<(), String> {
     match req {
@@ -748,7 +724,7 @@ pub enum ManifestError {
         cap_kind: &'static str,
     },
     /// The capability kind was granted, but the required scope is not
-    /// covered by the grants (M13.8) — e.g. a required path prefix
+    /// covered by the grants — e.g. a required path prefix
     /// outside every granted pattern, or a memory range wider than
     /// granted.
     OutOfScope {
@@ -788,9 +764,9 @@ fn cap_kind_name(c: &Cap) -> &'static str {
 }
 
 // ---------------------------------------------------------------------
-// M22 — Kani bounded proofs of the decidable capability logic.
+// Kani bounded proofs of the decidable capability logic.
 //
-// Run: `cargo kani --harness <name>` (see docs/bench/m22-assurance-audit.md).
+// Run: `cargo kani -p risky-runtime --harness <name>`.
 // These discharge, exhaustively over bounded inputs, the soundness
 // properties that `tests/cap_properties.rs` samples.
 // ---------------------------------------------------------------------

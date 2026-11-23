@@ -84,7 +84,7 @@ fn read_message<R: BufRead>(r: &mut R) -> Option<(String, bool)> {
 fn load_tool(path: &str) -> Result<ToolEntry, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     // Accept any valid signature here; a real deployment passes a trusted
-    // signer set (and intersects the manifest with host policy, M30).
+    // signer set and intersects the manifest with host policy.
     let verified = SignedCapsule::from_bytes(&bytes)
         .map_err(|e| e.to_string())?
         .verify(&[])

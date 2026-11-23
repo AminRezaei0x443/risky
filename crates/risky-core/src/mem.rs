@@ -1,8 +1,8 @@
-//! Guest memory contract.
+//! Guest memory and loader contracts.
 //!
-//! M0 is intentionally narrow: typed integer reads/writes and instruction
-//! fetch. The full trait (slices, map/unmap/protect, snapshot) lands with
-//! the syscall layer and sparse-pages backend.
+//! [`GuestMemory`] provides checked data accesses and instruction fetches.
+//! [`LoaderMemory`] adds mapping and initialization operations used when loading
+//! an executable. Implementations report access failures through [`MemFault`].
 
 /// Permission bits.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

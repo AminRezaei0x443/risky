@@ -50,19 +50,12 @@ zig cc -target riscv64-linux-musl \
        -o musl_hello main.c
 ```
 
-`-mcpu=generic_rv64+m+a+c-d-f` enables IMAC and disables D/F — risky M1
-has no F+D support yet, so the soft-float musl ABI is required.
+The target flags above select the integer/atomic/compressed instruction subset
+and a soft-float ABI. The runtime also implements floating-point instructions;
+this fixture deliberately exercises a smaller guest configuration.
 
-## Why naked asm?
+## Assembly fixtures
 
-risky M0 supports only RV64I. Rust's `riscv64imac-unknown-none-elf`
-target bakes the `C` (compressed) extension into the lp64 ABI string, and
-`-C target-feature=-c` does not reliably strip it from compiler-generated
-code (LLVM still emits compressed encodings for many sequences). The
-clean stable-Rust workaround is to write each fixture's body inside a
-`#[unsafe(naked)]` function with `naked_asm!`. `.option norvc` plus
-`.option arch, -c` forces the assembler to reject compressed encoding,
-guaranteeing a pure RV64I binary.
-
-When risky gains the `C` extension (M1), fixtures can switch to ordinary
-Rust source.
+Some fixtures use naked assembly and disable compressed encoding to make the
+instruction sequence predictable. This keeps decoder, stack-layout, and syscall
+tests independent of compiler-generated startup code.

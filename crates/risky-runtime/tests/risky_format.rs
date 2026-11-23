@@ -1,4 +1,4 @@
-//! M14: the pre-laid-out `.risky` format — `to_risky` / `from_risky`.
+//! The pre-laid-out `.risky` format — `to_risky` / `from_risky`.
 
 use risky_runtime::{Caps, Module, ModuleConfig, RunOutcome, Runtime, RuntimeConfig};
 use std::path::PathBuf;

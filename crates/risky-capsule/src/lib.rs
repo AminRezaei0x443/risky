@@ -1,4 +1,4 @@
-//! M29 — the signed capsule: a versioned capability grammar + a signed
+//! The signed capsule: a versioned capability grammar + a signed
 //! container for a guest payload.
 //!
 //! A **capsule** is the unit of trust in the tool-runtime product: one signed
@@ -7,7 +7,7 @@
 //!
 //! ## Trust boundary (inert until verified)
 //!
-//! Loading is two-stage, mirroring the M27 AOT discipline: [`SignedCapsule`]
+//! Loading is two-stage, mirroring the AOT discipline: [`SignedCapsule`]
 //! is only decoded bytes — its payload stays inert. Calling
 //! [`SignedCapsule::verify`] checks, in order, the grammar version, the payload
 //! hash, the signer trust set, and the ed25519 signature over the canonical
@@ -597,7 +597,7 @@ mod tests {
 
     #[test]
     fn from_bytes_never_panics_on_garbage() {
-        // M35.3 hardening: the container parser is adversarial-input surface.
+        // hardening: the container parser is adversarial-input surface.
         // It must reject, never panic, on arbitrary bytes.
         for n in 0..512usize {
             let mut bytes: Vec<u8> = CAPSULE_MAGIC.to_vec();

@@ -545,7 +545,7 @@ fn execute<M: GuestMemory>(
             cpu.set_x(rd, old);
         }
 
-        // ---- Privileged: M1 stubs. MRET/SRET jump to mepc/sepc; WFI is a
+        // ---- Privileged: stubs. MRET/SRET jump to mepc/sepc; WFI is a
         // no-op (we're single-hart, nothing to wait for).
         Instr::Mret => {
             let mepc = cpu.read_csr(0x341);
@@ -557,7 +557,7 @@ fn execute<M: GuestMemory>(
         }
         Instr::Wfi => {} // no-op
 
-        // ---- M2 macro-op fusions (length = 8 → next_pc skips the pair)
+        // ---- macro-op fusions (length = 8 → next_pc skips the pair)
         Instr::FusedAuipcAddi { rd, imm } => {
             cpu.set_x(rd, pc.wrapping_add(imm as u64));
         }

@@ -10,15 +10,15 @@ __pycache__/
 
 # local secrets
 .env
-# cargo-fuzz artifacts (M22)
+# cargo-fuzz artifacts
 fuzz/target/
 fuzz/corpus/
 fuzz/artifacts/
 fuzz/coverage/
-# built guest fixtures (M25.1) — large, reproduce with build.sh
+# built guest fixtures — large, reproduce with build.sh
 elfs/cpython/python-rv64
 tools/tla2tools.jar
-elfs/cpython/.src/
+elfs/cpython/.src
 lab/cranelift-aot/target/
 lab/cranelift-aot/kernels/*.elf
 lab/cranelift-aot/docs-data.txt
@@ -27,10 +27,14 @@ target-clif/
 target-plain/
 target-verify-plain/
 target-verify-clif/
-target-m26bench/
-target-m26region/
+target-bench/
+target-region/
 lab/cranelift-aot/workloads/*.elf
 lab/cranelift-aot/workloads-data.txt
 lab/cranelift-aot/target-runtime-clif/
-target-m26/
-lab/cranelift-aot/target-m26/
+target-aot/
+lab/cranelift-aot/target-aot/
+
+# Generated model-checker output
+tools/tla/states/
+tools/tla/*_TTrace_*

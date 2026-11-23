@@ -1,10 +1,10 @@
-//! M32 — credential & resource broker (handles, not secrets).
+//! Credential & resource broker (handles, not secrets).
 //!
 //! The host owns secrets and the network; the guest gets **unforgeable
 //! handles**. A [`SecretHandle`] is an opaque `u64` — it carries no secret
 //! bytes, so the raw token never enters the guest address space. The
 //! [`Broker`] authorizes each egress request against the capsule's *effective*
-//! `Net` caps (M30) and injects the credential host-side, closing the
+//! `Net` caps and injects the credential host-side, closing the
 //! "valid token, wrong endpoint" gap that pure sandboxing leaves open.
 
 use crate::NetSpec;

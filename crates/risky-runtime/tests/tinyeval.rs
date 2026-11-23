@@ -1,4 +1,4 @@
-//! M15: drive the tiny expression-language guest end-to-end through the
+//! Drive the tiny expression-language guest end-to-end through the
 //! embedding stack — host stages an expression string, the guest interpreter
 //! parses + evaluates it, the result comes back.
 

@@ -68,11 +68,6 @@ pub trait SyscallHandler {
     /// (like a Linux adapter) knows the region bounds. Default is a no-op
     /// for handlers that don't manage guest memory.
     ///
-    /// **M25.1 fix:** previously only `Runtime::instantiate` (the
-    /// LinuxLike-default path) configured this; `instantiate_with` (a
-    /// custom handler, e.g. `LinuxLike::with_vfs`) left `mmap_top = 0`,
-    /// so guest `mmap` returned `-4096`. Routing through the trait fixes
-    /// every construction path.
     fn configure_layout(
         &mut self,
         _brk_base: u64,

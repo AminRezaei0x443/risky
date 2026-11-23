@@ -1,4 +1,4 @@
-//! M8 profiling spike: dump per-block stats for hot benches after a
+//! Profiling spike: dump per-block stats for hot benches after a
 //! JIT run, so we can see where time goes before committing to the
 //! optimizing-tier work.
 //!

@@ -1,4 +1,4 @@
-//! Offline compiler for M27 hybrid Cranelift AOT artifacts.
+//! Offline compiler for hybrid Cranelift AOT artifacts.
 
 #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {

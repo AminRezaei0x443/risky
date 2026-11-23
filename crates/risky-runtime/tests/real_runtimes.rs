@@ -1,4 +1,4 @@
-//! M15/M16: run REAL language runtimes (MicroPython, QuickJS) — static RV64
+//! Run REAL language runtimes (MicroPython, QuickJS) — static RV64
 //! Linux binaries cross-compiled with a musl toolchain — under risky, across
 //! all three engines. Skips if the binaries aren't built
 //! (`elfs/runtimes/build-runtimes.sh`).

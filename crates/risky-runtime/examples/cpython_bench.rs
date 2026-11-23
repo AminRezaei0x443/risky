@@ -66,7 +66,7 @@ fn main() {
     // The competitor matrix uses CPython's compiled-in /usr/local prefix and
     // an uncompressed python312.zip. That keeps risky and libriscv on the
     // same guest bootstrap path. The default /py layout remains convenient
-    // for normal local runs and the M25 correctness tests.
+    // for normal local runs and the correctness tests.
     let system_prefix = std::env::var_os("RISKY_CPYTHON_SYSTEM_PREFIX").is_some();
     let (argv0, envp, mount_guest, mount_host) = if system_prefix {
         (

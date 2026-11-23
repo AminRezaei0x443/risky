@@ -1,4 +1,4 @@
-//! M12.11 — hard-halt from the capability layer. With
+//! Hard-halt from the capability layer. With
 //! `halt_on_cap_deny`, a capability denial aborts the run with
 //! `RunOutcome::Halted` instead of a guest-visible `-EPERM`.
 

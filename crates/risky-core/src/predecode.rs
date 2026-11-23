@@ -1,13 +1,8 @@
-//! Eager instruction predecoder.
+//! Eager instruction decoding and basic-block metadata.
 //!
-//! Walks executable bytes at module-load time and produces an array of
-//! already-decoded `Instr` slots, indexed by `(pc - base_pc) / 2`. The
-//! fast interpreter looks up the slot directly instead of fetching +
-//! decoding each iteration.
-//!
-//! M2.1: slot-per-2-bytes (since IALIGN = 16 with C). Future M2.2 layers
-//! a basic-block table on top to enable block-level budget charging and
-//! direct branch-target indexing.
+//! Executable segments are decoded into slots indexed by `(pc - base_pc) / 2`,
+//! including expanded compressed instructions and supported macro-op fusions.
+//! The fast interpreter reuses these slots instead of decoding on each step.
 
 use crate::decode::{Instr, decode};
 use crate::rvc::decompress;

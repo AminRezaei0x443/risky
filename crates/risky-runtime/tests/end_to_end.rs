@@ -1,5 +1,5 @@
 //! Build a minimal ELF in memory, run it under the runtime, assert outcome.
-//! This covers the full M0 stack: ELF parse → load → memory map → fetch →
+//! This covers the full stack: ELF parse → load → memory map → fetch →
 //! decode → step → ECALL → syscall handler → exit.
 
 use risky_runtime::{Module, ModuleConfig, RunOutcome, Runtime, RuntimeConfig};
