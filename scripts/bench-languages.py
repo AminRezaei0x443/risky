@@ -26,7 +26,7 @@ def digest(path):
 
 def source_digest():
     paths = {ROOT / "Cargo.toml", ROOT / "Cargo.lock", Path(__file__).resolve()}
-    for pattern in ("crates/**/*.rs", "crates/**/Cargo.toml", "examples/**/*.py", "examples/**/*.js"):
+    for pattern in ("crates/**/*.rs", "crates/**/Cargo.toml", "crates/**/examples/**/*.py", "crates/**/examples/**/*.js"):
         paths.update(ROOT.glob(pattern))
     state = hashlib.sha256()
     for path in sorted(paths):
