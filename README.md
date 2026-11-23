@@ -46,49 +46,135 @@ risky-runtime = { version = "0.9.0", features = ["linux"] }
 risky-syscall = "0.9.0"
 ```
 
-This example lets a compatible guest read and stat files under `/data/`.
-The read-only mount enforces the restriction on writes. Use a host-controlled
-`input` directory. Guest standard output is captured, and the run has limits on
-instructions, syscalls, output bytes, and wall time.
+The following program runs the [`file_io`](elfs/guests/file_io.c) guest, which
+copies `/data/in.txt` to `/data/out.txt` and then tries to open
+`/data/../../../etc/passwd`. Each grant names one path and the operations
+allowed on it: read and stat for the input, write for the output. The mount is
+writable, but the capabilities decide which paths the guest may open, write, or
+delete. A tracer records each permission decision, and the run has limits on
+instructions, syscalls, standard output and error bytes, and wall time.
 
 ```rust,no_run
+//! Run a guest with file access scoped to two paths, then print the
+//! permission trail. Build the guest with `bash elfs/guests/build.sh`, then
+//! run `cargo run -p risky-runtime --features linux --example permissions`
+//! from the repository root.
 use risky_runtime::{
-    Cap, Caps, FileOps, Limits, Module, ModuleConfig, PathPattern, RunOutcome,
-    Runtime, RuntimeConfig,
+    Cap, CapCheck, CapDecision, Caps, FileOps, Limits, Module, ModuleConfig, PathPattern,
+    RunOutcome, Runtime, RuntimeConfig, Tracer, syscall_required_cap,
 };
-use risky_syscall::{LinuxLike, vfs_v2::{HostDirFs, MountTable}};
+use risky_syscall::{
+    LinuxLike,
+    vfs_v2::{HostDirFs, MountTable},
+};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Records every capability decision for file, network, clock, randomness,
+/// and process syscalls, and every denial.
+#[derive(Default)]
+struct PermissionTrail(Mutex<Vec<String>>);
+
+impl Tracer for PermissionTrail {
+    fn on_cap_check(&self, check: &CapCheck, decision: &CapDecision) {
+        let CapCheck::Syscall { nr, .. } = check else {
+            return;
+        };
+        let name = match nr {
+            35 => "unlinkat".to_string(),
+            56 => "openat".to_string(),
+            79 => "newfstatat".to_string(),
+            _ => format!("syscall {nr}"),
+        };
+        let entry = match decision {
+            CapDecision::Allow if syscall_required_cap(*nr).is_some() => format!("allow {name}"),
+            CapDecision::Allow => return,
+            CapDecision::Deny(reason) => format!("deny  {name}: {reason}"),
+            CapDecision::Halt(reason) => format!("halt  {name}: {reason}"),
+        };
+        self.0.lock().unwrap().push(entry);
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let module = Module::from_elf(std::fs::read("guest.elf")?, &ModuleConfig::new())?;
-    let caps = Caps::empty().grant(Cap::File {
-        paths: vec![PathPattern::Prefix("/data/".into())],
-        ops: FileOps { read: true, write: false, stat: true },
-    });
+    let guest = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "elfs/guests/file_io".into());
+    let module = Module::from_elf(std::fs::read(&guest)?, &ModuleConfig::new())?;
+
+    // A host directory that the guest sees as /data.
+    let dir = std::env::temp_dir().join(format!("risky-permissions-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("in.txt"), "hello from the host\n")?;
+
+    // The guest may read /data/in.txt and create or write /data/out.txt.
+    // Every other path is denied, even though the mount is writable.
+    let caps = Caps::empty()
+        .grant(Cap::File {
+            paths: vec![PathPattern::Exact("/data/in.txt".into())],
+            ops: FileOps::READ,
+        })
+        .grant(Cap::File {
+            paths: vec![PathPattern::Exact("/data/out.txt".into())],
+            ops: FileOps {
+                read: false,
+                write: true,
+                stat: false,
+            },
+        });
+    let trail = Arc::new(PermissionTrail::default());
     let config = RuntimeConfig {
         caps,
+        tracer: Some(trail.clone()),
         limits: Limits {
             instruction_limit: 10_000_000,
-            syscall_limit: 10_000,
+            syscall_limit: 1_000,
             output_byte_limit: 64 * 1024,
             wall_deadline: Some(Duration::from_secs(2)),
             ..Limits::default()
         },
         ..RuntimeConfig::default()
     };
-    let mount = HostDirFs::new("input")?;
+    let mount = HostDirFs::new(&dir)?.writable(true);
     let mut handler = LinuxLike::new().with_vfs(MountTable::new().mount("/data", mount));
     handler.passthrough_io = false;
 
     let mut runtime = Runtime::instantiate_with(&module, config, handler)?;
     let outcome = runtime.run_engine();
-    if !matches!(outcome, RunOutcome::Exited(0)) {
-        return Err(format!("guest execution failed: {outcome:?}").into());
+
+    for entry in trail.0.lock().unwrap().iter() {
+        println!("{entry}");
     }
-    print!("{}", String::from_utf8_lossy(&runtime.syscalls.captured_stdout));
-    Ok(())
+    println!(
+        "out.txt: {:?}",
+        std::fs::read_to_string(dir.join("out.txt"))?
+    );
+    std::fs::remove_dir_all(&dir)?;
+    match outcome {
+        RunOutcome::Exited(0) => Ok(()),
+        other => Err(format!("guest did not exit cleanly: {other:?}").into()),
+    }
 }
 ```
+
+It is the [`permissions`](crates/risky-runtime/examples/permissions.rs) example.
+Build the guest with `bash elfs/guests/build.sh`, then run
+`cargo run -p risky-runtime --features linux --example permissions`:
+
+```text
+allow openat
+allow openat
+deny  openat: out of granted scope: openat path `/data/../../../etc/passwd` needs FileOps { read: true, write: false, stat: false }, outside the granted Cap::File scope
+out.txt: "hello from the host\n"
+```
+
+The runtime normalizes `.` and `..` before comparing a path with the grants, so
+the escape attempt is checked as `/etc/passwd` and denied. The guest receives
+`-EPERM` and continues. Set `RuntimeConfig::halt_on_cap_deny` to end the run at
+the first denial instead. Reads and writes on an open descriptor are checked
+once, when the descriptor is opened. See
+[permissions](SECURITY.md#permissions) for what each
+capability enforces.
 
 For a custom guest ABI, omit `linux` and provide a `SyscallHandler` through
 `Runtime::instantiate_with` or `RuntimeBuilder::build_with`. With no features, the
@@ -128,7 +214,7 @@ standard library read-only. The JavaScript example exposes no host files.
 | `typed` | Typed guest calls, buffer marshalling, and `declare_calls!` |
 | `audit` | Syscall records and hash-chained logs; replay also requires `linux` |
 | `image-cache` | Serialized `.risky` module images |
-| `cranelift` | Experimental trace, region, and AOT compilation |
+| `cranelift` | Experimental trace, region, and AOT compilation on x86_64 |
 | `experimental-async` | Experimental cooperative execution APIs |
 
 `Engine::best()` selects the baseline JIT when available, otherwise the fast
