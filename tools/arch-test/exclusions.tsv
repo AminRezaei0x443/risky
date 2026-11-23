@@ -1,0 +1,76 @@
+# riscv-arch-test sources that pass RISCOF's ISA selection for Risky's
+# RV64IMAFDCZicsr_Zifencei profile but are deliberately not run.
+#
+# Each line: <source path relative to riscv-test-suite/> TAB <reason>.
+# scripts/build-arch-tests.sh fails if a selected test needs a trap handler
+# and is not listed here, or if a listed path is no longer selected, so this
+# file stays exact for the pinned revision.
+#
+# Shared reason: these tests define rvtest_mtrap_routine and check the trap
+# signature (mcause/mepc/mtval) written by arch_test.h's M-mode handler, then
+# resume with MRET. Risky runs guests as userspace: EBREAK, misaligned
+# load/store, and misaligned fetch end the run with a host-visible
+# RunOutcome::Trapped, and ECALL in test-runner mode only redirects to a
+# stored mtvec without privileged state. There is no architectural M-mode
+# trap delivery to compare.
+rv64i_m/C/src/cebreak-01.S	needs EBREAK delivered to an M-mode trap handler (mcause=3, mepc, MRET); Risky reports EBREAK to the host as Trap::Breakpoint
+rv64i_m/privilege/src/ebreak.S	needs EBREAK delivered to an M-mode trap handler (mcause=3, mepc, MRET); Risky reports EBREAK to the host as Trap::Breakpoint
+rv64i_m/privilege/src/ecall.S	checks M-mode ECALL trap state (mcause=11, mepc, mtval) via arch_test.h's handler; Risky's ECALL in test-runner mode is a stub redirect, not privileged trap delivery
+rv64i_m/privilege/src/misalign-beq-01.S	runs inside arch_test.h's M-mode trap-handler prolog/epilog (mtvec, mscratch, mstatus save/restore, MRET), which Risky does not emulate
+rv64i_m/privilege/src/misalign-bge-01.S	runs inside arch_test.h's M-mode trap-handler prolog/epilog (mtvec, mscratch, mstatus save/restore, MRET), which Risky does not emulate
+rv64i_m/privilege/src/misalign-bgeu-01.S	runs inside arch_test.h's M-mode trap-handler prolog/epilog (mtvec, mscratch, mstatus save/restore, MRET), which Risky does not emulate
+rv64i_m/privilege/src/misalign-blt-01.S	runs inside arch_test.h's M-mode trap-handler prolog/epilog (mtvec, mscratch, mstatus save/restore, MRET), which Risky does not emulate
+rv64i_m/privilege/src/misalign-bltu-01.S	runs inside arch_test.h's M-mode trap-handler prolog/epilog (mtvec, mscratch, mstatus save/restore, MRET), which Risky does not emulate
+rv64i_m/privilege/src/misalign-bne-01.S	runs inside arch_test.h's M-mode trap-handler prolog/epilog (mtvec, mscratch, mstatus save/restore, MRET), which Risky does not emulate
+rv64i_m/privilege/src/misalign-jal-01.S	runs inside arch_test.h's M-mode trap-handler prolog/epilog (mtvec, mscratch, mstatus save/restore, MRET), which Risky does not emulate
+rv64i_m/privilege/src/misalign2-jalr-01.S	runs inside arch_test.h's M-mode trap-handler prolog/epilog (mtvec, mscratch, mstatus save/restore, MRET), which Risky does not emulate
+rv64i_m/privilege/src/misalign-ld-01.S	needs misaligned-load exceptions delivered to an M-mode handler (mcause=4, mtval); Risky ends the run with Trap::MisalignedLoad by design
+rv64i_m/privilege/src/misalign-lh-01.S	needs misaligned-load exceptions delivered to an M-mode handler (mcause=4, mtval); Risky ends the run with Trap::MisalignedLoad by design
+rv64i_m/privilege/src/misalign-lhu-01.S	needs misaligned-load exceptions delivered to an M-mode handler (mcause=4, mtval); Risky ends the run with Trap::MisalignedLoad by design
+rv64i_m/privilege/src/misalign-lw-01.S	needs misaligned-load exceptions delivered to an M-mode handler (mcause=4, mtval); Risky ends the run with Trap::MisalignedLoad by design
+rv64i_m/privilege/src/misalign-lwu-01.S	needs misaligned-load exceptions delivered to an M-mode handler (mcause=4, mtval); Risky ends the run with Trap::MisalignedLoad by design
+rv64i_m/privilege/src/misalign-sd-01.S	needs misaligned-store exceptions delivered to an M-mode handler (mcause=6, mtval); Risky ends the run with Trap::MisalignedStore by design
+rv64i_m/privilege/src/misalign-sh-01.S	needs misaligned-store exceptions delivered to an M-mode handler (mcause=6, mtval); Risky ends the run with Trap::MisalignedStore by design
+rv64i_m/privilege/src/misalign-sw-01.S	needs misaligned-store exceptions delivered to an M-mode handler (mcause=6, mtval); Risky ends the run with Trap::MisalignedStore by design
+# PMP: needs Machine-mode Physical Memory Protection CSRs (pmpcfg/pmpaddr), U/S-mode transitions, and access-fault delivery to an M-mode handler; Risky has no privilege modes or PMP.
+rv64i_m/pmp64/pmp64-CFG-reg.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-CSR-access.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NA4-R-priority-level-2.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NA4-R-priority.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NA4-R.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NA4-RW-priority-level-2.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NA4-RW-priority.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NA4-RW.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NA4-RWX.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NA4-RX-priority-level-2.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NA4-RX-priority.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NA4-RX.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NA4-X-priority-level-2.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NA4-X-priority.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NA4-X.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NAPOT-R-priority-level-2.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NAPOT-R-priority.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NAPOT-R.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NAPOT-RW-priority-level-2.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NAPOT-RW-priority.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NAPOT-RW.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NAPOT-RWX.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NAPOT-RX-priority-level-2.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NAPOT-RX-priority.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NAPOT-RX.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NAPOT-X-priority-level-2.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NAPOT-X-priority.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-NAPOT-X.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-TOR-R-priority-level-2.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-TOR-R-priority.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-TOR-R.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-TOR-RW-priority-level-2..S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-TOR-RW-priority.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-TOR-RW.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-TOR-RWX.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-TOR-RX-priority-level-2.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-TOR-RX-priority.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-TOR-RX.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-TOR-X-priority-level-2.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-TOR-X-priority.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
+rv64i_m/pmp64/pmp64-TOR-X.S	needs PMP CSRs, privilege-mode switches, and access-fault delivery to an M-mode trap handler; Risky has no privilege modes or PMP
