@@ -16,13 +16,39 @@ struct Region {
     perm: Perm,
 }
 
-/// Captured arena state — bytes + permission table. Cloneable.
+/// Captured guest bytes and memory regions.
+///
+/// A valid snapshot describes sorted, non-overlapping regions inside
+/// its backing byte allocation.
 #[derive(Clone, Debug)]
 pub struct ArenaSnapshot {
     pub base: u64,
     pub bytes: Vec<u8>,
     /// (start, end, perm) for each mapped region, in sorted order.
     pub regions: Vec<(u64, u64, Perm)>,
+}
+
+impl ArenaSnapshot {
+    fn valid_layout(&self) -> bool {
+        let Some(arena_end) = self.base.checked_add(self.bytes.len() as u64) else {
+            return false;
+        };
+        let mut previous_start = self.base;
+        let mut previous_end = self.base;
+        for &(start, end, _) in &self.regions {
+            if start < previous_start || end < start || end > arena_end {
+                return false;
+            }
+            if start < end {
+                if start < previous_end {
+                    return false;
+                }
+                previous_end = end;
+            }
+            previous_start = start;
+        }
+        true
+    }
 }
 
 /// Contiguous-arena guest memory.
@@ -120,10 +146,14 @@ fn scan_fast_regions(regions: &[Region]) -> (FastRegion, FastRegion) {
 impl ContigArena {
     /// Create an empty arena with `size` bytes spanning `[base, base+size)`.
     /// No regions are mapped initially.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the exclusive end of the arena does not fit in a guest address.
     pub fn new(base: u64, size: usize) -> Self {
+        assert!(base.checked_add(size as u64).is_some(), "arena address range overflows");
         let bytes = vec![0u8; size];
-        // No fast/load region yet — host_ptr is benign garbage, never
-        // read while size = 0 (the inline check fails first).
+        // Empty mappings disable the native access caches.
         Self {
             base,
             bytes,
@@ -159,8 +189,8 @@ impl ContigArena {
         if let Some((start, span)) = best_rw {
             self.jit_fast_base = start;
             self.jit_fast_size = span;
-            // SAFETY: `start` came from `map`, validated against arena
-            // bounds; `bytes` is at least `(end - base)` long.
+            // SAFETY: the region table is validated by mapping and snapshot
+            // constructors. The start lies within the byte allocation.
             let off = (start - self.base) as usize;
             self.jit_fast_host_ptr = unsafe { self.bytes.as_mut_ptr().add(off) };
         } else {
@@ -172,6 +202,7 @@ impl ContigArena {
             self.jit_load_base = start;
             self.jit_load_size = span;
             let off = (start - self.base) as usize;
+            // SAFETY: the validated region starts inside the allocation.
             self.jit_load_host_ptr = unsafe { self.bytes.as_mut_ptr().add(off) };
         } else {
             self.jit_load_base = 0;
@@ -254,10 +285,13 @@ impl ContigArena {
         &mut self.bytes
     }
 
-    /// Build a fresh arena that's an exact clone of a snapshot. Skips
-    /// the zero-init + restore-overwrite that `ContigArena::new` +
-    /// `restore_from` would do.
+    /// Build a fresh arena from a snapshot without zeroing the allocation first.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the snapshot's addresses or region table are invalid.
     pub fn from_snapshot(snap: &ArenaSnapshot) -> Self {
+        assert!(snap.valid_layout(), "invalid arena snapshot layout");
         let bytes = snap.bytes.clone();
         let mut s = Self {
             base: snap.base,
@@ -290,7 +324,7 @@ impl ContigArena {
     /// Restore arena state from a snapshot. The arena's `base` and total
     /// size must match — restoring across geometries returns `Err`.
     pub fn restore_from(&mut self, snap: &ArenaSnapshot) -> Result<(), MemFault> {
-        if snap.base != self.base || snap.bytes.len() != self.bytes.len() {
+        if snap.base != self.base || snap.bytes.len() != self.bytes.len() || !snap.valid_layout() {
             return Err(MemFault::OutOfBounds {
                 addr: snap.base,
                 len: snap.bytes.len() as u64,
