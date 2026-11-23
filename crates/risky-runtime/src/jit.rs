@@ -4,7 +4,7 @@
 //! consulted by `Runtime::dispatch_jit`. Sharing it at the Module level
 //! means:
 //! - Multiple `Runtime` instances of the same Module share compiled blocks.
-//! - Snapshot/reset cycles preserve the JIT cache (was per-Runtime before).
+//! - Snapshot/reset cycles preserve the JIT cache.
 //! - The cache survives any `Runtime` drop as long as the Module is alive.
 //!
 //! Negative caching: the `Option` slot records "compile attempted, no
@@ -100,10 +100,9 @@ pub(crate) struct OnDiskCache {
     module_hash: [u8; 32],
 }
 
-/// One row of the per-Module JIT block cache stats — describes a
-/// compiled block for diagnostic dumps (used by the profiling
-/// spike to inspect host-ops-per-guest-op ratios). Retrieve a list
-/// of these via [`Module::jit_stats`](crate::Module::jit_stats).
+/// Statistics for one compiled block, returned by
+/// [`Module::jit_stats`](crate::Module::jit_stats). Requires `jit` on x86-64
+/// or AArch64.
 #[derive(Clone, Debug)]
 pub struct BlockStat {
     /// Guest start PC.
@@ -114,9 +113,8 @@ pub struct BlockStat {
     /// Host machine code size in bytes, including any link-pool
     /// entries at the end.
     pub host_bytes: usize,
-    /// Number of patchable link sites in the block — direct
-    /// indicator of how many cross-block transfers can become
-    /// `br`-tail-calls once their targets compile.
+    /// Number of direct-branch exits that can be patched to jump straight
+    /// to their target block once it is compiled.
     pub link_sites: usize,
 }
 
@@ -207,10 +205,8 @@ impl JitBlockCache {
         }
     }
 
-    /// Snapshot the cache as a list of [`BlockStat`] rows. Diagnostic
-    /// surface for the profiling spike — useful for understanding
-    /// per-block host-bytes / guest-ops ratios and link-site counts.
-    /// Negative entries (compile-failed PCs) are omitted.
+    /// One [`BlockStat`] per successfully compiled block. Negative entries
+    /// (compile-failed PCs) are omitted.
     pub(crate) fn stats(&self) -> Vec<BlockStat> {
         let guard = self.state.read().expect("jit cache poisoned");
         guard

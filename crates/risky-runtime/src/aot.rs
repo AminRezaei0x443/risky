@@ -1,9 +1,17 @@
-//! Offline discovery and compilation support for hybrid native AOT images.
+//! Experimental hybrid ahead-of-time (AOT) compilation with Cranelift.
+//! Requires the `cranelift` feature on x86-64.
 //!
-//! The coverage audit reports
-//! which bytes in a static RV64 ELF have function metadata, which decoded
-//! operations the current wide Cranelift lowering accepts, and where a
-//! hybrid image must retain baseline-JIT exits.
+//! [`compile_module`] compiles the functions named by an ELF's `STT_FUNC`
+//! symbols into an [`AotArtifact`], which can be written to disk and loaded
+//! back with [`ModuleConfig::with_aot_image`](crate::ModuleConfig::with_aot_image).
+//! Functions it cannot compile, and stripped binaries, are left to the
+//! baseline JIT. [`audit_module`] reports static coverage without compiling.
+//!
+//! An artifact contains native code that runs in the host process. The
+//! checksum, ABI string, and module hash checked by [`AotArtifact::from_bytes`]
+//! detect corruption and mismatched inputs; they do not authenticate the
+//! artifact. Only load artifacts written by trusted code. See `SECURITY.md`
+//! for known limitations of the Cranelift paths.
 
 use crate::Module;
 use risky_core::{Cpu64, Instr};
@@ -37,7 +45,7 @@ pub struct UnsupportedClass {
     pub functions: u64,
 }
 
-/// Static coverage report for a symbol-guided hybrid AOT image.
+/// Static coverage report from [`audit_module`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AotAudit {
     /// Bytes in executable `PT_LOAD` segments.
@@ -69,7 +77,8 @@ pub struct AotAudit {
     pub unsupported: Vec<UnsupportedClass>,
 }
 
-/// Offline hybrid-AOT compilation controls.
+/// Limits for [`compile_module`]. The default allows functions of up to
+/// 256 KiB and 16,384 blocks and skips functions under 2 instructions.
 #[derive(Clone, Debug)]
 pub struct AotCompileConfig {
     /// Reject functions larger than this many declared guest bytes.
@@ -107,7 +116,8 @@ pub struct AotFunctionBlob {
     pub code: Vec<u8>,
 }
 
-/// Versioned hybrid AOT artifact for one exact ELF image.
+/// Native code for one exact ELF image, tagged with the AOT ABI version and
+/// the SHA-256 of the ELF bytes.
 #[derive(Clone, Debug, Serialize)]
 pub struct AotArtifact {
     abi: String,
@@ -141,7 +151,7 @@ impl<'de> Deserialize<'de> for AotArtifact {
     }
 }
 
-/// Offline compilation statistics.
+/// Statistics from [`compile_module`].
 #[derive(Clone, Debug, Default)]
 pub struct AotCompileReport {
     /// Unique symbol ranges considered.
@@ -164,7 +174,8 @@ pub struct AotCompileReport {
     pub compile_ms: f64,
 }
 
-/// Errors reading, validating, or emitting a hybrid AOT artifact.
+/// Errors from compiling, serializing, loading, or installing an AOT
+/// artifact.
 #[derive(Debug, Error)]
 pub enum AotError {
     /// ELF parsing failed.
@@ -173,7 +184,8 @@ pub enum AotError {
     /// Artifact serialization failed.
     #[error("artifact serialization")]
     Serialize,
-    /// Artifact framing, hash, ABI, or module identity is invalid.
+    /// The artifact's framing, checksum, ABI string, module hash, or
+    /// function table is invalid, or its entry PCs span more than 64 MiB.
     #[error("invalid or incompatible AOT artifact")]
     InvalidArtifact,
     /// Filesystem operation failed.
@@ -190,12 +202,13 @@ struct InstalledFunction {
     entry: AotFn,
 }
 
-/// W^X-installed native AOT functions indexed by every accepted guest PC.
+/// An artifact copied into W^X executable memory, indexed by guest PC.
 ///
-/// The image is immutable and shareable across all runtimes instantiated
-/// from the same [`Module`]. Native code returns to the ordinary runtime
-/// dispatcher whenever a PC is absent, a syscall is reached, fuel is
-/// exhausted, or a checked memory fast path misses.
+/// Created by [`AotArtifact::install`] or by a module configured with an AOT
+/// image, and shared by every `ContigArena` runtime of that module. Native
+/// code returns to the runtime's dispatcher when it reaches a PC outside the
+/// image, a syscall, the end of its instruction fuel, or a memory access the
+/// inline fast path cannot handle.
 pub struct InstalledAotImage {
     base_pc: u64,
     by_halfword: Box<[u32]>,
@@ -231,14 +244,15 @@ impl InstalledAotImage {
         self.mapped_pcs
     }
 
-    /// Number of times a runtime entered an AOT function.
+    /// Number of entries into AOT code, over all runtimes using the image.
     #[must_use]
     pub fn entries(&self) -> u64 {
         self.entries.load(Ordering::Relaxed)
     }
 
-    /// Guest instructions retired inside AOT functions when optional
-    /// `RISKY_AOT_STATS` telemetry is enabled.
+    /// Guest instructions retired inside AOT code, over all runtimes using
+    /// the image. Counted only if the `RISKY_AOT_STATS` environment variable
+    /// was set when the image was installed; otherwise 0.
     #[must_use]
     pub fn retired(&self) -> u64 {
         self.retired.load(Ordering::Relaxed)
@@ -318,11 +332,17 @@ fn ratio(part: u64, whole: u64) -> f64 {
     }
 }
 
-/// Audit a parsed module for symbol-guided hybrid AOT eligibility.
+/// Report how much of `module` the current AOT lowering could cover,
+/// without compiling.
 ///
-/// This is static coverage, not a performance claim. An accepted function
-/// may still be unprofitable, and indirect targets may leave the AOT image
-/// through the baseline dispatcher.
+/// This is static coverage, not a performance claim: an accepted function
+/// may still be unprofitable, and indirect jumps may leave AOT code through
+/// the baseline dispatcher.
+///
+/// # Errors
+///
+/// [`risky_elf::ElfError`] if the program headers or symbol table cannot be
+/// parsed.
 pub fn audit_module(module: &Module) -> Result<AotAudit, risky_elf::ElfError> {
     let elf = Elf64::parse(&module.bytes)?;
     let functions = elf.function_symbols()?;
@@ -335,9 +355,17 @@ pub fn audit_module(module: &Module) -> Result<AotAudit, risky_elf::ElfError> {
     Ok(audit_functions(module, executable_bytes, &functions))
 }
 
-/// Compile every eligible symbol-guided function into a hybrid native
-/// artifact. Unsupported functions and unresolved targets are intentionally
-/// absent: Runtime falls back to its baseline JIT for those PCs.
+/// Compile every eligible `STT_FUNC` function of `module` into an
+/// [`AotArtifact`].
+///
+/// Functions that are unsupported, outside `config`'s limits, fail to
+/// compile, or share an entry PC with an already compiled function are
+/// skipped and counted in the report; at run time their PCs use the
+/// baseline JIT.
+///
+/// # Errors
+///
+/// [`AotError::Elf`] if the ELF headers or symbol table cannot be parsed.
 pub fn compile_module(
     module: &Module,
     config: &AotCompileConfig,
@@ -413,7 +441,13 @@ pub fn compile_module(
 }
 
 impl AotArtifact {
-    /// Serialize with a magic, payload length, and SHA-256 checksum.
+    /// Serialize as a magic number, payload length, SHA-256 checksum of the
+    /// payload, and the payload.
+    ///
+    /// # Errors
+    ///
+    /// [`AotError::Serialize`] if encoding fails or the payload exceeds
+    /// 512 MiB.
     pub fn to_bytes(&self) -> Result<Vec<u8>, AotError> {
         let payload = postcard::to_allocvec(self).map_err(|_| AotError::Serialize)?;
         if payload.len() > MAX_AOT_ARTIFACT_BYTES {
@@ -427,7 +461,14 @@ impl AotArtifact {
         Ok(output)
     }
 
-    /// Decode and validate an artifact against the exact module bytes.
+    /// Decode `bytes` and check them against `module_bytes`: framing and
+    /// checksum, the AOT ABI string, the SHA-256 of `module_bytes`, and the
+    /// function table's ranges, entry PCs, and code sizes. The checksum is
+    /// not a signature; see the module docs.
+    ///
+    /// # Errors
+    ///
+    /// [`AotError::InvalidArtifact`] if any check fails.
     pub fn from_bytes(bytes: &[u8], module_bytes: &[u8]) -> Result<Self, AotError> {
         if bytes.len() < 48 || &bytes[..8] != AOT_MAGIC {
             return Err(AotError::InvalidArtifact);
@@ -454,7 +495,13 @@ impl AotArtifact {
         Ok(artifact)
     }
 
-    /// Atomically write an artifact to `path`.
+    /// Write the serialized artifact to a temporary file next to `path`
+    /// and rename it over `path`, creating parent directories. The file is
+    /// not fsynced.
+    ///
+    /// # Errors
+    ///
+    /// [`AotError::Serialize`] or [`AotError::Io`].
     pub fn write(&self, path: impl AsRef<std::path::Path>) -> Result<(), AotError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
@@ -471,22 +518,36 @@ impl AotArtifact {
         Ok(())
     }
 
-    /// Load and validate an artifact file against `module_bytes`.
+    /// Read `path` and decode it with [`from_bytes`](Self::from_bytes).
+    ///
+    /// # Errors
+    ///
+    /// [`AotError::Io`] if the file cannot be read, otherwise as for
+    /// `from_bytes`.
     pub fn read(path: impl AsRef<std::path::Path>, module_bytes: &[u8]) -> Result<Self, AotError> {
         Self::from_bytes(&std::fs::read(path)?, module_bytes)
     }
 
-    /// Copy every native function into an immutable W^X mapping and build
-    /// the guest-PC dispatch table shared by runtime instances.
+    /// Copy every function into a W^X executable mapping and build the
+    /// guest-PC dispatch table. Same as
+    /// [`install_with_min_guest_instructions(0)`](Self::install_with_min_guest_instructions).
+    ///
+    /// # Errors
+    ///
+    /// As for `install_with_min_guest_instructions`.
     pub fn install(&self) -> Result<InstalledAotImage, AotError> {
         self.install_with_min_guest_instructions(0)
     }
 
-    /// Install only functions containing at least `minimum` static guest
-    /// instructions. This is a profitability control: tiny functions can be
-    /// cheaper in the linked baseline JIT than crossing an AOT function
-    /// boundary, while larger functions benefit from whole-CFG register
-    /// allocation.
+    /// Install only functions with at least `minimum` static guest
+    /// instructions, leaving smaller ones to the baseline JIT, where they can
+    /// be cheaper than an AOT function entry.
+    ///
+    /// # Errors
+    ///
+    /// [`AotError::InvalidArtifact`] if the function table is invalid or the
+    /// installed entry PCs span more than 64 MiB; [`AotError::Exec`] if
+    /// executable memory cannot be allocated.
     pub fn install_with_min_guest_instructions(
         &self,
         minimum: u64,

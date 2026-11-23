@@ -1,29 +1,7 @@
-//! Cooperative slicing + a runtime-agnostic async wrapper.
+//! Experimental cooperative slicing (`experimental-async` feature).
 //!
-//! **Experimental** — gated behind the `experimental-async` feature.
-//! Not enabled by default; the public surface (`Slice`, `run_slice`,
-//! `run_async`, `call_async`) is not yet stable and may change before
-//! it graduates. Enable with `features = ["experimental-async"]` and
-//! brace for breaking changes.
-//!
-//! [`Runtime::run_slice`] runs for at most `budget` retired
-//! instructions and then returns control to the caller, so an async
-//! host can multiplex many guests on one thread without blocking it
-//! for an entire program. [`Runtime::run_async`] wraps the loop in an
-//! `async fn` that yields between slices via a tiny [`YieldNow`]
-//! future — no tokio dependency. An embedder that runs in a single-
-//! threaded executor (or `futures::join!`) can drive many runtimes
-//! concurrently.
-//!
-//! # Limit semantics under slicing
-//!
-//! `run_slice` temporarily caps `Limits::instruction_limit` at
-//! `min(user_limit, cumulative_retired + slice_budget)` for the
-//! duration of one slice. A trip on the slice cap becomes
-//! [`Slice::BudgetExhausted`]; a trip on the user's overall cap
-//! becomes [`Slice::Done`]. The cumulative counters live on
-//! [`Runtime`] (see [`Runtime::limit_state`]), so every limit the
-//! user configures applies across slices, not per-slice.
+//! The public contract is documented on [`Runtime::run_slice`],
+//! [`Runtime::run_async`], [`Runtime::call_async`], and [`Slice`].
 
 use std::future::Future;
 use std::pin::Pin;
@@ -36,45 +14,71 @@ use crate::runtime::{CallError, CallResult, CallTarget, RunOutcome, Runtime};
 use risky_core::LoaderMemory;
 use risky_core::host::SyscallHandler;
 
-/// Result of one [`Runtime::run_slice`] invocation.
+/// Result of [`Runtime::run_slice`]. Experimental; requires the
+/// `experimental-async` feature.
 #[derive(Debug, Clone)]
 pub enum Slice {
-    /// The slice spent its budget without the guest terminating. Call
-    /// `run_slice` again to resume; CPU + memory state carry over.
+    /// The slice's instruction budget was used up (or the budget was 0).
+    /// CPU and memory state are kept; call `run_slice` again to continue.
     BudgetExhausted,
-    /// The guest finished (exited, trapped, hit a user-configured
-    /// limit, or signalled the test harness). No more progress is
-    /// possible without a fresh `Runtime`.
+    /// The run returned any other outcome, including a limit from the
+    /// runtime's own [`Limits`](crate::Limits). As with the non-sliced run
+    /// methods, the runtime can be run again after, for example,
+    /// [`Runtime::reset_limits`].
     Done(RunOutcome),
 }
 
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 impl<H: SyscallHandler, M: JitBackend> Runtime<H, M> {
-    /// Cooperative slicing: run for up to `budget` retired
-    /// instructions, then return. State persists for the next call.
+    /// Run for about `budget` more retired instructions with the configured
+    /// engine, then return. Experimental; requires the
+    /// `experimental-async` feature.
     ///
-    /// `budget == 0` returns `BudgetExhausted` without touching the
-    /// guest.
+    /// For the duration of the call, `instruction_limit` is lowered to
+    /// `min(configured limit, retired so far + budget)` (a configured 0 counts
+    /// as unlimited) and restored afterwards. Reaching that slice cap returns
+    /// [`Slice::BudgetExhausted`]; reaching the configured limit, or any other
+    /// outcome, returns [`Slice::Done`]. All other limits, and the cumulative
+    /// counters, apply across slices.
+    ///
+    /// The budget is enforced at engine checkpoints, so a slice can retire
+    /// more than `budget` instructions under the predecoded interpreter or
+    /// the JIT, and a blocking syscall blocks the calling thread. `budget ==
+    /// 0` returns `BudgetExhausted` without running the guest.
     pub fn run_slice(&mut self, budget: u64) -> Slice {
         run_slice_inner(self, budget, |rt| rt.run_engine())
     }
 
-    /// Async wrapper around [`run_slice`](Self::run_slice): drives the
-    /// guest to completion, yielding between slices so a single
-    /// async-executor thread can multiplex many runtimes. Uses a
-    /// runtime-agnostic yield primitive (no tokio dependency).
+    /// Run to an outcome in slices of `slice_budget` instructions,
+    /// yielding to the executor between slices. Experimental; requires the
+    /// `experimental-async` feature.
+    ///
+    /// Each slice runs synchronously inside `poll` (see
+    /// [`run_slice`](Self::run_slice)); the future yields by waking itself
+    /// and returning `Pending` once, so it works with any executor. This
+    /// interleaves guests on one thread but does not make blocking host
+    /// calls asynchronous.
+    ///
+    /// A `slice_budget` of 0 is treated as 1, so the future always makes
+    /// progress and completes when the run does.
     pub async fn run_async(&mut self, slice_budget: u64) -> RunOutcome {
         loop {
-            match self.run_slice(slice_budget) {
+            match self.run_slice(slice_budget.max(1)) {
                 Slice::Done(o) => return o,
                 Slice::BudgetExhausted => YieldNow::new().await,
             }
         }
     }
 
-    /// Async counterpart to [`call`](Self::call). Sets up the guest
-    /// call frame, then drives execution through `run_async` so the
-    /// host can multiplex other guests between slices.
+    /// [`call`](Self::call) driven by [`run_async`](Self::run_async).
+    /// Experimental; requires the `experimental-async` feature.
+    ///
+    /// Sets up the call frame as `call` does, then runs in slices of
+    /// `slice_budget` instructions (0 is treated as 1).
+    ///
+    /// # Errors
+    ///
+    /// [`CallError::UnknownSymbol`] as for `call`.
     pub async fn call_async(
         &mut self,
         module: &Module,
@@ -90,24 +94,55 @@ impl<H: SyscallHandler, M: JitBackend> Runtime<H, M> {
 
 #[cfg(not(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64"))))]
 impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
-    /// Cooperative slicing: run for up to `budget` retired
-    /// instructions, then return. State persists for the next call.
+    /// Run for about `budget` more retired instructions with the configured
+    /// engine, then return. Experimental; requires the
+    /// `experimental-async` feature.
+    ///
+    /// For the duration of the call, `instruction_limit` is lowered to
+    /// `min(configured limit, retired so far + budget)` (a configured 0 counts
+    /// as unlimited) and restored afterwards. Reaching that slice cap returns
+    /// [`Slice::BudgetExhausted`]; reaching the configured limit, or any other
+    /// outcome, returns [`Slice::Done`]. All other limits, and the cumulative
+    /// counters, apply across slices.
+    ///
+    /// The budget is enforced at engine checkpoints, so a slice can retire
+    /// more than `budget` instructions under the predecoded interpreter or
+    /// the JIT, and a blocking syscall blocks the calling thread. `budget ==
+    /// 0` returns `BudgetExhausted` without running the guest.
     pub fn run_slice(&mut self, budget: u64) -> Slice {
         run_slice_inner(self, budget, |rt| rt.run_engine())
     }
 
-    /// Async wrapper around [`run_slice`](Self::run_slice). Uses a
-    /// runtime-agnostic yield primitive.
+    /// Run to an outcome in slices of `slice_budget` instructions,
+    /// yielding to the executor between slices. Experimental; requires the
+    /// `experimental-async` feature.
+    ///
+    /// Each slice runs synchronously inside `poll` (see
+    /// [`run_slice`](Self::run_slice)); the future yields by waking itself
+    /// and returning `Pending` once, so it works with any executor. This
+    /// interleaves guests on one thread but does not make blocking host
+    /// calls asynchronous.
+    ///
+    /// A `slice_budget` of 0 is treated as 1, so the future always makes
+    /// progress and completes when the run does.
     pub async fn run_async(&mut self, slice_budget: u64) -> RunOutcome {
         loop {
-            match self.run_slice(slice_budget) {
+            match self.run_slice(slice_budget.max(1)) {
                 Slice::Done(o) => return o,
                 Slice::BudgetExhausted => YieldNow::new().await,
             }
         }
     }
 
-    /// Async counterpart to [`call`](Self::call).
+    /// [`call`](Self::call) driven by [`run_async`](Self::run_async).
+    /// Experimental; requires the `experimental-async` feature.
+    ///
+    /// Sets up the call frame as `call` does, then runs in slices of
+    /// `slice_budget` instructions (0 is treated as 1).
+    ///
+    /// # Errors
+    ///
+    /// [`CallError::UnknownSymbol`] as for `call`.
     pub async fn call_async(
         &mut self,
         module: &Module,

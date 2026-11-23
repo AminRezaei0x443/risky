@@ -1,7 +1,7 @@
-//! Syscall discovery and reporting through [`Tracer`].
+//! Syscall recording through [`Tracer`].
 //!
 //! [`SyscallAudit`] records syscall numbers and arguments for inspection after
-//! execution. Recording is observational and does not grant permissions.
+//! execution. Recording is observational and does not change any decision.
 
 use crate::caps::{CapCheck, CapDecision};
 use crate::tracer::Tracer;
@@ -12,14 +12,22 @@ use std::sync::Mutex;
 pub struct SyscallRecord {
     /// RV64 syscall number (`a7`).
     pub nr: u64,
-    /// Human-readable name, or `"sys_<nr>"` if unknown to [`syscall_name`].
+    /// [`syscall_name`] of `nr`; `"<unknown>"` for unlisted numbers.
     pub name: &'static str,
     /// Argument registers `a0..a5`.
     pub args: [u64; 6],
 }
 
-/// Recording syscall-audit tracer. `Send + Sync`, so one auditor can observe
-/// many `Runtime` instances of a `Module`.
+/// A [`Tracer`] that records every userspace syscall and every denied
+/// capability check. Requires the `audit` feature.
+///
+/// Records accumulate without bound across all runs and runtimes the
+/// auditor is attached to. `Send + Sync`, so one auditor can be shared.
+///
+/// # Panics
+///
+/// Methods panic if the internal mutex was poisoned by a panic in another
+/// thread.
 #[derive(Default)]
 pub struct SyscallAudit {
     syscalls: Mutex<Vec<SyscallRecord>>,
@@ -33,14 +41,15 @@ impl SyscallAudit {
         Self::default()
     }
 
-    /// Every syscall observed, in order.
+    /// Every syscall observed, in order, including denied ones.
     #[must_use]
     pub fn records(&self) -> Vec<SyscallRecord> {
         self.syscalls.lock().expect("audit poisoned").clone()
     }
 
-    /// Distinct syscall names observed, deduplicated, in first-seen order —
-    /// the "what does this plugin need" summary.
+    /// Distinct [`syscall_name`] values observed, in first-seen order.
+    /// Unlisted numbers all collapse to `"<unknown>"`; use
+    /// [`records`](Self::records) for the numbers.
     #[must_use]
     pub fn distinct_names(&self) -> Vec<&'static str> {
         let mut seen = Vec::new();
@@ -52,7 +61,10 @@ impl SyscallAudit {
         seen
     }
 
-    /// Capability-kind names that were denied during the run.
+    /// One entry per [`CapDecision::Deny`] observed: the missing kind name
+    /// for [`DenyReason::NotGranted`](crate::DenyReason::NotGranted), or
+    /// `"OutOfScope"` for a scope denial. `Halt` decisions (with
+    /// `halt_on_cap_deny`) are not recorded here.
     #[must_use]
     pub fn denials(&self) -> Vec<&'static str> {
         self.denials.lock().expect("audit poisoned").clone()
@@ -79,10 +91,11 @@ impl Tracer for SyscallAudit {
     }
 }
 
-/// Map a RV64 (asm-generic) Linux syscall number to a stable name. Covers the
-/// syscalls `LinuxLike` implements plus the common ones a ported runtime
-/// reaches; unknown numbers return `"sys_<nr>"`-style is not possible without
-/// allocation, so they return `"<unknown>"` (the number is still in the record).
+/// Name of an RV64 (asm-generic) Linux syscall number, or `"<unknown>"`.
+///
+/// Covers a fixed subset of common calls. Some numbers that `LinuxLike`
+/// implements, such as `newfstatat` (79), `unlinkat` (35), `getdents64`
+/// (61), and `fcntl` (25), are not listed and return `"<unknown>"`.
 #[must_use]
 pub fn syscall_name(nr: u64) -> &'static str {
     match nr {

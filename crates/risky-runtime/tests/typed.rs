@@ -113,8 +113,9 @@ fn host_int_signed_sign_extends() {
     assert_eq!((1i32).into_arg(), 1u64);
     assert_eq!((-1i64).into_arg(), u64::MAX);
 
-    // Unsigned must zero-extend.
-    assert_eq!((u32::MAX).into_arg(), u64::from(u32::MAX));
+    // LP64 sign-extends 32-bit values, including unsigned ones; narrower
+    // unsigned values are zero-extended.
+    assert_eq!((u32::MAX).into_arg(), u64::MAX);
     assert_eq!((u8::MAX).into_arg(), 0xff);
 
     // bool round-trip.

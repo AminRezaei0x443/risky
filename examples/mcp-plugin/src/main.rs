@@ -209,6 +209,9 @@ fn report(label: &str, r: Result<TypedCallResult<u64>, TypedCallError>) {
         Ok(TypedCallResult::Exited(c)) => println!("  {label} -> guest exited with {c}"),
         Ok(TypedCallResult::Trapped(t)) => println!("  {label} -> trap: {t:?}"),
         Ok(TypedCallResult::Halted(r)) => println!("  {label} -> halted by policy: {r}"),
+        Ok(TypedCallResult::TestSignal { raw }) => {
+            println!("  {label} -> test-runner signal {raw:#x}");
+        }
         Err(e) => println!("  {label} -> error: {e}"),
     }
 }

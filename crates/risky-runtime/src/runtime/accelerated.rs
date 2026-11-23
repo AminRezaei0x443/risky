@@ -3,16 +3,28 @@ use super::*;
 
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 impl<H: SyscallHandler> Runtime<H, ContigArena> {
-    /// Run using the baseline JIT, falling back to the reference
-    /// interpreter for unsupported instructions and traps.
+    /// Run with the baseline JIT until an outcome is reached, regardless of
+    /// [`RuntimeConfig::engine`]. Requires the `jit` feature on x86-64 or
+    /// AArch64.
     ///
-    /// The JIT compiles one basic block at a time on demand, caches the
-    /// native code per `start_pc`, and dispatches by looking up `cpu.pc`
-    /// in the cache. Unsupported ops (JALR, ECALL, FP, ...) cause the
-    /// block to exit; the runtime then takes one interpreter step and
-    /// re-enters the JIT lookup loop.
+    /// Blocks are compiled on first use and cached in the module, shared
+    /// with every other `ContigArena` runtime built from it. When native code
+    /// stops at an instruction it does not handle (including `ECALL`), or a
+    /// block cannot be compiled, the runtime executes that one instruction
+    /// with the reference interpreter and resumes dispatch. A memory fault
+    /// in native code is reported as a [`Trap`] at the faulting
+    /// instruction.
     ///
-    /// Available with the `jit` feature on x86_64 and AArch64 hosts.
+    /// Limits and `tohost` are checked before each dispatch from the run
+    /// loop. Native blocks can link directly to each other for up to
+    /// `risky_core::JIT_LINK_BUDGET` transfers before returning, so
+    /// `instruction_limit` can be exceeded by the instructions in that chain.
+    /// With `cranelift`, an installed AOT image and the trace/region tier
+    /// (enabled by the `RISKY_TRACE` or `RISKY_REGION` environment variables)
+    /// are tried first; they stop with an exact instruction count when fuel
+    /// runs out, apart from the limitations noted in `SECURITY.md`.
+    ///
+    /// Returns the same [`RunOutcome`] variants as [`Runtime::run`].
     pub fn run_jit(&mut self) -> RunOutcome {
         let mut state = self.limit_state.clone();
         let pre = self.predecoded.clone();
@@ -102,9 +114,7 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
                         }
                     }
                 }
-                Some(_unknown) => {
-                    return RunOutcome::Trapped(Trap::IllegalInstruction { pc, raw: 0 });
-                }
+                Some(_unknown) => return self.unknown_stop(pc, &state),
             }
         }
     }
@@ -185,11 +195,17 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[cfg(feature = "sparse")]
 impl<H: SyscallHandler> Runtime<H, SparsePages> {
-    /// Run native blocks compiled for sparse guest memory. Instances share
-    /// the module cache; memory-cache misses use checked helpers.
+    /// Run with the baseline JIT on [`SparsePages`] memory until an
+    /// outcome is reached, regardless of [`RuntimeConfig::engine`]. Requires
+    /// the `jit` and `sparse` features on x86-64 or AArch64.
     ///
-    /// Falls back to the interpreter on unsupported instructions
-    /// (same shape as the `ContigArena` flavor).
+    /// Same behavior and limit precision as the `ContigArena` `run_jit`,
+    /// except that blocks come from the module's separate in-memory
+    /// `SparsePages` cache and no AOT or trace tier is used. On x86-64 every
+    /// guest memory access goes through checked helpers. On AArch64 an
+    /// aligned access to the page in the memory's single-page JIT cache, with
+    /// the needed permission, runs inline; every other access goes through
+    /// the helpers, which refill that cache.
     pub fn run_jit(&mut self) -> RunOutcome {
         let mut state = self.limit_state.clone();
         let pre = self.predecoded.clone();
@@ -239,9 +255,7 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
                         }
                     }
                 }
-                Some(_unknown) => {
-                    return RunOutcome::Trapped(Trap::IllegalInstruction { pc, raw: 0 });
-                }
+                Some(_unknown) => return self.unknown_stop(pc, &state),
             }
         }
     }
@@ -306,13 +320,26 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
     }
 }
 
-/// Memory backends that expose a JIT entry point. Implemented for the
-/// concrete backends on native-JIT hosts so the engine-dispatching
-/// [`Runtime::run_engine`] / [`Runtime::call`] can stay generic over
-/// the backend while still reaching the backend-specific `run_jit`.
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
+    /// End a JIT run whose native code returned a stop code the run loop
+    /// does not know: save the limit counters, as every other exit does, and
+    /// report an illegal instruction at `pc`.
+    fn unknown_stop(&mut self, pc: u64, state: &LimitState) -> RunOutcome {
+        self.finalize_run_state(state);
+        RunOutcome::Trapped(Trap::IllegalInstruction { pc, raw: 0 })
+    }
+}
+
+/// Memory backends for which [`Runtime::run_engine`] and the call APIs can
+/// select the JIT. Requires the `jit` feature on x86-64 or AArch64.
 ///
-/// Sealed in practice: the only implementors are [`ContigArena`] and
-/// [`SparsePages`], both defined in this crate's dependency graph.
+/// Implemented for [`ContigArena`] and, with `sparse`, `SparsePages`. In
+/// this configuration `run_engine`, `call`, `typed_call`, and the async APIs
+/// are available only for these backends; a runtime over another
+/// `LoaderMemory` can still use [`Runtime::run`] and [`Runtime::run_fast`].
+/// The trait's method is hidden and implementing it outside this crate is
+/// not supported.
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub trait JitBackend: LoaderMemory + Sized {
     #[doc(hidden)]
@@ -339,5 +366,63 @@ impl JitBackend for SparsePages {
 impl JitBackend for SparsePages {
     fn run_jit_for<H: SyscallHandler>(rt: &mut Runtime<H, Self>) -> RunOutcome {
         rt.run_jit()
+    }
+}
+
+#[cfg(all(test, feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+mod tests {
+    use super::*;
+
+    /// A static RV64 ELF with one `jal x0, 0` at 0x10000.
+    fn tiny_elf() -> Vec<u8> {
+        const ENTRY: u64 = 0x10000;
+        let text = 0x0000_006fu32.to_le_bytes();
+        let off = 0x1000usize;
+        let mut o = vec![0u8; off + text.len()];
+        o[0..4].copy_from_slice(b"\x7fELF");
+        o[4] = 2;
+        o[5] = 1;
+        o[6] = 1;
+        let w16 = |o: &mut [u8], p: usize, v: u16| o[p..p + 2].copy_from_slice(&v.to_le_bytes());
+        let w32 = |o: &mut [u8], p: usize, v: u32| o[p..p + 4].copy_from_slice(&v.to_le_bytes());
+        let w64 = |o: &mut [u8], p: usize, v: u64| o[p..p + 8].copy_from_slice(&v.to_le_bytes());
+        w16(&mut o, 0x10, 2);
+        w16(&mut o, 0x12, 243);
+        w32(&mut o, 0x14, 1);
+        w64(&mut o, 0x18, ENTRY);
+        w64(&mut o, 0x20, 0x40);
+        w16(&mut o, 0x34, 64);
+        w16(&mut o, 0x36, 56);
+        w16(&mut o, 0x38, 1);
+        w32(&mut o, 0x40, 1);
+        w32(&mut o, 0x44, 5);
+        w64(&mut o, 0x48, off as u64);
+        w64(&mut o, 0x50, ENTRY);
+        w64(&mut o, 0x58, ENTRY);
+        w64(&mut o, 0x60, text.len() as u64);
+        w64(&mut o, 0x68, text.len() as u64);
+        w64(&mut o, 0x70, 0x1000);
+        o[off..].copy_from_slice(&text);
+        o
+    }
+
+    #[test]
+    fn unknown_stop_code_saves_limit_counters() {
+        // Previously this exit path returned without saving the counters, so
+        // instructions and syscalls run before it were not charged.
+        let module = Module::from_elf(tiny_elf(), &crate::ModuleConfig::new()).unwrap();
+        let cfg = RuntimeConfig { linux_stack: false, mem_size: 1 << 20, ..RuntimeConfig::default() };
+        let mut rt = Runtime::instantiate_with(&module, cfg, risky_core::host::Deny).unwrap();
+        let mut state = rt.limit_state().clone();
+        state.retired = 1234;
+        state.syscalls = 3;
+        let outcome = rt.unknown_stop(0x10000, &state);
+        assert!(matches!(
+            outcome,
+            RunOutcome::Trapped(Trap::IllegalInstruction { pc: 0x10000, raw: 0 })
+        ));
+        assert_eq!(rt.limit_state().retired, 1234);
+        assert_eq!(rt.limit_state().syscalls, 3);
+        assert_eq!(rt.cpu().instret, 1234);
     }
 }

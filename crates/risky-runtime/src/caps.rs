@@ -1,103 +1,126 @@
-//! Capability declarations, admission checks, and runtime mediation.
+//! Capability declarations, manifest admission, and runtime mediation.
 //!
-//! [`Caps`] defaults to no grants. [`Manifest`] describes guest requirements;
-//! validation checks that grants cover the declared kinds and scopes.
-//! [`Mediator`] handles allocation and syscall authorization, while the runtime
-//! adds path checks for `openat` and reports decisions through tracer hooks.
-//!
-//! The default mediator authorizes most operations by capability kind. Backend
-//! implementations remain responsible for resource-specific enforcement; declared
-//! ranges, operation sets, clock precision, and randomness sources are not a
-//! universal implementation of those policies. Custom operations need explicit
-//! host-side validation.
+//! [`Caps`] is the set granted to a guest and defaults to no grants.
+//! [`Manifest`] is the set a guest declares it requires;
+//! [`Manifest::validate`] checks kinds and scopes at runtime construction.
+//! During execution the runtime's [`CapMediator`] gates host allocation and
+//! syscalls by capability kind only, and the runtime adds a path check for
+//! `openat`. Scopes inside a capability are not applied to individual
+//! operations; resource-specific enforcement belongs to the syscall handler
+//! and filesystem adapter. See the crate-level "Capabilities" section.
 
 use std::ops::Range;
 use std::time::Duration;
 
-/// A capability declared by the guest or granted by the host.
+/// A capability granted by the host (in [`Caps`]) or required by a guest
+/// (in a [`Manifest`]).
 ///
-/// Admission checks validate declared scopes; execution-time enforcement depends
-/// on the mediator and host adapter. See the module-level enforcement notes.
+/// During execution, the runtime checks whether a grant of the required
+/// *kind* exists (see [`syscall_required_cap`]) and, for file syscalls, the
+/// `File` paths and operations. The fields of each variant are scopes that
+/// [`Manifest::validate`] compares; unless a variant says otherwise, the
+/// runtime does not apply them to guest operations.
 #[derive(Clone, Debug)]
 pub enum Cap {
-    /// Declared guest memory ranges, used during manifest validation.
-    /// The default mediator checks for this capability before host allocation;
-    /// actual accesses are bounded by the memory backend and its permissions.
-    /// The mediator does not enforce these ranges on individual accesses.
+    /// Allows [`Runtime::host_alloc`](crate::Runtime::host_alloc). The
+    /// ranges are not checked against allocations or guest memory accesses;
+    /// the memory backend's own mappings and permissions bound guest
+    /// accesses.
     Mem {
-        /// Guest address range readable by the plugin.
+        /// Declared readable guest address range.
         read: Range<u64>,
-        /// Guest address range writable by the plugin.
+        /// Declared writable guest address range.
         write: Range<u64>,
     },
-    /// Guest may open host files matching these patterns, with the
-    /// given operation set.
+    /// Allows `openat`, `unlinkat`, and the path form of `newfstatat` for
+    /// normalized guest paths that match one of `paths`, when `ops` includes
+    /// what the call needs (see [`Caps::allows_file`]). Operations on
+    /// descriptors that are already open are not checked again.
     File {
-        /// Host paths the plugin can open.
+        /// Patterns matched against the normalized guest path (as the
+        /// guest names it, not a host path).
         paths: Vec<PathPattern>,
-        /// Operations (read / write / stat) the plugin can perform on
-        /// matching paths.
+        /// Operations allowed on matching paths.
         ops: FileOps,
     },
-    /// Guest may dial these network endpoints and listen on these
-    /// host ports.
+    /// Allows the socket-family syscalls (`socket`, `socketpair`, `bind`,
+    /// `listen`, `accept`, `connect`, `sendto`, `recvfrom`) by kind. Targets
+    /// and ports are not checked by the runtime; [`Caps::allows_dial`] and
+    /// [`Caps::allows_listen`] are helpers for handlers that want to.
     Net {
-        /// Remote endpoints the plugin can dial.
+        /// Declared remote endpoints.
         dial: Vec<NetTarget>,
-        /// Host ports the plugin can bind / listen on.
+        /// Declared listen ports.
         listen: Vec<u16>,
     },
-    /// Guest may invoke sub-plugins whose module hash matches.
-    /// Empty `Vec` = no children allowed.
+    /// Allows `clone` and `execve` by kind. The allowlist is not checked by
+    /// the runtime, so an empty `children` list still allows both calls.
     Spawn {
-        /// Hash-allowlist of sub-plugin modules the plugin may invoke.
+        /// Declared allowlist of child module hashes.
         children: Vec<ModuleHash>,
     },
-    /// Clock precision the guest sees (coarse for side-channel
-    /// mitigation; finer for plugins that need real timing).
+    /// Allows `clock_gettime` and `gettimeofday` by kind. The runtime does
+    /// not coarsen clocks to `resolution`; what the guest reads is up to the
+    /// handler (`LinuxLike` always returns 0).
     Time {
-        /// Granularity at which the plugin sees the clock.
+        /// Declared clock resolution.
         resolution: Duration,
     },
-    /// Randomness source — host entropy or a deterministic seed for
-    /// replayable test runs.
+    /// Allows `getrandom` by kind. The runtime does not select the source;
+    /// the bytes come from the handler (`LinuxLike` returns zeros).
     Rng {
-        /// Underlying randomness source the host exposes.
+        /// Declared randomness source.
         source: RngSource,
     },
-    /// Instruction budget per invocation. `0` = unlimited (matches
-    /// the [`Limits`](crate::Limits) convention).
+    /// Declared instruction budget, compared only by manifest validation.
+    /// No syscall maps to this kind and the runtime does not enforce it; set
+    /// [`Limits::instruction_limit`](crate::Limits::instruction_limit) for an
+    /// enforced budget. `0` = unlimited.
     Cycles {
-        /// Maximum retired instructions; `0` = unlimited.
+        /// Declared maximum retired instructions; `0` = unlimited.
         max: u64,
     },
 }
 
-/// File path matching for [`Cap::File`].
+/// Path pattern for [`Cap::File`].
+///
+/// [`PathPattern::matches`] compares strings as given. The runtime
+/// normalizes a guest path with [`normalize_guest_path`] before matching it
+/// (see [`Caps::allows_file`]).
 #[derive(Clone, Debug)]
 pub enum PathPattern {
-    /// Match an exact host path.
+    /// Matches exactly this string.
     Exact(String),
-    /// Match any host path starting with this prefix. An empty prefix
-    /// matches every path — used by [`Caps::permissive_legacy`].
+    /// Matches any string that starts with this one. `Prefix("/data")`
+    /// also matches `"/database"`; include the trailing `/` to match a
+    /// directory. An empty prefix matches everything.
     Prefix(String),
-    /// Shell-style glob (e.g. `/var/log/*.log`). Glob matching is
-    /// implemented by the mediator.
+    /// Shell-style glob over bytes: `*` matches any run of bytes,
+    /// **including `/`**, and `?` matches exactly one byte. There are no
+    /// character classes or escapes.
     Glob(String),
 }
 
 impl PathPattern {
-    /// Wildcard pattern matching every path. Equivalent to
-    /// `PathPattern::Prefix(String::new())`.
+    /// A pattern matching every path: `PathPattern::Prefix(String::new())`.
     #[must_use]
     pub fn any() -> Self {
         PathPattern::Prefix(String::new())
     }
 
-    /// Does this pattern match `path`? `Exact` is string equality,
-    /// `Prefix` is `starts_with` (so `Prefix("")` matches everything), and
-    /// `Glob` supports `*` (any run, non-`/`-crossing is *not* enforced) and
-    /// `?` (any single char).
+    /// Whether `path` matches: string equality for `Exact`, `starts_with`
+    /// for `Prefix`, and the glob rules above for `Glob`.
+    ///
+    /// ```
+    /// use risky_runtime::PathPattern;
+    ///
+    /// assert!(PathPattern::Prefix("/data/".into()).matches("/data/in.txt"));
+    /// assert!(PathPattern::Glob("/logs/*.txt".into()).matches("/logs/a/b.txt"));
+    /// // `matches` does not normalize; the runtime normalizes first.
+    /// assert!(PathPattern::Prefix("/data/".into()).matches("/data/../secret"));
+    /// let normalized = risky_runtime::normalize_guest_path("/data/../secret");
+    /// assert!(!PathPattern::Prefix("/data/".into()).matches(&normalized));
+    /// ```
     #[must_use]
     pub fn matches(&self, path: &str) -> bool {
         match self {
@@ -107,11 +130,11 @@ impl PathPattern {
         }
     }
 
-    /// Does this pattern (a *grant*) cover every path that
-    /// `required` (a manifest requirement) can match?
+    /// Whether this pattern (a grant) matches every path that `required`
+    /// (a manifest requirement) can match.
     ///
-    /// Conservative — returns `false` whenever coverage can't be proven
-    /// cheaply. What is proven:
+    /// Conservative: returns `false` whenever coverage is not established
+    /// by one of these rules:
     ///
     /// - identical patterns cover each other;
     /// - `Prefix(g)` covers `Exact(p)` / `Prefix(p)` when `p` starts
@@ -174,28 +197,32 @@ fn glob_match(pat: &[u8], text: &[u8]) -> bool {
     p == pat.len()
 }
 
-/// Operation set for [`Cap::File`]. Each field independently grants
-/// the corresponding host filesystem op.
+/// File operations for [`Cap::File`].
+///
+/// The runtime checks them when a path is opened, unlinked, or stat'ed
+/// (see [`Caps::allows_file`]), and [`Manifest::validate`] compares them
+/// with [`FileOps::covers`]. `read` and `write` on an open descriptor are not
+/// checked again; a read-only filesystem backend remains the stronger
+/// guarantee against writes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct FileOps {
-    /// Permit reading file contents (`read`, `pread`, `readv`, …).
+    /// Declares reading file contents.
     pub read: bool,
-    /// Permit writing file contents (`write`, `pwrite`, `writev`, …).
+    /// Declares writing, creating, or truncating files.
     pub write: bool,
-    /// Permit metadata queries (`stat`, `fstat`, `access`, …).
+    /// Declares metadata queries.
     pub stat: bool,
 }
 
 impl FileOps {
-    /// `stat` only — guest can check existence but not read or write.
+    /// `stat` only.
     pub const STAT: Self = Self { read: false, write: false, stat: true };
-    /// Read + stat.
+    /// `read` and `stat`.
     pub const READ: Self = Self { read: true, write: false, stat: true };
-    /// Full filesystem access: read + write + stat.
+    /// `read`, `write`, and `stat`.
     pub const ALL: Self = Self { read: true, write: true, stat: true };
 
-    /// Does this op set (a grant) include every op that
-    /// `required` asks for?
+    /// Whether every flag set in `required` is also set in `self`.
     #[must_use]
     pub const fn covers(self, required: Self) -> bool {
         (self.read || !required.read)
@@ -207,52 +234,80 @@ impl FileOps {
 /// Network endpoint for [`Cap::Net`].
 #[derive(Clone, Debug)]
 pub enum NetTarget {
-    /// Specific host (DNS name or literal IP) and port.
+    /// Host name or literal address, compared as a string, and a port.
+    /// Port 0 is not a wildcard.
     Host(String, u16),
-    /// CIDR block (e.g. `"10.0.0.0/8"`).
+    /// A CIDR string such as `"10.0.0.0/8"`. It is compared as a string
+    /// only; no address arithmetic is performed.
     Cidr(String),
-    /// Any endpoint — used by [`Caps::permissive_legacy`].
+    /// Any endpoint.
     Any,
 }
 
-/// Module identity for [`Cap::Spawn`]. SHA-256 of the canonical ELF
-/// bytes; computed by the embedder.
+/// Module identity for [`Cap::Spawn`]: 32 bytes chosen by the embedder,
+/// conventionally the SHA-256 of the child's ELF bytes. The runtime never
+/// computes or checks it.
 pub type ModuleHash = [u8; 32];
 
-/// Source of randomness for [`Cap::Rng`].
+/// Declared randomness source for [`Cap::Rng`]. The runtime does not use
+/// it to produce random bytes; the syscall handler does that.
 #[derive(Clone, Debug)]
 pub enum RngSource {
-    /// Real host entropy (e.g. `/dev/urandom`).
+    /// Host entropy.
     HostEntropy,
-    /// Deterministic stream from a fixed seed — for replay-correct
-    /// test runs.
+    /// A deterministic stream from a fixed seed. [`Manifest::validate`]
+    /// treats any seed as covering any other.
     Deterministic {
-        /// Seed initializing the deterministic PRNG.
+        /// Seed for the deterministic stream.
         seed: u64,
     },
 }
 
-/// Set of capabilities granted to a plugin at instantiation.
+/// Capabilities granted to a guest, fixed when the runtime is constructed.
 ///
-/// Construct via [`Caps::empty`] for default-deny behavior. Add individual
-/// grants with [`Caps::grant`]. [`Caps::permissive_legacy`] explicitly grants
-/// broad access for trusted workloads.
+/// [`Caps::empty`] (the default) denies host allocation and every syscall that
+/// maps to a capability kind. Add grants with [`Caps::grant`]. Grants are only
+/// ever added; a set has no deny entries.
+///
+/// ```
+/// use risky_runtime::{Cap, Caps, FileOps, Manifest, PathPattern};
+///
+/// let caps = Caps::empty().grant(Cap::File {
+///     paths: vec![PathPattern::Prefix("/data/".into())],
+///     ops: FileOps::READ,
+/// });
+/// // File syscalls are allowed only for covered paths and operations.
+/// assert!(caps.allows_file("/data/input.txt", FileOps::READ));
+/// assert!(!caps.allows_file("/data/input.txt", FileOps::ALL));
+/// assert!(!caps.allows_file("/data/../etc/passwd", FileOps::READ));
+///
+/// // Construction fails if the guest's manifest requires more than this.
+/// let needs_write = Manifest::empty().requires(Cap::File {
+///     paths: vec![PathPattern::Prefix("/data/".into())],
+///     ops: FileOps::ALL,
+/// });
+/// assert!(needs_write.validate(&caps).is_err());
+/// ```
 #[derive(Clone, Debug, Default)]
 pub struct Caps {
     granted: Vec<Cap>,
 }
 
 impl Caps {
-    /// Construct a capability set with no grants. This is the default.
+    /// A set with no grants. Same as [`Caps::default`].
     #[must_use]
     pub fn empty() -> Self {
         Self::default()
     }
 
-    /// Grant permissive capabilities for trusted workloads.
+    /// One grant of every kind, for trusted workloads only.
     ///
-    /// This is an explicit opt-in convenience; default configurations use
-    /// [`Caps::empty`]. Prefer individual grants for untrusted guests.
+    /// Contains `Mem` over all addresses, `File` with [`PathPattern::any`]
+    /// and [`FileOps::ALL`], `Net` with [`NetTarget::Any`] and no listen
+    /// ports, `Spawn` with an empty allowlist, `Time` at 1 ns,
+    /// `Rng` from host entropy, and `Cycles` with `u64::MAX`. Because the
+    /// runtime gates by kind, this allows every gated syscall and
+    /// `host_alloc`.
     #[must_use]
     pub fn permissive_legacy() -> Self {
         Self {
@@ -268,22 +323,22 @@ impl Caps {
         }
     }
 
-    /// Append one grant. Fluent — chain via
-    /// `Caps::empty().grant(...).grant(...)`.
+    /// Add `cap` to the set and return it. Grants of the same kind
+    /// accumulate.
     #[must_use]
     pub fn grant(mut self, cap: Cap) -> Self {
         self.granted.push(cap);
         self
     }
 
-    /// Iterate all granted caps in declaration order.
+    /// The grants, in the order they were added.
     pub fn iter(&self) -> impl Iterator<Item = &Cap> {
         self.granted.iter()
     }
 
-    /// Is `path` within the scope of some granted [`Cap::File`]? True
-    /// iff at least one `Cap::File` carries a [`PathPattern`] matching `path`.
-    /// (`permissive_legacy` grants `PathPattern::any()`, so it matches all.)
+    /// Whether any granted [`Cap::File`] has a [`PathPattern`] that
+    /// matches `path` as given, without normalization or `FileOps`. The
+    /// runtime uses [`Caps::allows_file`] instead.
     #[must_use]
     pub fn allows_file_path(&self, path: &str) -> bool {
         self.iter().any(|c| match c {
@@ -292,13 +347,35 @@ impl Caps {
         })
     }
 
-    /// Is dialing `host:port` within the scope of some granted
-    /// [`Cap::Net`]? `NetTarget::Any` matches everything; `Host` matches
-    /// by exact name + port; `Cidr` is matched literally by string (no
-    /// CIDR math here — conservative, real subnet checks are the
-    /// embedder's `Dialer`). The check runs on the *name* the guest
-    /// asked for, before any DNS resolution, so name-scoped grants can't
-    /// be bypassed via a resolver.
+    /// Whether one granted [`Cap::File`] both matches `path` and includes
+    /// every operation in `ops`. This is the check the runtime applies to
+    /// guest paths for `openat`, `unlinkat`, and `newfstatat`.
+    ///
+    /// `path` is first normalized with [`normalize_guest_path`], so `.` and
+    /// `..` segments cannot move a path into or out of a pattern's scope.
+    /// A pattern also matches a directory named without its trailing slash:
+    /// `Prefix("/data/")` covers `/data`, so the directory itself can be
+    /// opened and listed.
+    #[must_use]
+    pub fn allows_file(&self, path: &str, ops: FileOps) -> bool {
+        let path = normalize_guest_path(path);
+        let as_dir = format!("{path}/");
+        self.iter().any(|c| match c {
+            Cap::File { paths, ops: granted } => {
+                granted.covers(ops) && paths.iter().any(|p| p.matches(&path) || p.matches(&as_dir))
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether any granted [`Cap::Net`] lists a dial target matching
+    /// `host:port`: [`NetTarget::Any`] matches everything, `Host` requires
+    /// string-equal `host` and equal `port`, and `Cidr` matches only if its
+    /// string equals `host`.
+    ///
+    /// The runtime does not call this; it is for syscall handlers or network
+    /// adapters. Call it with the name the guest requested, before
+    /// resolution, if grants are written as host names.
     #[must_use]
     pub fn allows_dial(&self, host: &str, port: u16) -> bool {
         self.iter().any(|c| match c {
@@ -311,8 +388,9 @@ impl Caps {
         })
     }
 
-    /// Is binding/listening on `port` within some granted
-    /// [`Cap::Net`]?
+    /// Whether any granted [`Cap::Net`] lists `port` in `listen`. The
+    /// runtime does not call this; it is for syscall handlers or network
+    /// adapters.
     #[must_use]
     pub fn allows_listen(&self, port: u16) -> bool {
         self.iter().any(|c| match c {
@@ -321,36 +399,34 @@ impl Caps {
         })
     }
 
-    /// Number of grants in the set.
+    /// Number of grants, counting each [`Caps::grant`] call.
     #[must_use]
     pub fn len(&self) -> usize {
         self.granted.len()
     }
 
-    /// True if no caps are granted (default-deny baseline).
+    /// Whether the set has no grants.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.granted.is_empty()
     }
 }
 
-/// An allocation or syscall authorization request presented to the mediator.
-///
-/// The runtime additionally checks guest paths for `openat`.
+/// An operation presented to a [`Mediator`] and reported to
+/// [`Tracer::on_cap_check`](crate::Tracer::on_cap_check).
 #[derive(Debug, Clone, Copy)]
 pub enum CapCheck {
-    /// Host wants to carve `len` bytes from the guest mmap region
-    /// (via `Runtime::host_alloc`). Gated on [`Cap::Mem`].
+    /// [`Runtime::host_alloc`](crate::Runtime::host_alloc) was called. The
+    /// default mediator allows it if any [`Cap::Mem`] is granted.
     MemAlloc {
         /// Requested allocation length in bytes.
         len: u64,
     },
-    /// The guest issued a boundary-crossing syscall. `nr` is the
-    /// syscall number; `args` are `a0..a5`. Gated on the capability kind the
-    /// syscall maps to (see [`syscall_required_cap`]) — `openat`→`File`,
-    /// `connect`→`Net`, etc. Non-boundary syscalls (`write`/`exit`/`brk`/…)
-    /// are always allowed. Argument-scoped checks (which path, which host)
-    /// belong to the host adapter; this check gates by capability kind.
+    /// The guest executed `ECALL` in userspace mode. Presented for every
+    /// syscall, not only gated ones. The default mediator allows calls for
+    /// which [`syscall_required_cap`] returns `None` and otherwise requires
+    /// a grant of the returned kind. For file syscalls, the runtime then also
+    /// applies [`Caps::allows_file`] to the path argument.
     Syscall {
         /// RV64 Linux syscall number (`a7`).
         nr: u64,
@@ -359,14 +435,71 @@ pub enum CapCheck {
     },
 }
 
-/// Map a RV64 (asm-generic) Linux syscall number to the [`Cap`] kind it
-/// requires, or `None` if it does not cross the trust boundary (always
-/// allowed). Capability semantics gate at *acquisition*: `openat` needs
-/// `File`, but `read`/`write`/`close` on an already-open fd do not.
+/// Resolve a guest path to the absolute path the built-in filesystem
+/// adapters open.
+///
+/// Repeated `/` and `.` segments are dropped, `..` removes the previous
+/// segment (`..` at `/` stays at `/`, as on Linux), and a relative path is
+/// resolved from `/`, which is always the guest's working directory. The
+/// result starts with `/` and has no trailing slash. This matches
+/// `risky_syscall::vfs_v2::normalize_guest_path`, which `MountTable` uses for
+/// routing, so a scope check and the filesystem agree on the target. The
+/// normalization is textual: a symlink inside a mounted host directory can
+/// still lead elsewhere inside that mount.
+///
+/// ```
+/// use risky_runtime::normalize_guest_path;
+///
+/// assert_eq!(normalize_guest_path("/data/x/../secret"), "/data/secret");
+/// assert_eq!(normalize_guest_path("x//./y/"), "/x/y");
+/// assert_eq!(normalize_guest_path("/../etc"), "/etc");
+/// ```
+#[must_use]
+pub fn normalize_guest_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            name => parts.push(name),
+        }
+    }
+    if parts.is_empty() {
+        return "/".to_string();
+    }
+    parts.iter().fold(String::with_capacity(path.len() + 1), |mut out, part| {
+        out.push('/');
+        out.push_str(part);
+        out
+    })
+}
+
+/// The [`Cap`] kind name required for an RV64 (asm-generic) Linux syscall
+/// number, or `None` if the default mediator allows it unconditionally.
+///
+/// | Kind | Syscalls |
+/// | --- | --- |
+/// | `"File"` | `openat` (56), `unlinkat` (35) |
+/// | `"Net"` | `socket`, `socketpair`, `bind`, `listen`, `accept`, `connect`, `sendto`, `recvfrom` (198–203, 206, 207) |
+/// | `"Time"` | `clock_gettime` (113), `gettimeofday` (169) |
+/// | `"Rng"` | `getrandom` (278) |
+/// | `"Spawn"` | `clone` (220), `execve` (221) |
+///
+/// Every other number returns `None`. This includes I/O on already-open
+/// descriptors (`read`, `write`, `close`, `fstat`) and `newfstatat` (79),
+/// whose descriptor form (`AT_EMPTY_PATH` with an empty path) C libraries use
+/// to implement `fstat`. The runtime separately checks the path arguments of
+/// `openat`, `unlinkat`, and the path form of `newfstatat` against
+/// [`Cap::File`] scopes and operations; see [`Caps::allows_file`]. Other
+/// path-based calls, such as `faccessat` (48), `readlinkat` (78), `openat2`,
+/// and `statx`, are not checked, and a handler that services them must
+/// confine them itself.
 #[must_use]
 pub fn syscall_required_cap(nr: u64) -> Option<&'static str> {
     match nr {
-        56 => Some("File"),                       // openat
+        56 | 35 => Some("File"),                  // openat / unlinkat
         198 | 199 | 200 | 201 | 202 | 203 | 206 | 207 => Some("Net"),
         // socket/socketpair/bind/listen/accept/connect/sendto/recvfrom
         113 | 169 => Some("Time"),                // clock_gettime / gettimeofday
@@ -376,25 +509,20 @@ pub fn syscall_required_cap(nr: u64) -> Option<&'static str> {
     }
 }
 
-/// Mediator verdict for a [`CapCheck`].
+/// A [`Mediator`]'s verdict on a [`CapCheck`].
 #[derive(Debug, Clone)]
 pub enum CapDecision {
-    /// Action allowed.
+    /// The operation proceeds.
     Allow,
-    /// Action denied with the given reason. The caller is
-    /// responsible for surfacing the denial to the guest (e.g.,
-    /// returning `-EPERM` from a syscall, or an alloc error from
-    /// `host_alloc`).
+    /// The operation is skipped. For a syscall, the runtime sets `a0` to
+    /// `-EPERM` (-1), advances past the `ECALL`, and the guest continues;
+    /// for `host_alloc`, it returns [`AllocError::Denied`](crate::AllocError::Denied).
     Deny(DenyReason),
-    /// action denied **and the run must abort**. A syscall gate
-    /// returning `Halt` ends the run with
-    /// [`RunOutcome::Halted`](crate::RunOutcome::Halted) instead of
-    /// letting the guest continue past an `-EPERM`. Enable for the
-    /// built-in mediator via
-    /// [`RuntimeConfig::halt_on_cap_deny`](crate::RuntimeConfig::halt_on_cap_deny);
-    /// custom [`Mediator`]s may return it directly. Outside a run
-    /// (`host_alloc`), `Halt` degrades to a deny — there is no run to
-    /// abort.
+    /// The operation is skipped and, for a syscall, the run ends with
+    /// [`RunOutcome::Halted`](crate::RunOutcome::Halted). The runtime
+    /// produces this from a denial when
+    /// [`RuntimeConfig::halt_on_cap_deny`](crate::RuntimeConfig::halt_on_cap_deny)
+    /// is set. For `host_alloc` it is treated as `Deny`.
     Halt(DenyReason),
 }
 
@@ -406,9 +534,10 @@ pub enum DenyReason {
         /// Name of the missing cap kind (`"Mem"`, `"File"`, …).
         cap_kind: &'static str,
     },
-    /// The capability was granted, but the specific request fell
-    /// outside its bounds (e.g., path didn't match, addr range
-    /// outside Cap::Mem's spans).
+    /// The kind was granted but the request is outside its scope. The
+    /// runtime produces this for file syscalls whose path is unreadable,
+    /// relative to a directory descriptor, or not covered by a granted
+    /// [`Cap::File`] with the needed operations.
     OutOfScope {
         /// Human-readable description of the scope mismatch.
         detail: String,
@@ -428,36 +557,43 @@ impl std::fmt::Display for DenyReason {
     }
 }
 
-/// Decide whether a host allocation or guest syscall may proceed.
+/// Policy that decides whether a host allocation or guest syscall may
+/// proceed.
 ///
-/// The runtime invokes this boundary before dispatch and exposes the decision
-/// to tracing. A custom mediator can inspect syscall arguments and apply
-/// additional policy.
+/// A [`Runtime`](crate::Runtime) always uses a [`CapMediator`] built from
+/// [`RuntimeConfig::caps`](crate::RuntimeConfig::caps); there is currently no
+/// API to install a different `Mediator` in a runtime. The trait is public so
+/// hosts can evaluate the same decisions elsewhere, for example in a custom
+/// syscall handler.
 pub trait Mediator: Send + Sync {
-    /// Return whether `op` is permitted, given the policy this
-    /// mediator encodes.
+    /// Decide `op`. Called before the operation runs.
     fn check(&self, op: CapCheck) -> CapDecision;
 }
 
-/// Default [`Mediator`] — interprets a [`Caps`] set directly.
+/// The [`Mediator`] used by every runtime: decides by capability kind
+/// against a [`Caps`] set.
 ///
-/// `MemAlloc` is allowed iff at least one [`Cap::Mem`] grant exists.
-/// (The mediator does not verify that the returned address
-/// falls inside the granted range — `mmap` chooses the address, so
-/// the check would have to be post-hoc.)
+/// - `MemAlloc` is allowed if any [`Cap::Mem`] is granted. The address and
+///   length are not checked against its ranges.
+/// - `Syscall` is allowed if [`syscall_required_cap`] returns `None` or a
+///   grant of the returned kind exists; otherwise it is denied with
+///   [`DenyReason::NotGranted`].
+///
+/// It never returns `Halt` and never inspects syscall arguments; the
+/// runtime's `openat` path check and halt escalation happen after it.
 #[derive(Debug, Clone)]
 pub struct CapMediator {
     caps: Caps,
 }
 
 impl CapMediator {
-    /// Build a mediator from a granted [`Caps`] set.
+    /// A mediator for the given grants.
     #[must_use]
     pub fn new(caps: Caps) -> Self {
         Self { caps }
     }
 
-    /// Inspect the underlying caps.
+    /// The grants this mediator decides against.
     #[must_use]
     pub fn caps(&self) -> &Caps {
         &self.caps
@@ -490,73 +626,81 @@ impl Mediator for CapMediator {
     }
 }
 
-/// Declaration of the capabilities a plugin requires.
+/// Capabilities a guest declares it requires.
 ///
-/// At [`Runtime::instantiate`](crate::Runtime::instantiate) the host's
-/// granted [`Caps`] are validated against the manifest — if the
-/// plugin requires `Cap::File` but the host hasn't granted any
-/// `Cap::File`, instantiation fails fast with a clear error instead
-/// of the guest hitting a denial mid-execution.
+/// Every runtime constructor that takes a [`RuntimeConfig`](crate::RuntimeConfig)
+/// calls [`Manifest::validate`] against the granted [`Caps`] before allocating
+/// memory, and fails with
+/// [`RuntimeError::ManifestUnsatisfied`](crate::RuntimeError::ManifestUnsatisfied)
+/// if a requirement is not covered. The snapshot constructors do not validate.
 ///
-/// Validation checks kind **and scope**: a required
-/// `Cap::File` for `/tmp/safe/` is only satisfied by a grant whose
-/// path patterns cover that prefix (see [`Manifest::validate`] for
-/// the per-kind rules).
-///
-/// Currently constructed inline via the fluent API:
+/// A manifest is an admission check only: it never grants anything, and
+/// passing validation does not narrow what the guest may do at run time.
 ///
 /// ```
-/// # use risky_runtime::{Cap, FileOps, Manifest, PathPattern};
-/// let m = Manifest::empty()
+/// use risky_runtime::{Cap, Caps, FileOps, Manifest, ManifestError, PathPattern};
+///
+/// let manifest = Manifest::empty()
 ///     .requires(Cap::Cycles { max: 10_000_000 })
 ///     .requires(Cap::File {
 ///         paths: vec![PathPattern::Prefix("/tmp/safe/".into())],
 ///         ops: FileOps::READ,
 ///     });
-/// ```
 ///
-/// Manifests are constructed programmatically using this API.
+/// let granted = Caps::empty()
+///     .grant(Cap::Cycles { max: 50_000_000 })
+///     .grant(Cap::File { paths: vec![PathPattern::Prefix("/tmp/".into())], ops: FileOps::READ });
+/// assert!(manifest.validate(&granted).is_ok());
+///
+/// let narrower = Caps::empty()
+///     .grant(Cap::Cycles { max: 50_000_000 })
+///     .grant(Cap::File { paths: vec![PathPattern::Prefix("/tmp/safe/x/".into())], ops: FileOps::READ });
+/// assert!(matches!(
+///     manifest.validate(&narrower),
+///     Err(ManifestError::OutOfScope { cap_kind: "File", .. })
+/// ));
+/// ```
 #[derive(Clone, Debug, Default)]
 pub struct Manifest {
     required: Caps,
 }
 
 impl Manifest {
-    /// Empty manifest — the plugin requires no capabilities. The
-    /// default; validation against any granted [`Caps`] succeeds.
+    /// A manifest with no requirements. Validates against any [`Caps`].
     #[must_use]
     pub fn empty() -> Self {
         Self::default()
     }
 
-    /// Declare that the plugin requires this capability. Chains
-    /// fluently.
+    /// Add a requirement and return the manifest.
     #[must_use]
     pub fn requires(mut self, cap: Cap) -> Self {
         self.required = self.required.grant(cap);
         self
     }
 
-    /// View the required-caps set.
+    /// The requirements, as a [`Caps`] set.
     #[must_use]
     pub fn required(&self) -> &Caps {
         &self.required
     }
 
-    /// True if no requirements are declared.
+    /// Whether no requirements are declared.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.required.is_empty()
     }
 
-    /// Verify the granted [`Caps`] satisfy every requirement, by kind
-    /// **and scope**.
+    /// Check that `granted` covers every requirement, by kind and scope.
+    /// Requirements are checked in the order they were added and the first
+    /// failure is returned.
     ///
-    /// A requirement with no same-kind grant fails with
-    /// [`ManifestError::Unsatisfied`]. A requirement whose scope is not
-    /// covered by the same-kind grants fails with
-    /// [`ManifestError::OutOfScope`]. Per-kind coverage rules
-    /// (conservative — unprovable coverage is treated as a mismatch):
+    /// # Errors
+    ///
+    /// [`ManifestError::Unsatisfied`] if no grant has the required kind;
+    /// [`ManifestError::OutOfScope`] if same-kind grants exist but none
+    /// covers the requirement's scope. Coverage is conservative; anything
+    /// not established by these rules is a mismatch:
     ///
     /// - **Mem** — required read/write ranges contained in one grant's
     ///   ranges.
@@ -573,8 +717,9 @@ impl Manifest {
     ///   required.
     /// - **Rng** — some grant has the same source kind (the seed of a
     ///   deterministic source is a replay parameter, not a scope).
-    /// - **Cycles** — some grant's budget is `>=` the required budget;
-    ///   `0` and `u64::MAX` both read as unlimited.
+    /// - **Cycles** — some grant is unlimited (`0` or `u64::MAX`), or the
+    ///   requirement is finite and some grant's budget is `>=` it. An
+    ///   unlimited requirement (`0`) needs an unlimited grant.
     pub fn validate(&self, granted: &Caps) -> Result<(), ManifestError> {
         for req in self.required.iter() {
             let kind = cap_kind_name(req);
@@ -714,19 +859,16 @@ const fn cycles_unlimited(max: u64) -> bool {
     max == 0 || max == u64::MAX
 }
 
-/// Why a [`Manifest::validate`] check failed.
+/// Why [`Manifest::validate`] failed.
 #[derive(Debug, Clone)]
 pub enum ManifestError {
-    /// A required capability kind was not present in the granted
-    /// set at all.
+    /// No grant has the required kind.
     Unsatisfied {
         /// Name of the missing cap kind (`"Mem"`, `"File"`, …).
         cap_kind: &'static str,
     },
-    /// The capability kind was granted, but the required scope is not
-    /// covered by the grants — e.g. a required path prefix
-    /// outside every granted pattern, or a memory range wider than
-    /// granted.
+    /// Grants of the kind exist, but none covers the required scope, for
+    /// example a required path prefix outside every granted pattern.
     OutOfScope {
         /// Name of the cap kind whose scope check failed.
         cap_kind: &'static str,

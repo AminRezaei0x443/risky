@@ -1,43 +1,7 @@
-//! Typed wrappers around [`Runtime::call`].
+//! Typed calls into guest functions, built on [`Runtime::call`].
 //!
-//! [`Runtime::typed_call`] does the RISC-V calling-convention marshalling
-//! automatically: each argument's `HostArg` impl writes itself into the
-//! next free register slot(s) and, for buffer types, allocates guest
-//! memory via the host-driven mmap path. The return value comes back
-//! in `a0` unpacked through [`HostInt::from_ret`]. A
-//! [`TypedCallResult`] mirrors [`CallResult`] but with a typed
-//! `Returned` variant.
-//!
-//! Most embedders use the [`crate::declare_calls!`] macro, which emits
-//! one wrapper function per declared signature. The direct
-//! `typed_call` API is also usable for one-offs or cases the macro
-//! can't express.
-//!
-//! # Supported argument types
-//!
-//! - **Single-register primitives** (`HostInt`): `u8`/`u16`/`u32`/`u64`,
-//!   `i8`/`i16`/`i32`/`i64`, `usize`/`isize`, `bool`, `()`. RV64 sign-
-//!   extends signed values smaller than XLEN.
-//! - **Byte slices** (`&[u8]`, `&str`): two register slots `(ptr, len)`.
-//!   The wrapper allocates guest memory via [`Runtime::host_alloc`],
-//!   copies the host bytes in, hands the guest `(ptr, len)`, then frees
-//!   on return (LIFO order so the bump allocator reclaims fully).
-//!
-//! # Return types
-//!
-//! Single-register `HostInt` for v1. Buffer returns (`Vec<u8>`,
-//! `String`) are tracked as a follow-up — they need a caller-allocated
-//! convention or guest cooperation.
-//!
-//! # Handler support
-//!
-//! `typed_call` is generic over the syscall handler `H` — any
-//! `SyscallHandler` works for primitive-only calls. Buffer args
-//! (`&[u8]`, `&str`) route through [`SyscallHandler::host_alloc`],
-//! whose default impl returns [`AllocError::Unsupported`] —
-//! [`LinuxLike`] overrides it with mmap-backed allocation. Custom
-//! handlers that want buffer support implement `host_alloc` /
-//! `host_free` themselves.
+//! The public contract is documented on [`Runtime::typed_call`] and
+//! [`crate::declare_calls!`].
 
 use crate::Module;
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -46,38 +10,43 @@ use crate::runtime::{CallError, CallResult, CallTarget, Runtime};
 use risky_core::host::{AllocError, SyscallHandler};
 use risky_core::{LoaderMemory, Trap};
 
-/// Outcome of [`Runtime::typed_call`] / a
-/// [`declare_calls!`](crate::declare_calls)-generated wrapper.
-/// Mirrors [`CallResult`] but with `Returned` carrying a value of
-/// the requested host type.
+/// Outcome of [`Runtime::typed_call`] or a
+/// [`declare_calls!`](crate::declare_calls) wrapper: [`CallResult`] with the
+/// returned value converted to `T`.
 #[derive(Debug, Clone)]
 pub enum TypedCallResult<T> {
-    /// Guest returned. `Returned(T)` is the typed unpacking of `a0`.
+    /// The function returned; the value is [`HostInt::from_ret`] of `a0`
+    /// (`a1` is discarded).
     Returned(T),
-    /// Guest invoked the exit syscall mid-call.
+    /// See [`CallResult::Exited`].
     Exited(i32),
-    /// Guest tripped a trap the runtime doesn't translate back into a
-    /// return (illegal instruction, misalignment, page fault).
+    /// See [`CallResult::Trapped`].
     Trapped(Trap),
-    /// Hit a resource limit before returning.
+    /// See [`CallResult::LimitReached`].
     LimitReached(&'static str),
-    /// The capability layer hard-aborted the call — see
-    /// [`RunOutcome::Halted`](crate::RunOutcome::Halted).
+    /// See [`CallResult::Halted`].
     Halted(crate::DenyReason),
+    /// See [`CallResult::TestSignal`].
+    TestSignal {
+        /// Raw value read from `tohost`.
+        raw: u64,
+    },
 }
 
-/// Error from a typed call. Covers symbol lookup, host-side allocation,
-/// and guest-memory writes for buffer args.
+/// Errors that prevent a typed call from starting the guest.
 #[derive(Debug)]
 pub enum TypedCallError {
-    /// Symbol not found in the module's exports.
+    /// The symbol is not in the module's ELF symbol table.
     UnknownSymbol(String),
-    /// Host-driven `mmap` failed — guest mmap region is full.
+    /// [`Runtime::host_alloc`] failed while staging a `&[u8]` or `&str`
+    /// argument: [`AllocError::Denied`] without a `Cap::Mem` grant,
+    /// [`AllocError::Unsupported`] for handlers without host allocation, or
+    /// [`AllocError::OutOfMemory`] when the mmap region is exhausted.
     HostAlloc(AllocError),
-    /// Writing the staged buffer into guest memory faulted.
+    /// Copying a staged buffer into guest memory faulted.
     GuestMem(Trap),
-    /// More than 8 register slots were requested (RV64 register-only
-    /// fast path tops out at a0..a7).
+    /// The arguments need more than the eight argument registers
+    /// `a0..a7`. Each [`HostInt`] takes one register and each buffer two.
     TooManyArgs {
         /// Total register-slot count the caller tried to pack.
         requested: usize,
@@ -107,11 +76,19 @@ impl From<CallError> for TypedCallError {
     }
 }
 
-/// Host types that fit in a single RISC-V register. See module docs.
+/// A host value passed or returned in one 64-bit register.
+///
+/// Implemented for `u8`, `u16`, `u32`, `u64`, `usize`, `i8`, `i16`, `i32`,
+/// `i64`, `isize`, `bool`, and `()`. Arguments are widened to 64 bits as
+/// the RISC-V LP64 calling convention requires: signed values and `u32` are
+/// sign-extended (so `0x8000_0000u32` is passed as `0xffff_ffff_8000_0000`),
+/// and `u8`, `u16`, and `bool` are zero-extended. Returns are truncated with
+/// `as`; `bool` is `a0 != 0`, and `()` ignores the register (as an argument
+/// it still uses one register, holding 0).
 pub trait HostInt: Sized {
-    /// Pack `self` into a single u64 register slot.
+    /// Register value for `self`.
     fn into_arg(self) -> u64;
-    /// Unpack a u64 register value back into `Self`.
+    /// `Self` from a register value.
     fn from_ret(v: u64) -> Self;
 }
 
@@ -132,7 +109,20 @@ macro_rules! impl_host_int_signed {
     )*};
 }
 
-impl_host_int_unsigned!(u8, u16, u32, u64, usize);
+impl_host_int_unsigned!(u8, u16, u64, usize);
+
+// LP64: 32-bit values in 64-bit registers are sign-extended, including
+// `unsigned int`.
+impl HostInt for u32 {
+    #[inline]
+    fn into_arg(self) -> u64 {
+        self as i32 as i64 as u64
+    }
+    #[inline]
+    fn from_ret(v: u64) -> Self {
+        v as u32
+    }
+}
 impl_host_int_signed!(i8, i16, i32, i64, isize);
 
 impl HostInt for bool {
@@ -155,12 +145,16 @@ impl HostInt for () {
     fn from_ret(_: u64) -> Self {}
 }
 
-/// Mutable scratch space that arg-staging code writes into. Holds the
-/// up-to-8 register slots and a list of `(addr, len)` pairs for each
-/// `host_alloc`'d region — used to release allocations after the call.
+/// Register values and guest buffers staged for one typed call.
+///
+/// Created by [`HostArgs::stage`] and passed to [`HostArg::stage`]. Holds up
+/// to eight register values and the `(addr, len)` of each buffer allocated
+/// with [`Runtime::host_alloc`], which [`Runtime::typed_call`] frees after the
+/// call.
 pub struct StagedArgs {
     slots: [u64; 8],
     slots_len: usize,
+    /// `(addr, allocated length)` of each staged buffer.
     allocs: [(u64, u64); 8],
     allocs_len: usize,
 }
@@ -175,7 +169,7 @@ impl StagedArgs {
         }
     }
 
-    /// View the populated register slots as a slice (a0..a_N).
+    /// The staged register values, in `a0..` order.
     #[inline]
     pub fn as_slice(&self) -> &[u64] {
         &self.slots[..self.slots_len]
@@ -194,21 +188,27 @@ impl StagedArgs {
         Ok(())
     }
 
-    /// Push a `(ptr, len)` pair and track the allocation for later release.
+    /// Fail with `TooManyArgs` unless `n` more register slots are free.
     #[inline]
-    fn push_buf(&mut self, addr: u64, len: u64) -> Result<(), TypedCallError> {
-        if self.slots_len + 2 > 8 {
+    fn check_room(&self, n: usize) -> Result<(), TypedCallError> {
+        if self.slots_len + n > 8 {
             return Err(TypedCallError::TooManyArgs {
-                requested: self.slots_len + 2,
+                requested: self.slots_len + n,
             });
         }
+        Ok(())
+    }
+
+    /// Push a `(ptr, len)` pair and track the allocation (`alloc_len`
+    /// bytes at `addr`) for later release. The caller has checked room.
+    #[inline]
+    fn push_buf(&mut self, addr: u64, len: u64, alloc_len: u64) {
         self.slots[self.slots_len] = addr;
         self.slots[self.slots_len + 1] = len;
         self.slots_len += 2;
         // allocs always has room (≤ 4 since each buf takes 2 slots).
-        self.allocs[self.allocs_len] = (addr, len);
+        self.allocs[self.allocs_len] = (addr, alloc_len);
         self.allocs_len += 1;
-        Ok(())
     }
 
     /// Release every staged allocation, LIFO. Pairs with `host_alloc`
@@ -221,16 +221,28 @@ impl StagedArgs {
     }
 }
 
-/// One argument's-worth of work for [`Runtime::typed_call`]: knows its
-/// register footprint, how to write itself into the staging buffer
-/// (allocating guest memory if needed for buffer args).
+/// One argument of [`Runtime::typed_call`].
+///
+/// Implemented for every [`HostInt`] (one register) and for `&[u8]` and
+/// `&str` (two registers: guest pointer, then length in bytes). Buffer
+/// arguments are copied into memory from [`Runtime::host_alloc`], so they
+/// need a [`Cap::Mem`](crate::Cap::Mem) grant and a handler that supports
+/// host allocation (`LinuxLike` with `linux_stack`). An empty buffer is
+/// passed as a valid, non-null pointer to a one-byte allocation with length
+/// 0. The guest must not keep the pointer after returning; the buffer is
+/// freed after the call. A `&str` is passed without a NUL terminator.
 pub trait HostArg: Sized {
-    /// Number of `u64` register slots this arg occupies.
+    /// Number of registers this argument occupies.
     const SLOTS: usize;
-    /// Stage: append the arg's representation onto `staged`. May allocate
-    /// guest memory via `rt.host_alloc` for buffer types — that path
-    /// surfaces [`AllocError::Unsupported`] on handlers that don't
-    /// implement [`SyscallHandler::host_alloc`].
+    /// Append this argument's register values to `staged`, allocating and
+    /// filling guest memory for buffers.
+    ///
+    /// # Errors
+    ///
+    /// [`TypedCallError::HostAlloc`], [`TypedCallError::GuestMem`], or
+    /// [`TypedCallError::TooManyArgs`]. An implementation must free anything
+    /// it allocated for this argument before returning an error; buffers
+    /// already recorded in `staged` are freed by [`HostArgs::stage`].
     fn stage<H: SyscallHandler, M: LoaderMemory>(
         self,
         rt: &mut Runtime<H, M>,
@@ -263,11 +275,18 @@ impl HostArg for &[u8] {
         rt: &mut Runtime<H, M>,
         staged: &mut StagedArgs,
     ) -> Result<(), TypedCallError> {
+        staged.check_room(2)?;
         let len = self.len() as u64;
-        let addr = rt.host_alloc(len).map_err(TypedCallError::HostAlloc)?;
-        rt.write_guest(addr, self)
-            .map_err(TypedCallError::GuestMem)?;
-        staged.push_buf(addr, len)
+        // An empty buffer still gets a real allocation, so the guest sees a
+        // valid non-null pointer.
+        let alloc_len = len.max(1);
+        let addr = rt.host_alloc(alloc_len).map_err(TypedCallError::HostAlloc)?;
+        if let Err(trap) = rt.write_guest(addr, self) {
+            rt.host_free(addr, alloc_len);
+            return Err(TypedCallError::GuestMem(trap));
+        }
+        staged.push_buf(addr, len, alloc_len);
+        Ok(())
     }
 }
 
@@ -284,10 +303,15 @@ impl HostArg for &str {
     }
 }
 
-/// Tuple of [`HostArg`]s. Implemented for arities 0–8.
+/// A tuple of [`HostArg`]s, staged left to right into `a0..a7`.
+/// Implemented for tuples of 0 to 8 elements.
 pub trait HostArgs: Sized {
-    /// Stage every arg in the tuple into a fresh [`StagedArgs`],
-    /// allocating guest memory for buffer args.
+    /// Stage every element into a new [`StagedArgs`].
+    ///
+    /// # Errors
+    ///
+    /// The first error from [`HostArg::stage`]. Buffers staged before the
+    /// failing element are freed before returning.
     fn stage<H: SyscallHandler, M: LoaderMemory>(
         self,
         rt: &mut Runtime<H, M>,
@@ -315,7 +339,10 @@ macro_rules! impl_host_args_tuple {
             ) -> Result<StagedArgs, TypedCallError> {
                 let mut staged = StagedArgs::new();
                 $(
-                    <$ty as HostArg>::stage(self.$field, rt, &mut staged)?;
+                    if let Err(e) = <$ty as HostArg>::stage(self.$field, rt, &mut staged) {
+                        staged.release(rt);
+                        return Err(e);
+                    }
                 )+
                 Ok(staged)
             }
@@ -341,25 +368,43 @@ fn map_result<R: HostInt>(r: CallResult) -> TypedCallResult<R> {
         CallResult::Trapped(t) => TypedCallResult::Trapped(t),
         CallResult::LimitReached(s) => TypedCallResult::LimitReached(s),
         CallResult::Halted(r) => TypedCallResult::Halted(r),
+        CallResult::TestSignal { raw } => TypedCallResult::TestSignal { raw },
     }
 }
 
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 impl<H: SyscallHandler, M: JitBackend> Runtime<H, M> {
-    /// Call a guest function by symbol with typed arguments and a typed
-    /// return. Slice / string args are auto-marshalled into guest
-    /// memory via [`Runtime::host_alloc`]; allocations are released
-    /// (LIFO) after the call returns — even on call error — so the
-    /// host-mmap bump allocator reclaims fully.
+    /// Call the guest function `name` with typed arguments and convert
+    /// `a0` to `R`. Requires the `typed` feature.
     ///
-    /// Generic over the syscall handler: primitive-only arg lists
-    /// work with any `H: SyscallHandler`. Buffer args (`&[u8]`,
-    /// `&str`) require the handler's `host_alloc` to succeed — for
-    /// custom handlers without buffer support the default impl
-    /// returns [`AllocError::Unsupported`], surfaced as
-    /// [`TypedCallError::HostAlloc`].
+    /// Arguments are staged left to right into `a0..a7` (see [`HostArg`]);
+    /// buffer arguments are copied into guest memory from
+    /// [`Runtime::host_alloc`]. The call then runs exactly like
+    /// [`Runtime::call`] under the configured [`Engine`](crate::Engine),
+    /// including its register and limit semantics. Afterwards the staged
+    /// buffers are freed in reverse order, whatever the outcome.
     ///
-    /// Runs under the configured [`crate::Engine`].
+    /// ```no_run
+    /// use risky_runtime::{Cap, Caps, Module, ModuleConfig, Runtime, TypedCallResult};
+    ///
+    /// let module = Module::from_elf(std::fs::read("plugin.elf")?, &ModuleConfig::new())?;
+    /// // Buffer arguments use host_alloc, which needs a Cap::Mem grant.
+    /// let caps = Caps::empty().grant(Cap::Mem { read: 0..u64::MAX, write: 0..u64::MAX });
+    /// let mut rt = Runtime::builder().caps(caps).build(&module)?;
+    /// // Guest: `u64 count_bytes(const uint8_t *ptr, size_t len, uint8_t byte)`.
+    /// let n: TypedCallResult<u64> = rt.typed_call(&module, "count_bytes", (&b"banana"[..], b'a'))?;
+    /// # let _ = n;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - [`TypedCallError::HostAlloc`], [`TypedCallError::GuestMem`], or
+    ///   [`TypedCallError::TooManyArgs`] while staging. The guest does not
+    ///   run, and every buffer staged for the call is freed.
+    /// - [`TypedCallError::UnknownSymbol`] if `name` is not in the symbol
+    ///   table. Staging happens first, so the buffers are allocated and then
+    ///   freed.
     pub fn typed_call<A, R>(
         &mut self,
         module: &Module,
@@ -380,8 +425,37 @@ impl<H: SyscallHandler, M: JitBackend> Runtime<H, M> {
 
 #[cfg(not(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64"))))]
 impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
-    /// Call a guest function by symbol with typed arguments and a typed
-    /// return. See the native-JIT impl for full semantics.
+    /// Call the guest function `name` with typed arguments and convert
+    /// `a0` to `R`. Requires the `typed` feature.
+    ///
+    /// Arguments are staged left to right into `a0..a7` (see [`HostArg`]);
+    /// buffer arguments are copied into guest memory from
+    /// [`Runtime::host_alloc`]. The call then runs exactly like
+    /// [`Runtime::call`] under the configured [`Engine`](crate::Engine),
+    /// including its register and limit semantics. Afterwards the staged
+    /// buffers are freed in reverse order, whatever the outcome.
+    ///
+    /// ```no_run
+    /// use risky_runtime::{Cap, Caps, Module, ModuleConfig, Runtime, TypedCallResult};
+    ///
+    /// let module = Module::from_elf(std::fs::read("plugin.elf")?, &ModuleConfig::new())?;
+    /// // Buffer arguments use host_alloc, which needs a Cap::Mem grant.
+    /// let caps = Caps::empty().grant(Cap::Mem { read: 0..u64::MAX, write: 0..u64::MAX });
+    /// let mut rt = Runtime::builder().caps(caps).build(&module)?;
+    /// // Guest: `u64 count_bytes(const uint8_t *ptr, size_t len, uint8_t byte)`.
+    /// let n: TypedCallResult<u64> = rt.typed_call(&module, "count_bytes", (&b"banana"[..], b'a'))?;
+    /// # let _ = n;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - [`TypedCallError::HostAlloc`], [`TypedCallError::GuestMem`], or
+    ///   [`TypedCallError::TooManyArgs`] while staging. The guest does not
+    ///   run, and every buffer staged for the call is freed.
+    /// - [`TypedCallError::UnknownSymbol`] if `name` is not in the symbol
+    ///   table. Staging happens first, so the buffers are allocated and then
+    ///   freed.
     pub fn typed_call<A, R>(
         &mut self,
         module: &Module,
