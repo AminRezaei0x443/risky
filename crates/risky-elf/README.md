@@ -2,7 +2,7 @@
 
 Parser and loader for little-endian RISC-V ELF64 guest executables.
 
-Use `Elf64::parse` to inspect an input image, or `load_into` to map load segments through the guest memory contract. The `linux` feature adds initial argv, environment, and auxiliary vector setup. Embedders typically use `risky-runtime` to combine these operations.
+`Elf64::parse` checks the ELF header (64-bit class, little-endian, `EM_RISCV`, `ET_EXEC` or `ET_DYN`); the program headers, section headers, and symbol table are read on demand with bounds checks. `load_into` maps the `PT_LOAD` segments and the TLS block into a `LoaderMemory` backend and copies their file bytes. Segment page ranges that overlap or touch are mapped once with the union of their permissions. Relocations and `PT_INTERP` are not supported. The `linux` feature adds the initial stack with argv, environment, and auxiliary vector. Embedders typically use `risky-runtime` to combine these operations.
 
 From the repository root:
 
