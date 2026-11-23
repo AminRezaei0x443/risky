@@ -228,7 +228,6 @@ mod verification {
     }
 }
 
-
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
     #[error("Linux stack support requires the linux feature")]

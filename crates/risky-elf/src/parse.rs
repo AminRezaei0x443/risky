@@ -43,6 +43,13 @@ pub(crate) const PF_R: u32 = 4;
 pub(crate) const SHT_SYMTAB: u32 = 2;
 pub(crate) const SHT_STRTAB: u32 = 3;
 
+/// Bytes of an `Elf64_Phdr` read by [`Elf64::program_headers`].
+const PHDR_SIZE: usize = 0x38;
+/// Bytes of an `Elf64_Shdr` read by [`Elf64::section_headers`].
+const SHDR_SIZE: usize = 0x40;
+/// Bytes of an `Elf64_Sym` read by the symbol-table walk.
+const SYM_SIZE: usize = 0x18;
+
 #[derive(Clone, Debug)]
 pub struct Elf64<'a> {
     pub bytes: &'a [u8],
@@ -138,6 +145,9 @@ impl<'a> Elf64<'a> {
         let off = self.e_phoff as usize;
         let entsz = self.e_phentsize as usize;
         let num = self.e_phnum as usize;
+        if num != 0 && entsz < PHDR_SIZE {
+            return Err(ElfError::BadPhdr);
+        }
         let total = entsz.checked_mul(num).ok_or(ElfError::BadPhdr)?;
         if off.checked_add(total).ok_or(ElfError::BadPhdr)? > self.bytes.len() {
             return Err(ElfError::BadPhdr);
@@ -165,6 +175,9 @@ impl<'a> Elf64<'a> {
         let off = self.e_shoff as usize;
         let entsz = self.e_shentsize as usize;
         let num = self.e_shnum as usize;
+        if entsz < SHDR_SIZE {
+            return Err(ElfError::BadShdr);
+        }
         let total = entsz.checked_mul(num).ok_or(ElfError::BadShdr)?;
         if off.checked_add(total).ok_or(ElfError::BadShdr)? > self.bytes.len() {
             return Err(ElfError::BadShdr);
@@ -239,7 +252,7 @@ impl<'a> Elf64<'a> {
             let strbytes = &self.bytes[strtab_off..strtab_end];
 
             let entsz = sh.sh_entsize as usize;
-            if entsz < 24 {
+            if entsz < SYM_SIZE {
                 return Err(ElfError::BadSymtab);
             }
             let sym_off = sh.sh_offset as usize;
@@ -250,7 +263,7 @@ impl<'a> Elf64<'a> {
                 return Err(ElfError::BadSymtab);
             }
             let mut p = sym_off;
-            while p + entsz <= sym_end {
+            while p.checked_add(entsz).is_some_and(|end| end <= sym_end) {
                 let st_name = u32(self.bytes, p);
                 let st_info = self.bytes[p + 4];
                 let st_value = u64(self.bytes, p + 8);
@@ -295,4 +308,60 @@ fn cstr(b: &[u8], off: usize) -> Option<&str> {
     }
     let end = b[off..].iter().position(|&c| c == 0)? + off;
     std::str::from_utf8(&b[off..end]).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 64-byte RISC-V ELF header followed by `table` zero bytes, with the
+    /// program and section header tables both starting at offset 64.
+    fn header(phentsize: u16, phnum: u16, shentsize: u16, shnum: u16, table: usize) -> Vec<u8> {
+        let mut b = vec![0u8; 64 + table];
+        b[0..4].copy_from_slice(b"\x7fELF");
+        b[4] = 2;
+        b[5] = 1;
+        b[0x10..0x12].copy_from_slice(&ET_EXEC.to_le_bytes());
+        b[0x12..0x14].copy_from_slice(&EM_RISCV.to_le_bytes());
+        b[0x20..0x28].copy_from_slice(&64u64.to_le_bytes());
+        b[0x28..0x30].copy_from_slice(&64u64.to_le_bytes());
+        b[0x36..0x38].copy_from_slice(&phentsize.to_le_bytes());
+        b[0x38..0x3a].copy_from_slice(&phnum.to_le_bytes());
+        b[0x3a..0x3c].copy_from_slice(&shentsize.to_le_bytes());
+        b[0x3c..0x3e].copy_from_slice(&shnum.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn undersized_program_header_entries_are_rejected() {
+        // phentsize * phnum fits in the file, but the last entry's fields
+        // would be read past the end.
+        let bytes = header(8, 4, 64, 0, 32);
+        let elf = Elf64::parse(&bytes).unwrap();
+        assert!(matches!(elf.program_headers(), Err(ElfError::BadPhdr)));
+    }
+
+    #[test]
+    fn undersized_section_header_entries_are_rejected() {
+        let bytes = header(56, 0, 8, 4, 32);
+        let elf = Elf64::parse(&bytes).unwrap();
+        assert!(matches!(elf.section_headers(), Err(ElfError::BadShdr)));
+        assert!(matches!(elf.symbols(), Err(ElfError::BadShdr)));
+    }
+
+    #[test]
+    fn empty_tables_accept_any_entry_size() {
+        let bytes = header(0, 0, 0, 0, 0);
+        let elf = Elf64::parse(&bytes).unwrap();
+        assert!(elf.program_headers().unwrap().is_empty());
+        assert!(elf.section_headers().unwrap().is_empty());
+    }
+
+    #[test]
+    fn standard_entry_sizes_parse() {
+        let bytes = header(56, 1, 64, 1, 64);
+        let elf = Elf64::parse(&bytes).unwrap();
+        assert_eq!(elf.program_headers().unwrap().len(), 1);
+        assert_eq!(elf.section_headers().unwrap().len(), 1);
+    }
 }
