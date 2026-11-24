@@ -1,25 +1,22 @@
-//! Cross-engine comparison benchmark — runs our prebuilt RV64 bench
-//! ELFs through risky and ckb-vm (interpreter + ASM engine) so the
-//! absolute numbers can be read side-by-side with statistical
-//! confidence intervals.
+//! In-process comparison of RV64 engines on the bench fixtures.
 //!
-//! Each fixture lives in its own criterion group so the HTML report
-//! puts the engines next to each other for the same workload.
+//! Each iteration creates a fresh machine from the same ELF bytes and runs
+//! it to exit, so the time includes loading and setup for every engine.
+//! Before timing, every engine's exit code is checked against Risky's
+//! reference interpreter; an engine that disagrees is reported and skipped
+//! rather than timed.
 //!
 //! ## Engines
 //!
-//! - **risky/fast** — our predecoded interpreter.
-//! - **risky/jit** — our native baseline JIT (AArch64, x86_64).
-//! - **ckb-vm/interp** — `DefaultMachine` — pure-Rust interpreter, no JIT.
-//! - **ckb-vm/asm** — `AsmMachine` — hand-coded aarch64 dispatch loop,
-//!   ckb-vm's fastest non-JIT engine. (Only built on aarch64 unix.)
+//! - **risky/fast**: predecoded interpreter.
+//! - **risky/jit**: baseline JIT (x86-64, AArch64).
+//! - **ckb-vm/interp**: ckb-vm's Rust interpreter.
+//! - **ckb-vm/asm**: ckb-vm's assembly dispatch loop (x86-64, AArch64).
+//! - **libriscv**: libriscv with its binary-translation feature enabled.
 //!
-//! Not included:
-//! - **rvemu** — wants raw binary at DRAM_BASE (0x80000000); would
-//!   need a separate linker target for the bench ELFs.
-//! - **libriscv** — wants a C++ CMake build; tracked separately.
-//! - **PolkaVM** — uses its own bytecode/ABI; can't run our Linux
-//!   userspace ELFs unmodified.
+//! QEMU user mode runs as a separate process, so it is compared by
+//! `compare-processes.py` instead. PolkaVM is not included: it runs its own
+//! program format and cannot load these Linux ELF fixtures.
 //!
 //! Run: `cargo bench --manifest-path lab/runtime-comparisons/Cargo.toml --bench compare`.
 
@@ -50,6 +47,16 @@ fn measure_risky_instret(module: &Module) -> u64 {
     rt.cpu().instret
 }
 
+/// Exit code of one run on a fresh Risky instance with the given engine.
+fn risky_exit(module: &Module, engine: fn(&mut Runtime) -> risky_runtime::RunOutcome) -> i32 {
+    let mut rt = Runtime::instantiate(module, RuntimeConfig::default()).expect("instantiate");
+    rt.syscalls.passthrough_io = false;
+    match engine(&mut rt) {
+        risky_runtime::RunOutcome::Exited(code) => code,
+        other => panic!("reference run did not exit: {other:?}"),
+    }
+}
+
 /// One benchmark group per fixture; one bench per engine. Throughput
 /// is the (risky-measured) retired instruction count for the program.
 fn bench_fixture(c: &mut Criterion, name: &str) {
@@ -58,40 +65,67 @@ fn bench_fixture(c: &mut Criterion, name: &str) {
     };
     let module = Module::from_elf(bytes.clone(), &ModuleConfig::new()).expect("parse");
     let instret = measure_risky_instret(&module);
+    let expected = risky_exit(&module, <Runtime>::run);
+    let agrees = |engine: &str, code: i64| {
+        let ok = code & 0xff == i64::from(expected) & 0xff;
+        if !ok {
+            eprintln!("{name}: {engine} exited {code}, reference exited {expected}; not timed");
+        }
+        ok
+    };
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    let jit_ok = agrees("risky/jit", risky_exit(&module, <Runtime>::run_jit).into());
+    let fast_ok = agrees(
+        "risky/fast",
+        risky_exit(&module, <Runtime>::run_fast).into(),
+    );
+    let interp_ok = agrees("ckb-vm/interp", ckb_run_interp(&bytes).into());
+    let asm_ok = agrees("ckb-vm/asm", ckb_run_asm(&bytes).into());
+    let libriscv_ok = agrees("libriscv", libriscv_run(&bytes));
 
     let mut g = c.benchmark_group(name);
     g.throughput(Throughput::Elements(instret));
 
-    g.bench_function("risky/fast", |b| {
-        b.iter(|| {
-            let mut rt =
-                Runtime::instantiate(black_box(&module), RuntimeConfig::default()).unwrap();
-            rt.syscalls.passthrough_io = false;
-            black_box(rt.run_fast());
+    if fast_ok {
+        g.bench_function("risky/fast", |b| {
+            b.iter(|| {
+                let mut rt =
+                    Runtime::instantiate(black_box(&module), RuntimeConfig::default()).unwrap();
+                rt.syscalls.passthrough_io = false;
+                black_box(rt.run_fast());
+            });
         });
-    });
+    }
 
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    g.bench_function("risky/jit", |b| {
-        b.iter(|| {
-            let mut rt =
-                Runtime::instantiate(black_box(&module), RuntimeConfig::default()).unwrap();
-            rt.syscalls.passthrough_io = false;
-            black_box(rt.run_jit());
+    if jit_ok {
+        g.bench_function("risky/jit", |b| {
+            b.iter(|| {
+                let mut rt =
+                    Runtime::instantiate(black_box(&module), RuntimeConfig::default()).unwrap();
+                rt.syscalls.passthrough_io = false;
+                black_box(rt.run_jit());
+            });
         });
-    });
+    }
 
-    g.bench_function("ckb-vm/interp", |b| {
-        b.iter(|| black_box(ckb_run_interp(black_box(&bytes))));
-    });
+    if interp_ok {
+        g.bench_function("ckb-vm/interp", |b| {
+            b.iter(|| black_box(ckb_run_interp(black_box(&bytes))));
+        });
+    }
 
-    g.bench_function("ckb-vm/asm", |b| {
-        b.iter(|| black_box(ckb_run_asm(black_box(&bytes))));
-    });
+    if asm_ok {
+        g.bench_function("ckb-vm/asm", |b| {
+            b.iter(|| black_box(ckb_run_asm(black_box(&bytes))));
+        });
+    }
 
-    g.bench_function("libriscv", |b| {
-        b.iter(|| black_box(libriscv_run(black_box(&bytes))));
-    });
+    if libriscv_ok {
+        g.bench_function("libriscv", |b| {
+            b.iter(|| black_box(libriscv_run(black_box(&bytes))));
+        });
+    }
 
     g.finish();
 }
