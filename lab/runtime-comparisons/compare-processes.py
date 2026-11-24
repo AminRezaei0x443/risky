@@ -51,6 +51,15 @@ def locked_version(package):
 CACHE_GLOB = "/tmp/rvbintr-*"
 
 
+def showdown_exit(out):
+    """Guest exit code (low 8 bits) from a runtime_showdown RESULT line."""
+    for pattern in (r"ret=(-?\d+)", r"outcome=Exited\((-?\d+)\)"):
+        match = re.search(pattern, out)
+        if match:
+            return int(match.group(1)) & 0xFF
+    return 0 if "exit=ok" in out else None
+
+
 def clear_translation_cache():
     for path in glob.glob(CACHE_GLOB):
         if os.path.isfile(path):
@@ -150,7 +159,9 @@ def run():
             for iteration in range(args.samples + 1):
                 out = subprocess.run([showdown, engine, elf, MEM], capture_output=True, text=True, timeout=300).stdout
                 match = re.search(r"wall_ms=([0-9.]+)", out)
-                if not match:
+                # Count only runs that exited with the reference exit code.
+                ok = showdown_exit(out) == expected
+                if not match or not ok:
                     break
                 if iteration:
                     samples.append(float(match.group(1)))
