@@ -3,9 +3,9 @@
 
 Each sample is one complete process: start, load the ELF, run to exit. The
 guest's exit code must match Risky's reference interpreter for a sample to
-count. For the engines driven through `runtime_showdown`, the script also
-records the execution time that harness reports, which excludes process
-start and machine construction. Prints JSON with raw samples and versions.
+count. Engines run round-robin, one process each per round, so a change in
+CPU clock during the run affects every engine alike. Prints JSON with raw
+samples and versions.
 
 libriscv runs its threaded interpreter by default. With
 --libriscv-binary-translation it is built with binary translation instead,
@@ -118,56 +118,45 @@ def run():
            {"libriscv-interp": lambda elf: [showdown, "libriscv", elf, MEM]}),
         "ckb-vm-asm": lambda elf: [showdown, "ckb-asm", elf, MEM],
     }
-    libriscv = "libriscv-bintr" if bintr else "libriscv-interp"
-    showdown_engines = {"risky-fast-inproc": "risky-fast", "risky-jit-inproc": "risky-jit",
-                        libriscv: "libriscv", "ckb-vm-asm": "ckb-asm"}
 
     def guest_exit(name, result):
         if name.startswith("libriscv") or name == "ckb-vm-asm":
-            match = re.search(r"ret=(-?\d+)", result.stdout)
-            return int(match.group(1)) & 0xFF if match else None
+            return showdown_exit(result.stdout)
         return result.returncode
 
     rows = []
     for fixture in FIXTURES:
         elf = str(fixtures / fixture)
-        reference = subprocess.run([risky, "run", "--engine", "ref", elf], capture_output=True, text=True)
-        expected = reference.returncode
-        for name, argv in engines.items():
-            samples, mismatch = [], None
-            for iteration in range(args.samples + 1):
+        expected = subprocess.run([risky, "run", "--engine", "ref", elf], capture_output=True).returncode
+        names = list(engines)
+        samples = {name: [] for name in names}
+        errors = {}
+        # Round-robin: every round starts each engine once, in a rotating
+        # order, so a change in CPU clock affects all engines alike. The first
+        # round is a discarded warm-up that also checks exit codes.
+        for round_index in range(args.samples + 1):
+            for k in range(len(names)):
+                name = names[(round_index + k) % len(names)]
+                if name in errors:
+                    continue
                 if name == "libriscv-bintr-cold":
                     clear_translation_cache()
                 start = time.perf_counter_ns()
-                result = subprocess.run(argv(elf), capture_output=True, text=True, timeout=300)
+                result = subprocess.run(engines[name](elf), capture_output=True, text=True, timeout=300)
                 elapsed = (time.perf_counter_ns() - start) / 1e6
                 code = guest_exit(name, result)
                 if code != expected:
-                    mismatch = f"exit {code}, expected {expected}: {result.stdout[-200:]}{result.stderr[-200:]}"
-                    break
-                if iteration:
-                    samples.append(round(elapsed, 3))
-            row = {"fixture": fixture, "engine": name, "measure": "process"}
-            if mismatch:
-                row["error"] = mismatch
+                    errors[name] = f"exit {code}, expected {expected}: {result.stdout[-200:]}{result.stderr[-200:]}"
+                elif round_index:
+                    samples[name].append(round(elapsed, 3))
+        for name in names:
+            row = {"fixture": fixture, "engine": name}
+            if name in errors:
+                row["error"] = errors[name]
             else:
-                row.update(samples_ms=samples, median_ms=statistics.median(samples))
+                row.update(samples_ms=samples[name], median_ms=statistics.median(samples[name]))
             rows.append(row)
-            print(f"{fixture:14s} {name:12s} {row.get('median_ms', row.get('error'))}", file=sys.stderr)
-        for label, engine in showdown_engines.items():
-            samples = []
-            for iteration in range(args.samples + 1):
-                out = subprocess.run([showdown, engine, elf, MEM], capture_output=True, text=True, timeout=300).stdout
-                match = re.search(r"wall_ms=([0-9.]+)", out)
-                # Count only runs that exited with the reference exit code.
-                ok = showdown_exit(out) == expected
-                if not match or not ok:
-                    break
-                if iteration:
-                    samples.append(float(match.group(1)))
-            if len(samples) == args.samples:
-                rows.append({"fixture": fixture, "engine": label, "measure": "execution",
-                             "samples_ms": samples, "median_ms": statistics.median(samples)})
+            print(f"{fixture:14s} {name:20s} {row.get('median_ms', row.get('error'))}", file=sys.stderr)
 
     cpu = next((line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
                 if line.startswith("model name")), platform.processor())
@@ -181,11 +170,8 @@ def run():
             "libriscv": locked_version("libriscv") + (" (binary translation)" if bintr else " (threaded interpreter)"),
             "ckb-vm": locked_version("ckb-vm"),
         },
-        "measures": {
-            "process": "wall time of one fresh process: start, load, run to exit; one discarded warmup",
-            "libriscv-bintr-cold": "process samples with libriscv's /tmp/rvbintr-* translation cache deleted first",
-            "execution": "time reported by runtime_showdown for running an already constructed machine",
-        },
+        "measure": "fresh process per run, round-robin across engines, one discarded warm-up round; "
+                   "Risky's JIT and libriscv translation start with no compiled code unless noted",
         "samples_per_configuration": args.samples,
         "results": rows,
     }, indent=2))
