@@ -75,6 +75,13 @@ fn bench_fixture(c: &mut Criterion, name: &str) {
         }
         ok
     };
+    let runs_and_agrees = |engine: &str, result: Result<i64, String>| match result {
+        Ok(code) => agrees(engine, code),
+        Err(error) => {
+            eprintln!("{name}: {engine} failed ({error}); not timed");
+            false
+        }
+    };
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     let jit_ok = agrees("risky/jit", risky_exit(&module, <Runtime>::run_jit).into());
     let fast_ok = agrees(
@@ -83,7 +90,7 @@ fn bench_fixture(c: &mut Criterion, name: &str) {
     );
     let interp_ok = agrees("ckb-vm/interp", ckb_run_interp(&bytes).into());
     let asm_ok = agrees("ckb-vm/asm", ckb_run_asm(&bytes).into());
-    let libriscv_ok = agrees(LIBRISCV, libriscv_run(&bytes));
+    let libriscv_ok = runs_and_agrees(LIBRISCV, libriscv_run(&bytes));
 
     let mut g = c.benchmark_group(name);
     g.throughput(Throughput::Elements(instret));
@@ -154,7 +161,7 @@ const LIBRISCV: &str = if cfg!(feature = "libriscv-binary-translation") {
 /// a built-in Linux-style syscall layer; an empty SyscallRegistry is
 /// enough for our bench ELFs since they all exit via the natively-
 /// handled SYS_exit (a7 = 93).
-fn libriscv_run(elf: &[u8]) -> i64 {
+fn libriscv_run(elf: &[u8]) -> Result<i64, String> {
     use libriscv::{Machine, Options, SyscallRegistry};
     let options = Options::builder()
         .max_memory(64 * 1024 * 1024)
@@ -162,9 +169,9 @@ fn libriscv_run(elf: &[u8]) -> i64 {
         .build()
         .expect("libriscv options");
     let registry = SyscallRegistry::empty();
-    let mut machine = Machine::new(elf, options, &registry).expect("libriscv new");
-    machine.run(u64::MAX).expect("libriscv run");
-    machine.return_value()
+    let mut machine = Machine::new(elf, options, &registry).map_err(|e| format!("new: {e:?}"))?;
+    machine.run(u64::MAX).map_err(|e| format!("run: {e:?}"))?;
+    Ok(machine.return_value())
 }
 
 // ---- ckb-vm adapters ------------------------------------------------
