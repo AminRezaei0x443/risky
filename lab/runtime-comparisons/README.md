@@ -30,7 +30,7 @@ From the repository root:
 cargo check --locked --manifest-path lab/runtime-comparisons/Cargo.toml --all-targets
 cargo run --release --manifest-path lab/runtime-comparisons/Cargo.toml --example interleaved > benchmarks/comparison-inprocess.json
 cargo bench --manifest-path lab/runtime-comparisons/Cargo.toml --bench compare
-python3 lab/runtime-comparisons/compare-processes.py --samples 10 > benchmarks/comparison.json
+python3 lab/runtime-comparisons/compare-processes.py --samples 10 > benchmarks/comparison-processes.json
 cargo run --release --manifest-path lab/runtime-comparisons/Cargo.toml --example runtime_showdown -- <engine> <elf> <mem-bytes> <guest-args...>
 cargo run --release --manifest-path lab/runtime-comparisons/Cargo.toml --example cpython_libriscv -- 'print(6*7)'
 ```

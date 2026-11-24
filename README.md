@@ -13,13 +13,72 @@ Risky 0.9.0 is experimental beta software. Agents develop the project with
 human supervision at each stage. Before 1.0.0, we plan broader testing under
 real workloads and stronger, reproducible verification of the runtime.
 
+## Status
+
+What works today:
+
+- RV64IMAFDC userspace programs on three engines: a reference interpreter, a
+  predecoded interpreter, and a baseline JIT on x86-64 and AArch64. The
+  [ISA profile](docs/isa-profile.md) states exactly what is implemented.
+- A subset of Linux system calls, file access through mounted host directories
+  checked against per-path capabilities, and limits on instructions, system
+  calls, output, and wall time.
+- Snapshots, copy-on-write instances, typed calls into guest functions, audit
+  logs, signed tool packages, and an MCP gateway.
+- Conformance with the pinned riscv-tests on every engine, and with
+  riscv-arch-test against the Sail reference model apart from a tracked list
+  of deviations.
+
+Not supported yet:
+
+- Floating-point rounding modes other than round-to-nearest-even, some
+  floating-point exception flags, and code modified at run time on the
+  predecoded and JIT engines. See the [known limitations](SECURITY.md#known-limitations).
+- Networking, threads, and child processes: the Linux adapter implements no
+  socket, `clone`, or `execve` calls.
+- Independent security audit and end-to-end proofs. See
+  [security and assurance](SECURITY.md) for what is verified.
+
+## How Risky compares
+
+Measured on one host; see [benchmarks](BENCHMARKS.md) for method and data.
+
+- **MicroVMs.** Starting a program that prints one line and exits takes 1.5 ms
+  and 2.4 MiB with the `risky` CLI, and 134 ms and 47 MiB as a Firecracker
+  microVM boot (9.4 ms from a snapshot). Inside an application, a new Risky
+  instance takes 18 µs and a copy-on-write clone 4 µs. A microVM runs guest
+  code natively and isolates it with hardware virtualization; Risky emulates
+  RISC-V inside the host process, so it starts faster and lets the host see
+  every system call, but its isolation is weaker.
+- **RISC-V emulators.** Risky's predecoded interpreter is 4 to 6 times slower
+  than libriscv's interpreter and faster than ckb-vm's. Risky's JIT is faster
+  than libriscv's interpreter and ckb-vm, and slower than QEMU's JIT on longer
+  programs.
+
 ## Roadmap
 
+Product:
+
 - Run MCP tools and tools authored by agents with explicit host permissions.
-- Embed Risky in reinforcement-learning environments that need sandboxed tool execution.
-- Record which permissions a tool requested, received, and used, including denials.
-- Formally verify the runtime in layers, starting with guest instruction semantics
-  and memory confinement. See [security and assurance](SECURITY.md).
+- Embed Risky in reinforcement-learning environments that need sandboxed tool
+  execution.
+- Record which permissions a tool requested, received, and used, including
+  denials.
+- Prove artifact production with zkVMs such as SP1.
+
+Engine:
+
+- Implement floating-point rounding modes and the remaining exception flags.
+- Invalidate predecoded and compiled code on `FENCE.I`.
+- Close the interpreter performance gap with libriscv, and the JIT gap with
+  QEMU on compute-heavy code.
+- Add networking and process creation behind capabilities.
+
+Assurance:
+
+- Verify the runtime in layers, starting with instruction semantics against
+  Sail and guest memory confinement, then system calls, then the JIT. See the
+  [assurance roadmap](SECURITY.md#roadmap).
 
 ## Why RISC-V?
 
@@ -31,7 +90,7 @@ need work to target WebAssembly.
 RISC-V also gives us a path to proving artifact production with zkVMs such as
 [SP1](https://docs.succinct.xyz/). A tool built for the zkVM's supported ISA and
 host interface could prove that a particular computation produced a committed
-artifact digest. That integration is on the roadmap.
+artifact digest.
 
 Predecoding and native compilation give us room to tune throughput and startup
 cost independently. See [benchmarks](BENCHMARKS.md) for measured tradeoffs.
@@ -269,8 +328,9 @@ workload definitions, and reproduction commands are in [BENCHMARKS.md](BENCHMARK
 | `risky-cli` | Command-line ELF runner |
 | `risky-experiments` | Standalone scheduler, signal, networking, and gas models |
 
-External emulator comparisons have a separate
-[lab workspace](lab/runtime-comparisons/README.md).
+Comparisons with other runtimes live in separate lab workspaces:
+[RISC-V emulators](lab/runtime-comparisons/README.md) and
+[microVMs](lab/microvm-comparison/README.md).
 
 ## License
 

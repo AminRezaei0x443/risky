@@ -1,0 +1,600 @@
+{
+  "recorded_at_utc": "2026-11-24T07:48:43.855515+00:00",
+  "source_commit": "f01c2eb51fa99af189a1ba24c8425f74b2b75fe1",
+  "source_dirty": false,
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "platform": "Linux-6.8.0-90-generic-x86_64-with-glibc2.39",
+  "cpu": "AMD Ryzen 5 3600 6-Core Processor",
+  "versions": {
+    "qemu-user": "qemu-riscv64 version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)",
+    "libriscv": "0.3.0 (threaded interpreter)",
+    "ckb-vm": "0.24.15"
+  },
+  "measure": "fresh process per run, round-robin across engines, one discarded warm-up round; Risky's JIT and libriscv translation start with no compiled code unless noted",
+  "samples_per_configuration": 10,
+  "results": [
+    {
+      "fixture": "loop_int",
+      "engine": "risky-jit",
+      "samples_ms": [
+        5.076,
+        4.758,
+        5.239,
+        3.322,
+        5.425,
+        4.934,
+        5.237,
+        5.129,
+        3.253,
+        3.347
+      ],
+      "median_ms": 5.005
+    },
+    {
+      "fixture": "loop_int",
+      "engine": "risky-fast",
+      "samples_ms": [
+        24.085,
+        22.673,
+        23.478,
+        22.996,
+        23.025,
+        23.149,
+        23.692,
+        25.96,
+        22.929,
+        25.84
+      ],
+      "median_ms": 23.3135
+    },
+    {
+      "fixture": "loop_int",
+      "engine": "qemu-user",
+      "samples_ms": [
+        4.191,
+        4.168,
+        3.963,
+        4.854,
+        4.555,
+        4.257,
+        4.761,
+        4.199,
+        10.735,
+        4.938
+      ],
+      "median_ms": 4.406
+    },
+    {
+      "fixture": "loop_int",
+      "engine": "libriscv-interp",
+      "samples_ms": [
+        7.065,
+        7.106,
+        8.099,
+        7.147,
+        7.15,
+        7.062,
+        7.107,
+        7.506,
+        5.181,
+        7.13
+      ],
+      "median_ms": 7.1185
+    },
+    {
+      "fixture": "loop_int",
+      "engine": "ckb-vm-asm",
+      "samples_ms": [
+        12.554,
+        12.104,
+        13.861,
+        12.026,
+        13.926,
+        9.907,
+        12.208,
+        8.884,
+        12.883,
+        12.675
+      ],
+      "median_ms": 12.381
+    },
+    {
+      "fixture": "loop_branch",
+      "engine": "risky-jit",
+      "samples_ms": [
+        2.994,
+        2.576,
+        2.562,
+        2.509,
+        2.714,
+        3.227,
+        2.571,
+        3.034,
+        2.587,
+        2.592
+      ],
+      "median_ms": 2.5895
+    },
+    {
+      "fixture": "loop_branch",
+      "engine": "risky-fast",
+      "samples_ms": [
+        9.104,
+        8.189,
+        8.214,
+        8.382,
+        8.304,
+        8.474,
+        8.237,
+        8.236,
+        8.243,
+        8.26
+      ],
+      "median_ms": 8.2515
+    },
+    {
+      "fixture": "loop_branch",
+      "engine": "qemu-user",
+      "samples_ms": [
+        3.68,
+        6.105,
+        3.378,
+        3.78,
+        5.817,
+        3.292,
+        5.447,
+        3.063,
+        3.333,
+        3.145
+      ],
+      "median_ms": 3.529
+    },
+    {
+      "fixture": "loop_branch",
+      "engine": "libriscv-interp",
+      "samples_ms": [
+        3.607,
+        3.663,
+        3.602,
+        3.888,
+        3.886,
+        3.578,
+        3.683,
+        4.122,
+        3.701,
+        3.613
+      ],
+      "median_ms": 3.673
+    },
+    {
+      "fixture": "loop_branch",
+      "engine": "ckb-vm-asm",
+      "samples_ms": [
+        6.766,
+        6.762,
+        6.802,
+        6.571,
+        6.828,
+        6.842,
+        6.755,
+        6.818,
+        6.706,
+        6.784
+      ],
+      "median_ms": 6.775
+    },
+    {
+      "fixture": "memcpy",
+      "engine": "risky-jit",
+      "samples_ms": [
+        2.437,
+        2.56,
+        2.954,
+        3.108,
+        2.397,
+        2.368,
+        2.293,
+        2.329,
+        2.438,
+        2.893
+      ],
+      "median_ms": 2.4375
+    },
+    {
+      "fixture": "memcpy",
+      "engine": "risky-fast",
+      "samples_ms": [
+        10.658,
+        10.367,
+        10.353,
+        10.625,
+        10.324,
+        10.318,
+        10.315,
+        10.491,
+        10.668,
+        10.316
+      ],
+      "median_ms": 10.36
+    },
+    {
+      "fixture": "memcpy",
+      "engine": "qemu-user",
+      "samples_ms": [
+        3.042,
+        3.079,
+        3.043,
+        6.431,
+        3.035,
+        4.959,
+        3.613,
+        5.351,
+        3.005,
+        2.912
+      ],
+      "median_ms": 3.061
+    },
+    {
+      "fixture": "memcpy",
+      "engine": "libriscv-interp",
+      "samples_ms": [
+        3.639,
+        3.706,
+        4.071,
+        3.836,
+        3.664,
+        3.665,
+        3.646,
+        3.938,
+        3.825,
+        3.736
+      ],
+      "median_ms": 3.721
+    },
+    {
+      "fixture": "memcpy",
+      "engine": "ckb-vm-asm",
+      "samples_ms": [
+        6.014,
+        5.917,
+        5.954,
+        6.217,
+        6.022,
+        6.314,
+        6.01,
+        6.109,
+        6.115,
+        6.124
+      ],
+      "median_ms": 6.0655
+    },
+    {
+      "fixture": "fib",
+      "engine": "risky-jit",
+      "samples_ms": [
+        27.377,
+        27.785,
+        27.808,
+        26.987,
+        33.305,
+        29.664,
+        28.975,
+        30.626,
+        29.553,
+        29.297
+      ],
+      "median_ms": 29.136000000000003
+    },
+    {
+      "fixture": "fib",
+      "engine": "risky-fast",
+      "samples_ms": [
+        150.573,
+        149.153,
+        148.63,
+        149.869,
+        150.337,
+        151.338,
+        150.461,
+        153.808,
+        143.3,
+        152.02
+      ],
+      "median_ms": 150.399
+    },
+    {
+      "fixture": "fib",
+      "engine": "qemu-user",
+      "samples_ms": [
+        24.474,
+        24.933,
+        24.71,
+        24.959,
+        24.698,
+        28.542,
+        17.507,
+        25.014,
+        27.459,
+        26.697
+      ],
+      "median_ms": 24.945999999999998
+    },
+    {
+      "fixture": "fib",
+      "engine": "libriscv-interp",
+      "samples_ms": [
+        26.053,
+        25.882,
+        30.971,
+        26.051,
+        26.092,
+        34.311,
+        33.597,
+        33.614,
+        46.401,
+        35.179
+      ],
+      "median_ms": 32.284
+    },
+    {
+      "fixture": "fib",
+      "engine": "ckb-vm-asm",
+      "samples_ms": [
+        38.933,
+        38.64,
+        36.847,
+        32.106,
+        38.989,
+        41.564,
+        40.622,
+        39.495,
+        49.668,
+        40.488
+      ],
+      "median_ms": 39.242
+    },
+    {
+      "fixture": "sha256_1mib",
+      "engine": "risky-jit",
+      "samples_ms": [
+        39.999,
+        39.465,
+        38.904,
+        33.145,
+        50.978,
+        41.484,
+        38.98,
+        39.371,
+        37.748,
+        37.996
+      ],
+      "median_ms": 39.1755
+    },
+    {
+      "fixture": "sha256_1mib",
+      "engine": "risky-fast",
+      "samples_ms": [
+        784.154,
+        778.122,
+        782.451,
+        784.857,
+        792.542,
+        785.138,
+        780.057,
+        783.858,
+        779.78,
+        784.375
+      ],
+      "median_ms": 784.006
+    },
+    {
+      "fixture": "sha256_1mib",
+      "engine": "qemu-user",
+      "samples_ms": [
+        20.24,
+        23.775,
+        18.922,
+        23.15,
+        22.203,
+        21.752,
+        21.59,
+        24.496,
+        23.415,
+        21.649
+      ],
+      "median_ms": 21.9775
+    },
+    {
+      "fixture": "sha256_1mib",
+      "engine": "libriscv-interp",
+      "error": "exit None, expected 1: RESULT engine=libriscv-interp wall_ms=0.0 instr=153 exit=fail out=\"\" error=\"run: libriscv_run failed (-2): Machine exception\"\n[showdown] libriscv Machine::new\u2026\n[showdown] Machine::new took 0.1 ms\n"
+    },
+    {
+      "fixture": "sha256_1mib",
+      "engine": "ckb-vm-asm",
+      "samples_ms": [
+        119.03,
+        117.365,
+        115.654,
+        118.755,
+        117.378,
+        110.729,
+        108.518,
+        118.282,
+        112.066,
+        111.755
+      ],
+      "median_ms": 116.5095
+    },
+    {
+      "fixture": "base64_decode",
+      "engine": "risky-jit",
+      "samples_ms": [
+        17.711,
+        17.579,
+        25.475,
+        26.246,
+        24.168,
+        23.69,
+        22.696,
+        23.639,
+        24.238,
+        23.112
+      ],
+      "median_ms": 23.6645
+    },
+    {
+      "fixture": "base64_decode",
+      "engine": "risky-fast",
+      "samples_ms": [
+        134.924,
+        135.414,
+        135.02,
+        134.506,
+        133.608,
+        128.25,
+        131.691,
+        131.463,
+        132.886,
+        133.79
+      ],
+      "median_ms": 133.699
+    },
+    {
+      "fixture": "base64_decode",
+      "engine": "qemu-user",
+      "samples_ms": [
+        7.922,
+        9.613,
+        6.021,
+        6.014,
+        9.363,
+        12.783,
+        9.098,
+        9.39,
+        11.699,
+        9.256
+      ],
+      "median_ms": 9.3095
+    },
+    {
+      "fixture": "base64_decode",
+      "engine": "libriscv-interp",
+      "samples_ms": [
+        27.27,
+        21.084,
+        22.439,
+        30.439,
+        22.591,
+        34.51,
+        33.481,
+        30.242,
+        35.189,
+        33.522
+      ],
+      "median_ms": 30.3405
+    },
+    {
+      "fixture": "base64_decode",
+      "engine": "ckb-vm-asm",
+      "samples_ms": [
+        48.266,
+        46.752,
+        48.009,
+        49.195,
+        46.181,
+        46.702,
+        46.701,
+        46.974,
+        56.375,
+        46.624
+      ],
+      "median_ms": 46.863
+    },
+    {
+      "fixture": "string_scan",
+      "engine": "risky-jit",
+      "samples_ms": [
+        29.466,
+        31.873,
+        31.402,
+        31.031,
+        31.096,
+        34.54,
+        24.841,
+        32.762,
+        31.938,
+        32.105
+      ],
+      "median_ms": 31.637500000000003
+    },
+    {
+      "fixture": "string_scan",
+      "engine": "risky-fast",
+      "samples_ms": [
+        346.929,
+        349.567,
+        348.353,
+        349.816,
+        347.543,
+        342.298,
+        342.958,
+        356.166,
+        348.919,
+        347.143
+      ],
+      "median_ms": 347.948
+    },
+    {
+      "fixture": "string_scan",
+      "engine": "qemu-user",
+      "samples_ms": [
+        19.561,
+        17.223,
+        17.165,
+        17.425,
+        17.658,
+        22.109,
+        19.371,
+        18.079,
+        17.665,
+        17.463
+      ],
+      "median_ms": 17.6615
+    },
+    {
+      "fixture": "string_scan",
+      "engine": "libriscv-interp",
+      "samples_ms": [
+        75.081,
+        57.018,
+        64.226,
+        64.714,
+        63.425,
+        76.332,
+        65.593,
+        57.897,
+        74.807,
+        58.243
+      ],
+      "median_ms": 64.47
+    },
+    {
+      "fixture": "string_scan",
+      "engine": "ckb-vm-asm",
+      "samples_ms": [
+        78.754,
+        80.782,
+        80.033,
+        100.559,
+        75.863,
+        73.65,
+        82.97,
+        82.077,
+        80.983,
+        80.063
+      ],
+      "median_ms": 80.4225
+    }
+  ]
+}

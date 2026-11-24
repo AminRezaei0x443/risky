@@ -1,10 +1,12 @@
 # Security and assurance
 
 Risky runs an untrusted RISC-V guest inside a trusted host process. This
-document states what the runtime enforces, what it relies on without checking,
-what has been verified and how, and what is known to be missing. Risky 0.9.0 is
-beta software. It has not been independently audited, and it is not an
-end-to-end formally verified sandbox.
+document describes what the runtime enforces, what it trusts without checking,
+how much of that is verified, what is known to be missing, and what comes next.
+Risky 0.9.0 is beta software. It has not been independently audited, and it is
+not an end-to-end formally verified sandbox. A defect in Risky can expose the
+host process, so run hostile code inside an additional operating-system
+sandbox, such as a separate process with seccomp or a microVM.
 
 ## Reporting vulnerabilities
 
@@ -42,8 +44,8 @@ store, or instruction fetch succeeds only if the whole access lies inside one
 mapped region with the needed permission and is aligned (data accesses to
 their size, instructions to 2 bytes). Otherwise the run ends with a trap. A
 rejected store changes nothing. ELF segments are mapped with the permissions
-in their program headers. Only a page that two
-segments share gets the union of their permissions. Test-runner mode
+in their program headers; only a page that two segments share gets the union
+of their permissions. Test-runner mode
 (`RunMode::TestRunner`) is the exception: it maps every segment readable,
 writable, and executable, because riscv-tests' bare-metal environment assumes
 it.
@@ -134,6 +136,40 @@ Execution in the same process gives no protection against timing, cache, or
 speculative-execution side channels. Use operating-system isolation when the
 threat model includes them.
 
+## Known limitations
+
+- **Floating-point rounding modes are ignored.** Arithmetic always rounds to
+  nearest-even and float-to-integer conversion always truncates. The
+  exception-flag gaps in [`known-deviations.tsv`](tools/arch-test/known-deviations.tsv)
+  also remain: missing UF and OF for tiny and overflowing FMA and double
+  results, and spurious NX in some FMS and division cases. Fixing both needs a
+  software floating-point implementation.
+- **Self-modifying code:** `FENCE.I` does not invalidate predecoded or compiled
+  code, so the predecoded interpreter and the JIT keep running the old
+  instructions. Guests that generate code at run time, such as language
+  runtimes with their own JIT, need the reference interpreter.
+- **Not delivered to the guest:** AMO faults on the read half report a load
+  fault. Writes to read-only CSRs are ignored instead of trapping. Traps are
+  reported to the host, never to a guest handler. See
+  [`docs/isa-profile.md`](docs/isa-profile.md).
+- **Not bounded per guest:** host file descriptors opened through `HostDirFs`.
+- **`AT_RANDOM` and `getrandom`:** deterministic, so stack canaries are
+  predictable inside the guest.
+- **Memory reuse:** recycled `mmap` memory is not zeroed, and `mprotect` has no
+  effect.
+- **Initial stack:** its size is not checked against argv and envp.
+- **`HostDirFs` race:** the check-then-use race described above. Closing it
+  needs `openat2` with `RESOLVE_BENEATH` or an equivalent primitive.
+
+Not yet verified:
+
+- The JIT's correctness beyond differential testing and fuzzing; there is no
+  proof that compiled blocks match the interpreter.
+- The Linux syscall subset against real Linux behavior.
+- Guest memory confinement for `SparsePages` and for configurations with many
+  mappings, beyond tests and the TLA+ model.
+- The Cranelift tiers, async execution, snapshots, and the image cache.
+
 ## Verification status
 
 ### Proved or model-checked
@@ -169,76 +205,9 @@ linked to it. See [`tools/tla/README.md`](tools/tla/README.md).
 | Fuzzing | Seven targets with models, round trips, or a second implementation as oracles | See [`fuzz/README.md`](fuzz/README.md) for coverage of each target |
 | Miri | Undefined behavior in unit tests | `risky-memory`, `risky-core`, and `risky-elf` |
 
-### Defects found and fixed in the 0.9.0 cycle
+## Roadmap
 
-The verification work above found these defects, which are now fixed and
-covered by regression tests:
-
-- **Permission bypasses:**
-  - `..` segments in `openat` paths escaped a `Cap::File` scope.
-  - Unreadable paths skipped the path check.
-  - `unlinkat` and `newfstatat` were not checked at all.
-  - `FileOps` were not enforced.
-- **Host directory escapes:**
-  - Creating through a dangling symlink wrote outside a writable mount.
-  - `unlinkat` deleted symlink targets and the mount root.
-- **Host memory safety and crashes:**
-  - AArch64 JIT inline accesses near the end of a region read or wrote up to 7 bytes past it.
-  - Guest-chosen lengths in `write`, `writev`, `mmap`, `munmap`, and `lseek` could panic the host.
-  - Malformed ELF header tables panicked the parser.
-- **Cross-instance writes:** after `instantiate_sparse_from`, an AArch64 JIT store from the template could write into memory the spawned instance shares.
-- **Missing limits:**
-  - `output_byte_limit` was never enforced.
-  - The gateway ran capsules from any signer, with declared capabilities and no limits.
-- **ISA and engine divergences:**
-  - Fused `auipc`/`jalr` dropped a register write.
-  - Several FP exception flags were wrong, and FNMADD/FNMSUB gave the wrong zero sign.
-  - `c.mv x0` was rejected.
-  - JIT misaligned accesses succeeded.
-  - JIT counter reads and fault accounting were off.
-  - Illegal-instruction trap values differed between engines.
-- **Loader:**
-  - Adjacent segments were merged into read-write-execute memory.
-  - Oversized `p_filesz` was not rejected.
-
-### Known deviations and open issues
-
-- **Floating-point rounding modes are ignored.** Arithmetic always rounds to
-  nearest-even and float-to-integer conversion always truncates. The
-  exception-flag gaps in [`known-deviations.tsv`](tools/arch-test/known-deviations.tsv)
-  also remain: missing UF and OF for tiny and overflowing FMA and double
-  results, and spurious NX in some FMS and division cases. Fixing both needs a
-  software floating-point implementation.
-- **Self-modifying code:** `FENCE.I` does not invalidate predecoded or compiled
-  code, so the predecoded interpreter and the JIT keep running the old
-  instructions. Linux guests map code read-execute, so they can only modify
-  code they have remapped as writable.
-- **Not delivered to the guest:** AMO faults on the read half report a load
-  fault. Writes to read-only CSRs are ignored instead of trapping. Traps are
-  reported to the host, never to a guest handler. See
-  [`docs/isa-profile.md`](docs/isa-profile.md).
-- **Not bounded per guest:** host file descriptors opened through `HostDirFs`.
-- **`AT_RANDOM` and `getrandom`:** deterministic, so stack canaries are
-  predictable inside the guest.
-- **Memory reuse:** recycled `mmap` memory is not zeroed, and `mprotect` has no
-  effect.
-- **Initial stack:** its size is not checked against argv and envp.
-- **`HostDirFs` race:** the check-then-use race described above. Closing it
-  needs `openat2` with `RESOLVE_BENEATH` or an equivalent primitive.
-
-### What is not verified
-
-- The JIT's correctness beyond differential testing and fuzzing; there is no
-  proof that compiled blocks match the interpreter.
-- The Linux syscall subset against real Linux behavior.
-- Guest memory confinement for `SparsePages` and for configurations with many
-  mappings, beyond tests and the TLA+ model.
-- The Cranelift tiers, async execution, snapshots, and the image cache.
-
-## Next steps
-
-The verification plan
-proceeds one boundary at a time:
+Assurance work proceeds one boundary at a time:
 
 1. **ISA milestone.** A single-hart interpreter with syscalls disabled,
    contiguous memory, and the profile in
@@ -253,6 +222,10 @@ proceeds one boundary at a time:
    the code lifecycle (publish, link, invalidate, free) in TLA+.
 4. **Fuzzing.** Add targets for syscall arguments, host directory paths,
    `SparsePages`, and image decoding, and run all targets continuously.
+5. **Hardening.** Bound host descriptors per guest, give `AT_RANDOM` and
+   `getrandom` a configurable random source, zero recycled `mmap` memory and
+   honor `mprotect`, check the initial stack size, and resolve host paths with
+   `openat2` and `RESOLVE_BENEATH` where available.
 
 ## Running the checks
 
@@ -266,14 +239,15 @@ SAIL_RISCV=/path/to/sail_riscv_sim bash scripts/check-sail-integer.sh
 bash scripts/seed-fuzz.sh && cargo +nightly fuzz run <target> -- -max_total_time=60
 ```
 
-CI runs all of these. The `Assurance` workflow runs TLC, Kani, Miri, and a
-two-minute fuzz run per target.
+The CI workflow runs the conformance, arch-test, Sail, and differential
+checks, and the `Assurance` workflow runs TLC, Kani, Miri, and a two-minute
+fuzz run per target.
 
 ### Recorded results
 
-Recorded on 2026-11-23 on x86-64 Linux (AMD Ryzen 5 3600) with rustc 1.98.1,
-on the working tree committed as `cf34db7`. These results describe that
-revision and host only. The AArch64 JIT, differential, riscv-tests, and
+Recorded on 2026-11-23 on x86-64 Linux (AMD Ryzen 5 3600) with rustc 1.98.1
+at `cf34db7`, the latest revision that changed the runtime, its tests, or its
+verification tooling. They describe that revision and host only. The AArch64 JIT, differential, riscv-tests, and
 copy-on-write isolation tests were run under qemu user mode during
 development; CI repeats them on native arm runners.
 

@@ -1,6 +1,6 @@
 {
-  "recorded_at_utc": "2026-11-23T09:22:24.800921+00:00",
-  "source_commit": "cf34db7c24fd08b5c07f0605002d17434d867d75",
+  "recorded_at_utc": "2026-11-24T07:54:26.829792+00:00",
+  "source_commit": "183c70b85c261bc152f78543bb883f0cacd4d423",
   "source_dirty": false,
   "source_sha256": "095cccbaed45aaa9fe5bbe670c21f3b532b1643ab042d94b55b08a6fea03c53a",
   "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
@@ -20,52 +20,52 @@
       "engine": "fast",
       "features": "linux",
       "samples_ms": [
-        7730.021,
-        7625.269,
-        7596.618,
-        7643.419,
-        7611.496
+        7405.24,
+        7413.811,
+        7465.476,
+        7404.722,
+        7430.403
       ],
-      "median_ms": 7625.269
+      "median_ms": 7413.811
     },
     {
       "language": "javascript",
       "engine": "fast",
       "features": "linux",
       "samples_ms": [
-        55.453,
-        55.394,
-        64.562,
-        62.108,
-        55.351
+        59.726,
+        60.746,
+        61.331,
+        60.499,
+        59.957
       ],
-      "median_ms": 55.453
+      "median_ms": 60.499
     },
     {
       "language": "python",
       "engine": "jit",
       "features": "linux,jit",
       "samples_ms": [
-        4131.531,
-        4176.905,
-        4406.137,
-        4092.942,
-        4172.477
+        3984.625,
+        4027.709,
+        4005.726,
+        3984.372,
+        3978.84
       ],
-      "median_ms": 4172.477
+      "median_ms": 3984.625
     },
     {
       "language": "javascript",
       "engine": "jit",
       "features": "linux,jit",
       "samples_ms": [
-        236.967,
-        238.289,
-        238.894,
-        238.282,
-        238.459
+        233.431,
+        238.021,
+        230.144,
+        234.902,
+        233.308
       ],
-      "median_ms": 238.289
+      "median_ms": 233.431
     }
   ]
 }

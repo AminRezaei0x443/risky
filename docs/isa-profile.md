@@ -4,9 +4,8 @@ This document states which parts of the RISC-V ISA Risky implements and which
 execution choices it makes. Conformance tests and proofs should be checked
 against it.
 
-It describes the source tree as of 2026-11-23: workspace version 0.9.0, based
-on commit `ac5577e`, plus the uncommitted assurance changes in that tree. Code
-is cited by function name rather than line number. Claims marked "observed"
+It describes Risky 0.9.0. Code is cited by function name rather than line
+number. Claims marked "observed"
 were also confirmed by running probe programs on an x86-64 host on all three
 engines. Every departure from the RISC-V specification also appears in
 [Open deviations](#open-deviations).
@@ -544,8 +543,7 @@ is implementation-defined, or differs between engines.
 
 ## Conformance evidence
 
-The results below were recorded on x86-64 Linux on 2026-11-23, using the
-working tree described at the top of this document.
+The results below were recorded on x86-64 Linux on 2026-11-23 at `cf34db7`.
 
 | Evidence | Scope | Result |
 | --- | --- | --- |
