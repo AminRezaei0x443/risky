@@ -10,7 +10,9 @@ from the main runtime.
 - `compare-processes.py` runs each fixture as fresh processes under the
   `risky` CLI, QEMU user mode, libriscv, and ckb-vm, checks exit codes, and
   prints JSON with raw samples and versions. Pass a `qemu-riscv64` binary with
-  `--qemu` or `QEMU_RISCV64`.
+  `--qemu` or `QEMU_RISCV64`. libriscv caches compiled translations in
+  `/tmp/rvbintr-*`; the script measures it with that cache warm and cold, and
+  restores any cache files that existed before it ran.
 
 From the repository root:
 

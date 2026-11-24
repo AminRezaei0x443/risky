@@ -6,8 +6,17 @@ guest's exit code must match Risky's reference interpreter for a sample to
 count. For the engines driven through `runtime_showdown`, the script also
 records the execution time that harness reports, which excludes process
 start and machine construction. Prints JSON with raw samples and versions.
+
+libriscv's binary translator compiles guest code with the host C compiler and
+caches the result in /tmp/rvbintr-*. `libriscv` samples run with that cache
+warm; `libriscv-cold` samples delete it first. The script moves any cache files
+that existed before it started into a temporary directory and restores them
+when it finishes. Risky's CLI keeps no code cache between processes, so its JIT
+samples are always cold.
 """
 import argparse
+import contextlib
+import glob
 import datetime
 import json
 import os
@@ -18,6 +27,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 
 LAB = Path(__file__).resolve().parent
@@ -36,7 +46,37 @@ def locked_version(package):
     return match.group(1) if match else "unknown"
 
 
+CACHE_GLOB = "/tmp/rvbintr-*"
+
+
+def clear_translation_cache():
+    for path in glob.glob(CACHE_GLOB):
+        if os.path.isfile(path):
+            os.remove(path)
+
+
+@contextlib.contextmanager
+def preserved_translation_cache():
+    """Move existing libriscv cache files aside and restore them afterwards."""
+    saved = tempfile.mkdtemp(prefix="risky-saved-libriscv-cache-")
+    existing = [path for path in glob.glob(CACHE_GLOB) if os.path.isfile(path)]
+    for path in existing:
+        shutil.move(path, saved)
+    try:
+        yield
+    finally:
+        clear_translation_cache()
+        for name in os.listdir(saved):
+            shutil.move(os.path.join(saved, name), "/tmp")
+        os.rmdir(saved)
+
+
 def main():
+    with preserved_translation_cache():
+        run()
+
+
+def run():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--samples", type=int, default=10)
     parser.add_argument("--qemu", default=os.environ.get("QEMU_RISCV64") or shutil.which("qemu-riscv64"))
@@ -58,12 +98,13 @@ def main():
         "risky-fast": lambda elf: [risky, "run", "--engine", "fast", elf],
         "qemu-user": lambda elf: [args.qemu, elf],
         "libriscv": lambda elf: [showdown, "libriscv", elf, MEM],
+        "libriscv-cold": lambda elf: [showdown, "libriscv", elf, MEM],
         "ckb-vm-asm": lambda elf: [showdown, "ckb-asm", elf, MEM],
     }
     showdown_engines = {"risky-jit-inproc": "risky-jit", "libriscv": "libriscv", "ckb-vm-asm": "ckb-asm"}
 
     def guest_exit(name, result):
-        if name in ("libriscv", "ckb-vm-asm"):
+        if name in ("libriscv", "libriscv-cold", "ckb-vm-asm"):
             match = re.search(r"ret=(-?\d+)", result.stdout)
             return int(match.group(1)) & 0xFF if match else None
         return result.returncode
@@ -76,6 +117,8 @@ def main():
         for name, argv in engines.items():
             samples, mismatch = [], None
             for iteration in range(args.samples + 1):
+                if name == "libriscv-cold":
+                    clear_translation_cache()
                 start = time.perf_counter_ns()
                 result = subprocess.run(argv(elf), capture_output=True, text=True, timeout=300)
                 elapsed = (time.perf_counter_ns() - start) / 1e6
@@ -119,6 +162,7 @@ def main():
         },
         "measures": {
             "process": "wall time of one fresh process: start, load, run to exit; one discarded warmup",
+            "libriscv-cold": "process samples with libriscv's /tmp/rvbintr-* translation cache deleted first",
             "execution": "time reported by runtime_showdown for running an already constructed machine",
         },
         "samples_per_configuration": args.samples,
