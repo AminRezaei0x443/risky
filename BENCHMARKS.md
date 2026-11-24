@@ -121,82 +121,104 @@ guarantees.
 
 The [comparison workspace](lab/runtime-comparisons/README.md) runs the same
 seven bench fixtures under Risky, [libriscv](https://github.com/libriscv/libriscv)
-0.3.0 with binary translation, [ckb-vm](https://github.com/nervosnetwork/ckb-vm)
-0.24.15, and QEMU 8.2.2 user mode. Every engine's exit code is checked against
-Risky's reference interpreter before a result counts; all engines agreed on
-every fixture. Measured on 2026-11-24 on the host above, with a load average of
-about 1 to 2.
+0.3.0, [ckb-vm](https://github.com/nervosnetwork/ckb-vm) 0.24.15, and QEMU 8.2.2
+user mode. Each engine's exit code is checked against Risky's reference
+interpreter before it is timed. Every engine agreed on every fixture, except
+that libriscv's interpreter build faults on `sha256_1mib`: it raises a machine
+exception on the first read of that program's zero-file-size `.bss` segment,
+which its binary-translation build and every other engine run correctly.
 
-**In process**, each iteration builds a fresh machine from the ELF and runs it
-to exit. Risky's JIT cache is shared across iterations, and libriscv reads its
-cached translations from `/tmp`, so both run warm. Median milliseconds per run
-at `7572952` ([data](benchmarks/comparison-inprocess.json)):
+### Interpreters
 
-| Fixture | Risky predecoded | Risky JIT | ckb-vm interpreter | ckb-vm asm | libriscv |
+These engines interpret guest code without generating host code. libriscv
+is built without binary translation, so it uses its threaded-dispatch
+interpreter. ckb-vm's `asm` engine is an interpreter whose dispatch loop is
+written in assembly.
+
+In process, each iteration builds a fresh machine from the ELF and runs it to
+exit. Median milliseconds per run at `17c40d9`
+([data](benchmarks/comparison-inprocess-interp.json)):
+
+| Fixture | Risky reference | Risky predecoded | libriscv | ckb-vm Rust | ckb-vm asm |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `loop_int` | 14.4 | 2.30 | 21.2 | 5.31 | 0.56 |
-| `loop_branch` | 4.43 | 0.66 | 6.39 | 1.63 | 0.17 |
-| `memcpy` | 5.74 | 0.54 | 14.3 | 1.24 | 0.34 |
-| `fib` | 129 | 20.0 | 306 | 28.9 | 4.88 |
-| `sha256_1mib` | 752 | 30.9 | 1,396 | 110 | 12.8 |
-| `base64_decode` | 121 | 14.8 | 242 | 36.5 | 2.93 |
-| `string_scan` | 329 | 23.5 | 603 | 70.0 | 7.56 |
+| `loop_int` | 24.1 | 14.8 | 3.39 | 21.5 | 5.45 |
+| `loop_branch` | 9.41 | 4.47 | 1.01 | 6.43 | 1.64 |
+| `memcpy` | 13.2 | 5.81 | 1.06 | 14.3 | 1.27 |
+| `fib` | 282 | 133 | 25.5 | 304 | 30.7 |
+| `sha256_1mib` | 1,677 | 779 | fails | 1,373 | 107 |
+| `base64_decode` | 276 | 125 | 21.5 | 234 | 37.7 |
+| `string_scan` | 703 | 334 | 57.9 | 567 | 72.8 |
 
-**As fresh processes**, each sample starts a process, loads the ELF, and runs
-it. Risky's CLI keeps no code cache between processes, so its JIT starts cold
-every time. libriscv runs once with its translation cache warm and once with it
-deleted. Median milliseconds over 10 processes at `64dc870`
-([data](benchmarks/comparison-processes.json)):
+Execution only, for an already constructed machine, median over 10 fresh
+processes at `79b3518` ([data](benchmarks/comparison-processes-interp.json)):
 
-| Fixture | Risky predecoded | Risky JIT | QEMU user | libriscv, warm cache | libriscv, cold | ckb-vm asm |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `loop_int` | 24.6 | 5.02 | 3.94 | 2.09 | 39.1 | 9.19 |
-| `loop_branch` | 5.87 | 2.56 | 2.81 | 2.24 | 38.6 | 4.75 |
-| `memcpy` | 7.15 | 1.70 | 1.99 | 2.25 | 46.2 | 4.38 |
-| `fib` | 155 | 29.6 | 21.9 | 9.31 | 73.6 | 41.6 |
-| `sha256_1mib` | 797 | 38.8 | 23.0 | 21.3 | 530 | 120 |
-| `base64_decode` | 136 | 25.3 | 9.15 | 6.82 | 185 | 46.6 |
-| `string_scan` | 355 | 32.8 | 17.6 | 13.3 | 64.4 | 82.9 |
-
-**Execution only**, as reported by the harness for an already constructed
-machine in a fresh process (median milliseconds):
-
-| Fixture | Risky JIT | libriscv, warm cache | ckb-vm asm |
+| Fixture | Risky predecoded | libriscv | ckb-vm asm |
 | --- | ---: | ---: | ---: |
-| `loop_int` | 3.50 | 0.70 | 10.5 |
-| `loop_branch` | 1.00 | 0.10 | 3.30 |
-| `memcpy` | 0.70 | 0.20 | 3.95 |
-| `fib` | 29.1 | 6.95 | 38.9 |
-| `sha256_1mib` | 39.0 | 15.6 | 117 |
-| `base64_decode` | 24.8 | 4.20 | 45.8 |
-| `string_scan` | 30.7 | 10.9 | 79.8 |
+| `loop_int` | 19.6 | 5.15 | 10.5 |
+| `loop_branch` | 6.70 | 1.55 | 4.80 |
+| `memcpy` | 9.10 | 1.60 | 4.25 |
+| `fib` | 141 | 31.6 | 38.0 |
+| `sha256_1mib` | 788 | fails | 115 |
+| `base64_decode` | 132 | 28.0 | 45.7 |
+| `string_scan` | 345 | 63.1 | 80.7 |
 
-What the numbers show:
+- libriscv's interpreter is 4.4 to 5.8 times faster than Risky's predecoded
+  interpreter in process and 3.8 to 5.7 times faster in execution-only
+  timing. ckb-vm's assembly interpreter is 2.7 to 7.3 and 1.4 to 6.9 times
+  faster, respectively.
+- Risky's predecoded interpreter is 1.4 to 2.5 times faster than ckb-vm's Rust
+  interpreter, and 1.6 to 2.3 times faster than Risky's reference interpreter.
+- The engines check memory differently. Risky checks each access against the
+  region table and its permissions; libriscv was built with its default flat
+  read-write arena (`RISCV_FLAT_RW_ARENA`). How much of the gap that explains
+  has not been measured.
 
-- With warm translations, libriscv is the fastest engine in the in-process
-  and execution-only measurements: 1.6 to 5 times faster than Risky's JIT in
-  process and 2.5 to 10 times faster in execution-only timing. Its translations are
-  compiled ahead of time by the host C compiler. With an empty cache, a
-  libriscv process takes 39 to 530 ms, while a Risky JIT process takes 1.7
-  to 39 ms.
-- As fresh processes, QEMU's JIT is 1.35 to 2.8 times faster than Risky's JIT
-  on the four longer fixtures. On the three shortest, Risky is faster on
-  `loop_branch` and `memcpy` and 27% slower on `loop_int`. Risky's JIT also
-  beats warm libriscv on `memcpy`.
-- Risky's JIT is 1.4 to 3.6 times faster than ckb-vm's assembly engine, and
-  Risky's predecoded interpreter is 1.4 to 2.5 times faster than ckb-vm's
-  interpreter.
+### Engines that generate host code
 
-These are single-threaded integer workloads on one x86-64 host. They do not
-measure floating point, system-call-heavy code, or per-instance memory use.
-The engines also enforce different things: QEMU user mode passes guest system
-calls to the host kernel, and neither QEMU nor libriscv checks them against a
-capability policy. Reproduce with:
+Fresh-process wall time, median over 10 processes. Risky's CLI keeps no code
+cache between processes, so its JIT starts cold each time. libriscv's binary
+translation compiles guest code with the host C compiler and caches it in
+`/tmp`; it is shown with that cache warm and cold, from the run at `64dc870`
+([data](benchmarks/comparison-processes-bintr.json)). The other columns are
+from `79b3518`. The libriscv interpreter column is included for reference.
+
+| Fixture | Risky JIT | QEMU user | libriscv translation, warm cache | libriscv translation, cold | libriscv interpreter |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `loop_int` | 5.41 | 4.01 | 2.09 | 39.1 | 7.60 |
+| `loop_branch` | 2.10 | 3.03 | 2.24 | 38.6 | 3.89 |
+| `memcpy` | 1.93 | 2.85 | 2.25 | 46.2 | 3.92 |
+| `fib` | 26.1 | 18.8 | 9.31 | 73.6 | 31.4 |
+| `sha256_1mib` | 36.1 | 15.0 | 21.3 | 530 | fails |
+| `base64_decode` | 18.8 | 8.36 | 6.82 | 185 | 31.0 |
+| `string_scan` | 26.0 | 18.2 | 13.3 | 64.4 | 67.1 |
+
+- A cold libriscv translation run takes 39 to 530 ms, longer than a whole
+  Risky JIT or QEMU run on every fixture, and it needs a C compiler on the
+  host at run time.
+- Without a warm cache, QEMU's JIT is the fastest engine on the four longer
+  fixtures, 1.4 to 2.4 times faster than Risky's JIT.
+- Risky's JIT is 1.2 to 2.6 times faster than libriscv's interpreter on
+  every fixture both run, and faster than QEMU on `loop_branch` and
+  `memcpy`.
+
+### Conditions
+
+Measured on 2026-11-24 on the host above. An unrelated job used about four
+cores during the interpreter runs (load average 4 to 5). Rerunning `loop_int`
+under the same load reproduced the interpreter results within 1 to 4%, while
+Risky's JIT moved by 15%, so treat small JIT differences as noise. These are
+single-threaded integer workloads; they do not measure floating point,
+system-call-heavy code, or per-instance memory. QEMU user mode passes guest
+system calls to the host kernel, and neither QEMU nor libriscv checks them
+against a capability policy. Reproduce with:
 
 ```sh
 bash elfs/build.sh bench
 cargo bench --manifest-path lab/runtime-comparisons/Cargo.toml --bench compare
-QEMU_RISCV64=/path/to/qemu-riscv64 python3 lab/runtime-comparisons/compare-processes.py --samples 10 > benchmarks/comparison-processes.json
+QEMU_RISCV64=/path/to/qemu-riscv64 python3 lab/runtime-comparisons/compare-processes.py --samples 10
+# Binary translation instead of libriscv's interpreter:
+cargo bench --manifest-path lab/runtime-comparisons/Cargo.toml --bench compare --features libriscv-binary-translation
+QEMU_RISCV64=/path/to/qemu-riscv64 python3 lab/runtime-comparisons/compare-processes.py --samples 10 --libriscv-binary-translation
 ```
 
 ## Other benchmark harnesses

@@ -1,0 +1,323 @@
+{
+  "recorded_at_utc": "2026-11-24T04:05:52+00:00",
+  "source_commit": "17c40d9",
+  "source_dirty": false,
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "platform": "Linux-6.8.0-90-generic-x86_64-with-glibc2.39",
+  "cpu": "AMD Ryzen 5 3600 6-Core Processor",
+  "versions": {
+    "libriscv": "0.3.0 (threaded interpreter)",
+    "ckb-vm": "0.24.15"
+  },
+  "command": "cargo bench --manifest-path lab/runtime-comparisons/Cargo.toml --bench compare",
+  "statistic": "Criterion median time per iteration with 95% confidence interval; each iteration builds a fresh machine from the ELF and runs it to exit",
+  "host_load_average": "about 4 to 5; an unrelated job used about 4 cores",
+  "notes": [
+    "Every timed engine's exit code matched Risky's reference interpreter.",
+    "libriscv's threaded interpreter faults on sha256_1mib (machine exception on the first read of its zero-file-size .bss segment) and was not timed there.",
+    "A rerun of loop_int under the same load reproduced the interpreter results within 1 to 4 percent; Risky's JIT moved by 15 percent."
+  ],
+  "results": {
+    "loop_branch": {
+      "libriscv/interp": {
+        "median_ns": 1011799.0,
+        "ci95_ns": [
+          1011168.9,
+          1012757.8
+        ]
+      },
+      "risky/jit": {
+        "median_ns": 664118.4,
+        "ci95_ns": [
+          662552.5,
+          666989.2
+        ]
+      },
+      "ckb-vm/interp": {
+        "median_ns": 6434305.8,
+        "ci95_ns": [
+          6429298.2,
+          6439883.4
+        ]
+      },
+      "ckb-vm/asm": {
+        "median_ns": 1639217.7,
+        "ci95_ns": [
+          1637188.9,
+          1641056.8
+        ]
+      },
+      "risky/fast": {
+        "median_ns": 4473994.5,
+        "ci95_ns": [
+          4471649.4,
+          4479279.5
+        ]
+      },
+      "risky/ref": {
+        "median_ns": 9407825.7,
+        "ci95_ns": [
+          9386112.8,
+          9423315.0
+        ]
+      }
+    },
+    "memcpy": {
+      "libriscv/interp": {
+        "median_ns": 1058904.8,
+        "ci95_ns": [
+          1058148.7,
+          1059943.1
+        ]
+      },
+      "risky/jit": {
+        "median_ns": 545902.2,
+        "ci95_ns": [
+          544284.7,
+          547228.3
+        ]
+      },
+      "ckb-vm/interp": {
+        "median_ns": 14263278.4,
+        "ci95_ns": [
+          14241246.8,
+          14294015.2
+        ]
+      },
+      "ckb-vm/asm": {
+        "median_ns": 1272017.6,
+        "ci95_ns": [
+          1270882.6,
+          1273071.8
+        ]
+      },
+      "risky/fast": {
+        "median_ns": 5806107.6,
+        "ci95_ns": [
+          5800991.9,
+          5810382.0
+        ]
+      },
+      "risky/ref": {
+        "median_ns": 13213227.9,
+        "ci95_ns": [
+          13166026.0,
+          13272235.0
+        ]
+      }
+    },
+    "string_scan": {
+      "libriscv/interp": {
+        "median_ns": 57900524.0,
+        "ci95_ns": [
+          57804487.0,
+          58010421.0
+        ]
+      },
+      "risky/jit": {
+        "median_ns": 24279229.0,
+        "ci95_ns": [
+          24244263.2,
+          24314562.7
+        ]
+      },
+      "ckb-vm/interp": {
+        "median_ns": 567295415.0,
+        "ci95_ns": [
+          566309834.0,
+          568680455.0
+        ]
+      },
+      "ckb-vm/asm": {
+        "median_ns": 72839399.0,
+        "ci95_ns": [
+          72784937.0,
+          72919230.0
+        ]
+      },
+      "risky/fast": {
+        "median_ns": 334197803.0,
+        "ci95_ns": [
+          333737706.0,
+          334619805.0
+        ]
+      },
+      "risky/ref": {
+        "median_ns": 702814474.0,
+        "ci95_ns": [
+          701670864.0,
+          704086503.0
+        ]
+      }
+    },
+    "base64_decode": {
+      "libriscv/interp": {
+        "median_ns": 21526709.0,
+        "ci95_ns": [
+          21492157.0,
+          21566994.7
+        ]
+      },
+      "risky/jit": {
+        "median_ns": 15195526.5,
+        "ci95_ns": [
+          15176681.2,
+          15211364.4
+        ]
+      },
+      "ckb-vm/interp": {
+        "median_ns": 234291570.5,
+        "ci95_ns": [
+          233993431.0,
+          234477627.5
+        ]
+      },
+      "ckb-vm/asm": {
+        "median_ns": 37684016.0,
+        "ci95_ns": [
+          37630465.0,
+          37737347.0
+        ]
+      },
+      "risky/fast": {
+        "median_ns": 125452095.0,
+        "ci95_ns": [
+          125312138.0,
+          125656433.0
+        ]
+      },
+      "risky/ref": {
+        "median_ns": 276147902.0,
+        "ci95_ns": [
+          275958538.0,
+          276405205.0
+        ]
+      }
+    },
+    "loop_int": {
+      "libriscv/interp": {
+        "median_ns": 3394766.2,
+        "ci95_ns": [
+          3390811.4,
+          3402088.7
+        ]
+      },
+      "risky/jit": {
+        "median_ns": 4033845.6,
+        "ci95_ns": [
+          4031759.4,
+          4039833.8
+        ]
+      },
+      "ckb-vm/interp": {
+        "median_ns": 21506290.7,
+        "ci95_ns": [
+          21470583.7,
+          21579725.2
+        ]
+      },
+      "ckb-vm/asm": {
+        "median_ns": 5450812.5,
+        "ci95_ns": [
+          5436741.9,
+          5470895.8
+        ]
+      },
+      "risky/fast": {
+        "median_ns": 14817372.6,
+        "ci95_ns": [
+          14801582.8,
+          14828854.0
+        ]
+      },
+      "risky/ref": {
+        "median_ns": 24057411.3,
+        "ci95_ns": [
+          24037856.0,
+          24078200.0
+        ]
+      }
+    },
+    "fib": {
+      "libriscv/interp": {
+        "median_ns": 25496685.5,
+        "ci95_ns": [
+          25467334.5,
+          25531245.5
+        ]
+      },
+      "risky/jit": {
+        "median_ns": 20389038.2,
+        "ci95_ns": [
+          20309708.7,
+          20430098.7
+        ]
+      },
+      "ckb-vm/interp": {
+        "median_ns": 304477745.0,
+        "ci95_ns": [
+          303814780.0,
+          305167750.0
+        ]
+      },
+      "ckb-vm/asm": {
+        "median_ns": 30668138.8,
+        "ci95_ns": [
+          30589135.0,
+          30711819.5
+        ]
+      },
+      "risky/fast": {
+        "median_ns": 133372751.5,
+        "ci95_ns": [
+          133215629.0,
+          133783608.0
+        ]
+      },
+      "risky/ref": {
+        "median_ns": 282117899.0,
+        "ci95_ns": [
+          281829524.0,
+          282584335.5
+        ]
+      }
+    },
+    "sha256_1mib": {
+      "risky/jit": {
+        "median_ns": 31922160.5,
+        "ci95_ns": [
+          31880674.5,
+          31962585.8
+        ]
+      },
+      "ckb-vm/interp": {
+        "median_ns": 1373024222.0,
+        "ci95_ns": [
+          1370930711.0,
+          1374308443.5
+        ]
+      },
+      "ckb-vm/asm": {
+        "median_ns": 107053773.0,
+        "ci95_ns": [
+          106872656.0,
+          107189270.5
+        ]
+      },
+      "risky/fast": {
+        "median_ns": 779361888.5,
+        "ci95_ns": [
+          778792288.5,
+          780159344.0
+        ]
+      },
+      "risky/ref": {
+        "median_ns": 1677424521.5,
+        "ci95_ns": [
+          1672442000.0,
+          1682133728.0
+        ]
+      }
+    }
+  }
+}
