@@ -8,11 +8,13 @@
 //!
 //! ## Engines
 //!
+//! - **risky/ref**: reference interpreter (decodes every instruction).
 //! - **risky/fast**: predecoded interpreter.
 //! - **risky/jit**: baseline JIT (x86-64, AArch64).
 //! - **ckb-vm/interp**: ckb-vm's Rust interpreter.
 //! - **ckb-vm/asm**: ckb-vm's assembly dispatch loop (x86-64, AArch64).
-//! - **libriscv**: libriscv with its binary-translation feature enabled.
+//! - **libriscv/interp**: libriscv's threaded interpreter (the default), or
+//!   **libriscv/bintr** when built with `--features libriscv-binary-translation`.
 //!
 //! QEMU user mode runs as a separate process, so it is compared by
 //! `compare-processes.py` instead. PolkaVM is not included: it runs its own
@@ -81,11 +83,20 @@ fn bench_fixture(c: &mut Criterion, name: &str) {
     );
     let interp_ok = agrees("ckb-vm/interp", ckb_run_interp(&bytes).into());
     let asm_ok = agrees("ckb-vm/asm", ckb_run_asm(&bytes).into());
-    let libriscv_ok = agrees("libriscv", libriscv_run(&bytes));
+    let libriscv_ok = agrees(LIBRISCV, libriscv_run(&bytes));
 
     let mut g = c.benchmark_group(name);
     g.throughput(Throughput::Elements(instret));
 
+    // The reference interpreter defines the expected exit code.
+    g.bench_function("risky/ref", |b| {
+        b.iter(|| {
+            let mut rt =
+                Runtime::instantiate(black_box(&module), RuntimeConfig::default()).unwrap();
+            rt.syscalls.passthrough_io = false;
+            black_box(rt.run());
+        });
+    });
     if fast_ok {
         g.bench_function("risky/fast", |b| {
             b.iter(|| {
@@ -122,13 +133,20 @@ fn bench_fixture(c: &mut Criterion, name: &str) {
     }
 
     if libriscv_ok {
-        g.bench_function("libriscv", |b| {
+        g.bench_function(LIBRISCV, |b| {
             b.iter(|| black_box(libriscv_run(black_box(&bytes))));
         });
     }
 
     g.finish();
 }
+
+/// libriscv's execution mode, fixed when it is built.
+const LIBRISCV: &str = if cfg!(feature = "libriscv-binary-translation") {
+    "libriscv/bintr"
+} else {
+    "libriscv/interp"
+};
 
 // ---- libriscv adapter -----------------------------------------------
 

@@ -8,6 +8,10 @@ publish = false
 
 [features]
 cranelift = ["risky-runtime/cranelift"]
+# Build libriscv with binary translation instead of its threaded
+# interpreter. Translation compiles guest code with the host C compiler
+# and caches the result in /tmp/rvbintr-*.
+libriscv-binary-translation = ["libriscv/binary-translation"]
 
 [dependencies]
 risky-runtime = { path = "../../crates/risky-runtime", features = ["linux", "jit", "audit", "image-cache", "typed", "snapshot", "sparse"] }
@@ -16,7 +20,7 @@ risky-syscall = { path = "../../crates/risky-syscall" }
 risky-core = { path = "../../crates/risky-core" }
 criterion = { version = "0.7", default-features = false, features = ["html_reports"] }
 ckb-vm = { version = "0.24", features = ["asm"] }
-libriscv = { version = "0.3", features = ["binary-translation"] }
+libriscv = "0.3"
 
 [[bench]]
 name = "compare"

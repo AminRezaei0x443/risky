@@ -7,9 +7,11 @@ count. For the engines driven through `runtime_showdown`, the script also
 records the execution time that harness reports, which excludes process
 start and machine construction. Prints JSON with raw samples and versions.
 
-libriscv's binary translator compiles guest code with the host C compiler and
-caches the result in /tmp/rvbintr-*. `libriscv` samples run with that cache
-warm; `libriscv-cold` samples delete it first. The script moves any cache files
+libriscv runs its threaded interpreter by default. With
+--libriscv-binary-translation it is built with binary translation instead,
+which compiles guest code with the host C compiler and caches the result in
+/tmp/rvbintr-*; `libriscv-bintr` samples then run with that cache warm and
+`libriscv-bintr-cold` samples delete it first. The script moves any cache files
 that existed before it started into a temporary directory and restores them
 when it finishes. Risky's CLI keeps no code cache between processes, so its JIT
 samples are always cold.
@@ -79,6 +81,8 @@ def main():
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--samples", type=int, default=10)
+    parser.add_argument("--libriscv-binary-translation", action="store_true",
+                        help="build libriscv with binary translation instead of its interpreter")
     parser.add_argument("--qemu", default=os.environ.get("QEMU_RISCV64") or shutil.which("qemu-riscv64"))
     args = parser.parse_args()
     if not args.qemu:
@@ -87,8 +91,11 @@ def run():
     env = {k: v for k, v in os.environ.items() if not k.startswith("RISKY_")}
     subprocess.run(["cargo", "build", "--locked", "--release", "-p", "risky-cli", "--features", "jit"],
                    cwd=ROOT, env=env, check=True, stdout=sys.stderr)
+    bintr = args.libriscv_binary_translation
     subprocess.run(["cargo", "build", "--locked", "--release", "--manifest-path", str(LAB / "Cargo.toml"),
-                    "--example", "runtime_showdown"], cwd=ROOT, env=env, check=True, stdout=sys.stderr)
+                    "--example", "runtime_showdown"]
+                   + (["--features", "libriscv-binary-translation"] if bintr else []),
+                   cwd=ROOT, env=env, check=True, stdout=sys.stderr)
     risky = ROOT / "target/release/risky"
     showdown = LAB / "target/release/examples/runtime_showdown"
     fixtures = ROOT / "elfs/bench/target/riscv64imac-unknown-none-elf/release"
@@ -97,14 +104,17 @@ def run():
         "risky-jit": lambda elf: [risky, "run", "--engine", "jit", elf],
         "risky-fast": lambda elf: [risky, "run", "--engine", "fast", elf],
         "qemu-user": lambda elf: [args.qemu, elf],
-        "libriscv": lambda elf: [showdown, "libriscv", elf, MEM],
-        "libriscv-cold": lambda elf: [showdown, "libriscv", elf, MEM],
+        **({"libriscv-bintr": lambda elf: [showdown, "libriscv", elf, MEM],
+            "libriscv-bintr-cold": lambda elf: [showdown, "libriscv", elf, MEM]} if bintr else
+           {"libriscv-interp": lambda elf: [showdown, "libriscv", elf, MEM]}),
         "ckb-vm-asm": lambda elf: [showdown, "ckb-asm", elf, MEM],
     }
-    showdown_engines = {"risky-jit-inproc": "risky-jit", "libriscv": "libriscv", "ckb-vm-asm": "ckb-asm"}
+    libriscv = "libriscv-bintr" if bintr else "libriscv-interp"
+    showdown_engines = {"risky-fast-inproc": "risky-fast", "risky-jit-inproc": "risky-jit",
+                        libriscv: "libriscv", "ckb-vm-asm": "ckb-asm"}
 
     def guest_exit(name, result):
-        if name in ("libriscv", "libriscv-cold", "ckb-vm-asm"):
+        if name.startswith("libriscv") or name == "ckb-vm-asm":
             match = re.search(r"ret=(-?\d+)", result.stdout)
             return int(match.group(1)) & 0xFF if match else None
         return result.returncode
@@ -117,7 +127,7 @@ def run():
         for name, argv in engines.items():
             samples, mismatch = [], None
             for iteration in range(args.samples + 1):
-                if name == "libriscv-cold":
+                if name == "libriscv-bintr-cold":
                     clear_translation_cache()
                 start = time.perf_counter_ns()
                 result = subprocess.run(argv(elf), capture_output=True, text=True, timeout=300)
@@ -157,12 +167,12 @@ def run():
         "rustc": command("rustc", "--version"), "platform": platform.platform(), "cpu": cpu,
         "versions": {
             "qemu-user": subprocess.run([args.qemu, "--version"], capture_output=True, text=True).stdout.splitlines()[0],
-            "libriscv": locked_version("libriscv"),
+            "libriscv": locked_version("libriscv") + (" (binary translation)" if bintr else " (threaded interpreter)"),
             "ckb-vm": locked_version("ckb-vm"),
         },
         "measures": {
             "process": "wall time of one fresh process: start, load, run to exit; one discarded warmup",
-            "libriscv-cold": "process samples with libriscv's /tmp/rvbintr-* translation cache deleted first",
+            "libriscv-bintr-cold": "process samples with libriscv's /tmp/rvbintr-* translation cache deleted first",
             "execution": "time reported by runtime_showdown for running an already constructed machine",
         },
         "samples_per_configuration": args.samples,
