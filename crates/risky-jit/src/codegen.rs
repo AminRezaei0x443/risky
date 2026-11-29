@@ -1750,20 +1750,15 @@ fn try_emit(
         // need a fault check; pure FP ops don't.
         Instr::Flw { rd, rs1, imm } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FLW, rd, rs1, 0, 0, imm, rs1, 0, true); EmitOutcome::Straight }
         Instr::Fsw { rs1, rs2, imm } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSW, 0, rs1, rs2, 0, imm, rs1, 0, true); EmitOutcome::Straight }
-        // native FP arithmetic. Each emits ~10 host
-        // instructions inline (FPSR clear + load operands + arith op
-        // + NaN-box wrap + store + FPSR → fcsr propagate).
-        //
-        // FMIN/FMAX stay on the interp-dispatch path — AArch64's
-        // FMINNM/FMAXNM quiets sNaN payloads in place, whereas
-        // RV64F wants the canonical qNaN substituted. Fixing that
-        // in native code would add an fcmp + fcsel per op; for now
-        // dispatch is simpler and these ops are rare in practice.
-        Instr::FaddS { rd, rs1, rs2 } => { emit_fop_s(e, rd, rs1, rs2, FArithS::Add); EmitOutcome::Straight }
-        Instr::FsubS { rd, rs1, rs2 } => { emit_fop_s(e, rd, rs1, rs2, FArithS::Sub); EmitOutcome::Straight }
-        Instr::FmulS { rd, rs1, rs2 } => { emit_fop_s(e, rd, rs1, rs2, FArithS::Mul); EmitOutcome::Straight }
-        Instr::FdivS { rd, rs1, rs2 } => { emit_fop_s(e, rd, rs1, rs2, FArithS::Div); EmitOutcome::Straight }
-        Instr::FsqrtS { rd, rs1 } => { emit_fsqrt_s(e, rd, rs1); EmitOutcome::Straight }
+        // Arithmetic goes through the interpreter's FP code, as on
+        // x86-64, so every engine produces the same results and flags.
+        // Native AArch64 arithmetic propagates NaN payloads instead of
+        // returning RISC-V's canonical NaN and skips the NaN-box check.
+        Instr::FaddS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FADD_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FsubS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSUB_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FmulS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMUL_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FdivS { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FDIV_S, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FsqrtS { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSQRT_S, rd, rs1, 0, 0, 0, 0, 0, false); EmitOutcome::Straight }
         // Native FMIN/FMAX needs an inline NaN-box
         // read check on each operand (the dispatch path does it via
         // `read_f32_bits`'s canonical-NaN substitution). Adding 6-8
@@ -1806,13 +1801,13 @@ fn try_emit(
         // ----- RV64D operations and fallback dispatch.
         Instr::Fld { rd, rs1, imm } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FLD, rd, rs1, 0, 0, imm, rs1, 0, true); EmitOutcome::Straight }
         Instr::Fsd { rs1, rs2, imm } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSD, 0, rs1, rs2, 0, imm, rs1, 0, true); EmitOutcome::Straight }
-        // native FP arithmetic (D form, no NaN-box wrap).
-        // FMIN/FMAX stay on dispatch — same sNaN payload issue as F.
-        Instr::FaddD { rd, rs1, rs2 } => { emit_fop_d(e, rd, rs1, rs2, FArithD::Add); EmitOutcome::Straight }
-        Instr::FsubD { rd, rs1, rs2 } => { emit_fop_d(e, rd, rs1, rs2, FArithD::Sub); EmitOutcome::Straight }
-        Instr::FmulD { rd, rs1, rs2 } => { emit_fop_d(e, rd, rs1, rs2, FArithD::Mul); EmitOutcome::Straight }
-        Instr::FdivD { rd, rs1, rs2 } => { emit_fop_d(e, rd, rs1, rs2, FArithD::Div); EmitOutcome::Straight }
-        Instr::FsqrtD { rd, rs1 } => { emit_fsqrt_d(e, rd, rs1); EmitOutcome::Straight }
+        // Arithmetic is dispatched as for single precision; sign
+        // injection is exact bit manipulation and stays native.
+        Instr::FaddD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FADD_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FsubD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSUB_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FmulD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMUL_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FdivD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FDIV_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
+        Instr::FsqrtD { rd, rs1 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FSQRT_D, rd, rs1, 0, 0, 0, 0, 0, false); EmitOutcome::Straight }
         Instr::FminD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMIN_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
         Instr::FmaxD { rd, rs1, rs2 } => { emit_fp_call(e, pin, mem, op_idx, fault_branches, pc, crate::helpers::FOP_FMAX_D, rd, rs1, rs2, 0, 0, 0, 0, false); EmitOutcome::Straight }
         Instr::FsgnjD { rd, rs1, rs2 } => { emit_fsgnj_d(e, rd, rs1, rs2, SgnjOp::Plain); EmitOutcome::Straight }
@@ -1886,7 +1881,8 @@ fn try_emit(
         // ----- Fused AUIPC+JALR: target is `pc + imm` (a known
         // constant despite the JALR appearance). Use a linking exit.
         Instr::FusedAuipcJalr { rd, imm } => {
-            // The fused pair has length 8; rd = pc + 8.
+            // The fused pair has length 8; rd = pc + 8. JALR clears bit 0
+            // of the target, as the interpreter does.
             emit_set_xreg_imm(e, pin, op_idx,rd, pc.wrapping_add(length));
             emit_linking_exit(
                 e,
@@ -1894,7 +1890,7 @@ fn try_emit(
                 mem,
                 link_sites,
                 retired,
-                pc.wrapping_add(imm as u64),
+                pc.wrapping_add(imm as u64) & !1,
             );
             EmitOutcome::Terminator
         }
@@ -2308,11 +2304,10 @@ fn emit_jalr_ic(
     rs1: u8,
     imm: i64,
 ) {
-    // target = rs1 + imm  (we don't mask off the low bit — RISC-V
-    // semantics is target &= ~1, but in practice JALR-from-RAS is
-    // already aligned; a future polish can add an `and target, ~1`).
+    // target = (rs1 + imm) & !1, as JALR specifies.
     emit_load_xreg(e, pin, op_idx,T_RS1, rs1);
     emit_add_const(e, T_RS2, T_RS1, imm as u64);
+    emit_clear_bit0(e, T_RS2);
 
     // rd = pc + length (link).
     emit_set_xreg_imm(e, pin, op_idx,rd, pc.wrapping_add(length));
@@ -2613,11 +2608,12 @@ fn emit_mul64(e: &mut Emit, pin: &Pinning, op_idx: usize, rd: u8, rs1: u8, rs2: 
         MulHi::HighSS => e.smulh(dst, src1, src2),
         MulHi::HighUU => e.umulh(dst, src1, src2),
         MulHi::HighSU => {
-            // mulhsu(a, b) = umulh(a, b) - (a >> 63) * b
-            // Expressed via UMULH + a sign-mask correction.
-            e.umulh(dst, src1, src2);
+            // mulhsu(a, b) = umulh(a, b) - (a >> 63) * b, via UMULH and a
+            // sign-mask correction. The correction is computed first: `dst`
+            // can share a register with `src1` or `src2` (`mulhsu a0, a0, a1`).
             e.asr_imm64(T_TMP, src1, 63);   // T_TMP = sign mask of rs1 (-1 or 0)
             emit_and_reg(e, T_TMP, T_TMP, src2); // T_TMP = rs2 if rs1<0 else 0
+            e.umulh(dst, src1, src2);
             e.sub_reg(dst, dst, T_TMP);
         }
     }
@@ -2924,129 +2920,6 @@ fn emit_csr_call(
     }
 }
 
-// ---- native FP emission.
-//
-// AArch64 has IEEE 754 scalar FP that bit-matches RV64F/D for the
-// arithmetic family. We emit `FADD`/`FSUB`/`FMUL`/`FDIV`/`FSQRT`/
-// `FMINNM`/`FMAXNM` directly into the block, replacing the
-// jit_fp_step dispatcher call for these ops.
-//
-// Scratch V regs: we use V0/V1 for operands, V0 for results. None
-// of the JIT's other paths touch V regs, so no callee-save dance.
-//
-// **NaN-boxing**: every single-precision write needs upper 32 bits
-// set to all 1s. We do this with the standard 4-op sequence:
-//   `fmov w_t, s0` (32-bit move → upper of x_t is zero)
-//   `mov_u64 t_tmp, 0xffff_ffff_0000_0000` (NaN-box mask)
-//   `orr x_t, w_t, t_tmp`
-//   `str x_t, [cpu, freg_off(rd)]`
-//
-// **NaN-box check on read**: native arithmetic skips validation of the
-// upper 32 bits. Inputs that are not correctly NaN-boxed are a known
-// limitation of this path.
-//
-// **Rounding mode**: native emission uses AArch64's FPCR default
-// (RNE — round-to-nearest, ties to even). RV64F's frm = RNE is
-// also the default, and gcc/clang emit `rm = DYN` for almost
-// every FP op (meaning "use frm"). Non-RNE workloads — explicit
-// `rm = RTZ/RDN/RUP/RMM` in the instruction — would diverge; the
-// differential catches it.
-//
-// **fflags accumulation**: each native FP op clears FPSR before
-// the op, reads it after, bit-reverses (AArch64 FPSR has bits in
-// IOC/DZC/OFC/UFC/IXC order; RV64 fcsr.fflags is the reverse
-// NX/UF/OF/DZ/NV order), and ORs into `cpu.fcsr`'s low byte.
-// 8 extra inline instructions per FP op — material cost, but
-// required for `rv64uf`/`rv64ud` conformance to pass.
-
-const FV_T0: Reg = Reg(0); // V0 = first FP operand / result
-const FV_T1: Reg = Reg(1); // V1 = second FP operand
-
-/// Single-precision arith op selector for `emit_fop_s`. Note:
-/// FMIN/FMAX intentionally route through the dispatch path —
-/// AArch64's FMINNM quiets sNaN payloads in place where RV64
-/// wants canonical qNaN substituted.
-#[derive(Copy, Clone)]
-enum FArithS { Add, Sub, Mul, Div }
-
-/// Double-precision arith op selector for `emit_fop_d`.
-#[derive(Copy, Clone)]
-enum FArithD { Add, Sub, Mul, Div }
-
-fn emit_fop_s(e: &mut Emit, rd: u8, rs1: u8, rs2: u8, op: FArithS) {
-    emit_fpsr_clear(e);
-    // Load operands as 32-bit S registers (low 32 bits of cpu.fregs).
-    e.ldr_s(FV_T0, CPU_BASE, freg_off(rs1));
-    e.ldr_s(FV_T1, CPU_BASE, freg_off(rs2));
-    match op {
-        FArithS::Add => e.fadd_s(FV_T0, FV_T0, FV_T1),
-        FArithS::Sub => e.fsub_s(FV_T0, FV_T0, FV_T1),
-        FArithS::Mul => e.fmul_s(FV_T0, FV_T0, FV_T1),
-        FArithS::Div => e.fdiv_s(FV_T0, FV_T0, FV_T1),
-    }
-    emit_nan_box_store_s(e, rd);
-    emit_fflags_propagate(e);
-}
-
-fn emit_fsqrt_s(e: &mut Emit, rd: u8, rs1: u8) {
-    emit_fpsr_clear(e);
-    e.ldr_s(FV_T0, CPU_BASE, freg_off(rs1));
-    e.fsqrt_s(FV_T0, FV_T0);
-    emit_nan_box_store_s(e, rd);
-    emit_fflags_propagate(e);
-}
-
-fn emit_fop_d(e: &mut Emit, rd: u8, rs1: u8, rs2: u8, op: FArithD) {
-    emit_fpsr_clear(e);
-    e.ldr_d(FV_T0, CPU_BASE, freg_off(rs1));
-    e.ldr_d(FV_T1, CPU_BASE, freg_off(rs2));
-    match op {
-        FArithD::Add => e.fadd_d(FV_T0, FV_T0, FV_T1),
-        FArithD::Sub => e.fsub_d(FV_T0, FV_T0, FV_T1),
-        FArithD::Mul => e.fmul_d(FV_T0, FV_T0, FV_T1),
-        FArithD::Div => e.fdiv_d(FV_T0, FV_T0, FV_T1),
-    }
-    // Doubles are stored bit-exact; no NaN-box wrap needed.
-    e.str_d(FV_T0, CPU_BASE, freg_off(rd));
-    emit_fflags_propagate(e);
-}
-
-fn emit_fsqrt_d(e: &mut Emit, rd: u8, rs1: u8) {
-    emit_fpsr_clear(e);
-    e.ldr_d(FV_T0, CPU_BASE, freg_off(rs1));
-    e.fsqrt_d(FV_T0, FV_T0);
-    e.str_d(FV_T0, CPU_BASE, freg_off(rd));
-    emit_fflags_propagate(e);
-}
-
-/// Clear AArch64's FPSR so the next native FP op's flags can be
-/// captured in isolation. `msr fpsr, xzr`.
-fn emit_fpsr_clear(e: &mut Emit) {
-    e.msr_fpsr(XZR);
-}
-
-/// Read FPSR after a native FP op, remap to RV64 fflags bit order,
-/// and OR into `cpu.fcsr`'s low byte. AArch64 packs IOC/DZC/OFC/
-/// UFC/IXC at bits 0..4; RV64 fcsr.fflags wants NX/UF/OF/DZ/NV at
-/// bits 0..4 — opposite order. `RBIT + LSR #59` reverses the low
-/// five bits in two instructions (cheaper than five conditional
-/// extracts).
-fn emit_fflags_propagate(e: &mut Emit) {
-    e.mrs_fpsr(T_TMP);                          // T_TMP = FPSR
-    e.and_imm_lowbits(T_TMP, T_TMP, 5);         // keep low 5 bits
-    e.rbit64(T_TMP, T_TMP);                     // reverse all 64 bits
-    e.lsr_imm64(T_TMP, T_TMP, 59);              // bring bit 63..59 → 4..0
-    e.ldrb(T_RS1, CPU_BASE, fcsr_off());        // read fcsr low byte
-    emit_or_reg(e, T_RS1, T_RS1, T_TMP);        // merge new flags
-    e.strb_imm(T_RS1, CPU_BASE, fcsr_off());    // write back
-    e.msr_fpsr(XZR);                            // clear FPSR for next op
-}
-
-#[inline]
-fn fcsr_off() -> u32 {
-    core::mem::offset_of!(Cpu64, fcsr) as u32
-}
-
 // ---- native FMV (bit-move), sign-injection, FMIN/FMAX.
 
 /// `Fmv.X.W rd, rs1`: rd = sign-extended low 32 bits of f-reg[rs1].
@@ -3115,39 +2988,11 @@ fn emit_fsgnj_d(e: &mut Emit, rd: u8, rs1: u8, rs2: u8, op: SgnjOp) {
     e.str64(T_TMP, CPU_BASE, freg_off(rd));
 }
 
-// first cut: FMIN/FMAX explored native emission with
-// `fcmp`+`fcsel` canonical-NaN substitution, but the missing
-// inline NaN-box read check made tests with non-NaN-boxed inputs
-// diverge from the spec's "read as canonical qNaN" rule. The
-// fix-up would add 6+ inline instructions per single-precision
-// operand, eroding the perf win — they stay dispatched. The
-// scratch slot and helpers below sit unused after the revert;
-// preserved as reference for a future cut that wants to add the
-// NaN-box check.
-
-/// Write the result in `FV_T0` to `cpu.fregs[rd]` with proper
-/// NaN-boxing (upper 32 bits = all 1s).
-///
-/// Sequence (4 host instructions):
-///   `fmov w_t, s0`          — bit-move S0 into low 32 of T_TMP
-///                             (32-bit FMOV zeroes the upper 32)
-///   `mov_u64 t_rs1, mask`   — NaN-box mask: 0xFFFF_FFFF_0000_0000
-///   `orr     t_tmp, t_tmp, t_rs1`
-///   `str     t_tmp, [cpu, off]`
-fn emit_nan_box_store_s(e: &mut Emit, rd: u8) {
-    // FMOV Wn, Sm — 0001 1110 0 01 00111 000000 Sm Wn.
-    // Encoding base: 0x1e26_0000 | (Sm << 5) | Wn.
-    e.raw(0x1e26_0000 | (FV_T0.idx() << 5) | T_TMP.idx());
-    // Materialize 0xFFFF_FFFF_0000_0000 in T_RS1 via two movz/movk.
-    e.mov_u64(T_RS1, 0xffff_ffff_0000_0000);
-    // ORR Xd, Xn, Xm.
-    emit_or_reg(e, T_TMP, T_TMP, T_RS1);
-    e.str64(T_TMP, CPU_BASE, freg_off(rd));
-}
-/// appropriate trap-PC CSR; the JIT then bumps instret, runs the
-/// standard normal-block epilogue (flushes pinned regs, restores
-/// callee-saves), and returns `STOP_NEXT_BLOCK` so the runtime
-/// dispatches the new pc through normal lookup.
+/// Emit `mret` or `sret`: call the helper that sets `cpu.pc` from `mepc`
+/// or `sepc`, bump instret, run the normal block epilogue (flush pinned
+/// registers, restore callee-saved registers), and return
+/// `STOP_NEXT_BLOCK` so the runtime dispatches the new PC through the
+/// normal lookup.
 fn emit_xret(e: &mut Emit, pin: &Pinning, mem: MemKind, retired: u32, is_mret: bool) {
     e.mov_reg(Reg(0), CPU_BASE);
     let target = if is_mret {
@@ -3250,6 +3095,12 @@ fn emit_set_xreg_imm(e: &mut Emit, pin: &Pinning, op_idx: usize, guest_idx: u8, 
 /// actually compute `sp + imm`. When `src` is XZR (i.e. the guest
 /// register is x0), we materialize the immediate directly into `dst`
 /// instead.
+/// Clear bit 0 of `reg` in place: `reg = (reg >> 1) << 1`.
+fn emit_clear_bit0(e: &mut Emit, reg: Reg) {
+    e.lsr_imm64(reg, reg, 1);
+    e.lsl_imm64(reg, reg, 1);
+}
+
 fn emit_add_const(e: &mut Emit, dst: Reg, src: Reg, imm: u64) {
     if src.idx() == XZR.idx() {
         e.mov_u64(dst, imm);
@@ -3611,9 +3462,11 @@ fn emit_ir_op(
             // mulhsu(a, b) = umulh(a, b) - (a >> 63) * b. The
             // `a >> 63` is a sign mask (-1 if a<0 else 0); ANDed
             // with b gives "b if a<0 else 0".
-            e.umulh(host, vh[a.idx()], vh[b.idx()]);
+            // Compute the correction before writing `host`, which can
+            // share a register with either operand.
             e.asr_imm64(T_TMP, vh[a.idx()], 63);
             emit_and_reg(e, T_TMP, T_TMP, vh[b.idx()]);
+            e.umulh(host, vh[a.idx()], vh[b.idx()]);
             e.sub_reg(host, host, T_TMP);
         }
         IrOp::Div(a, b) => {
@@ -3830,7 +3683,7 @@ fn try_compile_via_ir(
             link_pc: term_pc.wrapping_add(term_length),
         },
         Instr::FusedAuipcJalr { rd, imm } => lower::TerminatorSpec::Jump {
-            target_pc: term_pc.wrapping_add(imm as u64),
+            target_pc: term_pc.wrapping_add(imm as u64) & !1,
             link_reg: rd,
             link_pc: term_pc.wrapping_add(term_length),
         },
@@ -4013,8 +3866,9 @@ fn emit_ir_jalr_ic(
     link_reg: u8,
     link_pc: u64,
 ) {
-    // target = rs1 + imm in T_RS2.
+    // target = (rs1 + imm) & !1 in T_RS2, as JALR specifies.
     emit_add_const(e, T_RS2, rs1_host, imm as u64);
+    emit_clear_bit0(e, T_RS2);
 
     // link write: if `link_reg` is present AND it isn't already
     // covered by `pin.final_flushes` (the IR lowering's live_out

@@ -146,7 +146,7 @@ semantics.
 | Reference interpreter | `Runtime::run` and `risky_core::step` | Every decoded instruction. It fetches and decodes from guest memory on each step. | None |
 | Predecoded interpreter | `Runtime::run_fast` | Runs the interpreter's `execute` on slots that `PredecodedRegion::from_bytes` decodes once, when the module loads, from the file bytes of executable `PT_LOAD` segments. It also applies [macro-op fusion](#macro-op-fusion). | Runs `step` when the PC is outside the predecoded slots, such as code in data pages. |
 | Baseline JIT, x86-64 | `Runtime::run_jit`, with the `jit` feature | The `classify` function in [`x86_64.rs`](../crates/risky-jit/src/x86_64.rs) accepts these. **Native:** integer ALU (including `MUL` and `MULW`), branches, `JAL`, `JALR`, and the fused ops. **Inline with a helper fallback:** loads and stores. **Helpers:** LR/SC and AMOs. **Interpreter's `execute`, via `fp_step_impl` and `csr_step_impl`:** FP and CSR instructions. | Exits for one `step` on `MULH*`, `DIV*`, `REM*`, `FENCE`, `FENCE.I`, `ECALL`, `EBREAK`, and illegal encodings. PCs without predecoded slots also run through `step`. |
-| Baseline JIT, AArch64 | Same | The `classify_emit` function in [`codegen.rs`](../crates/risky-jit/src/codegen.rs) adds native `MULH*`, `DIV*`, and `REM*`. It also emits native FP for `FADD`, `FSUB`, `FMUL`, `FDIV`, and `FSQRT` (S and D), `FSGNJ*.D`, `FMV.X.W`, `FMV.W.X`, `FMV.X.D`, and `FMV.D.X`. | Same, plus `FusedZext32` and `FusedSext32` |
+| Baseline JIT, AArch64 | Same | The `classify_emit` function in [`codegen.rs`](../crates/risky-jit/src/codegen.rs) adds native `MULH*`, `DIV*`, and `REM*`. Native FP is limited to bit moves and sign injection (`FSGNJ*.D`, `FMV.X.W`, `FMV.W.X`, `FMV.X.D`, `FMV.D.X`); FP arithmetic goes through the interpreter's FP code, as on x86-64. | Same, plus `FusedZext32` and `FusedSext32` |
 | Any other host, or `jit` disabled | `Engine::Jit` | Not available | `run_engine` uses the predecoded interpreter instead |
 | Cranelift tiers (experimental) | x86-64 with the `cranelift` feature. A block tier handles IR blocks of at least `RISKY_CLIF_MIN_INSTRS` instructions (default 8). `RISKY_TRACE` enables a trace JIT. `ModuleConfig::with_aot_image` enables AOT images. | The block tier accepts only integer IR without loads or stores. | Falls back to the baseline JIT. This profile makes no claims about these tiers. |
 
@@ -164,9 +164,8 @@ path uses the same emitters. The x86-64 IR path, and the Cranelift block tier,
 reject blocks that contain loads or stores.
 
 The only engine differences that remain open are
-[self-modifying code](#fence-and-fencei),
-[limit precision](#instruction-counting-and-limits), and AArch64
-[native FP](#native-fp-on-aarch64).
+[self-modifying code](#fence-and-fencei) and
+[limit precision](#instruction-counting-and-limits).
 
 ### Macro-op fusion
 
@@ -479,22 +478,14 @@ apply to every engine. Counted by individual defect (some tests list several):
 | Spurious NX for `x / ±inf` | 7 | `fdiv.d` |
 | Spurious NX for `sqrt(+inf)` | 4 | `fsqrt.d` |
 
-### Native FP on AArch64
+### FP in the JIT
 
-The following is from code reading only. It was not run, because no AArch64
-host was available.
-
-The native arithmetic in [`codegen.rs`](../crates/risky-jit/src/codegen.rs)
-(`emit_fop_s`, `emit_fop_d`, `emit_fsqrt_s`, and `emit_fsqrt_d`) reads
-single-precision operands from the low 32 bits without the NaN-box check. The
-source comment beside these functions acknowledges this. It also stores host
-NaN results without canonicalizing them, and no default-NaN setting of `FPCR`
-was found. It takes fflags from `FPSR`, so they can differ from the
-interpreter's best-effort flags. Rounding follows `FPCR`, which is RNE, the
-same as the interpreter.
-
-The x86-64 JIT sends all FP through the interpreter, so its results match the
-interpreter (observed in every FP probe).
+Both JIT backends send FP arithmetic, conversions, comparisons, min and max,
+FMA, and single-precision sign injection to the interpreter's FP code, so
+results and flags match the interpreter on every host. AArch64 emits only bit
+moves and double-precision sign injection natively, which are exact. On both
+architectures the JIT produces the same riscv-arch-test results as the
+interpreter.
 
 ## Instruction counting and limits
 
@@ -539,11 +530,13 @@ is implementation-defined, or differs between engines.
 | D9 | Implementation-defined | Bare-metal mode maps all memory RWX. In Userspace mode a page shared by two segments gets the union of their permissions. | `page_permissions`, and `load_memory` in `environment.rs` |
 | D10 | Implementation-defined | `ContigArena` faults on a 32-bit fetch that spans two separately mapped executable regions (observed). | `ContigArena::check_access` |
 | D11 | Documentation and environment | `AT_HWCAP` defaults to IMAC even though F and D are implemented. | `LoadOptions::default`, `RuntimeConfig::default` |
-| D12 | AArch64 only; not run | Native FP skips the NaN-box check on single-precision inputs, does not canonicalize NaN results, and takes fflags from `FPSR`. | `emit_fop_s`, `emit_fop_d`, `emit_fsqrt_*` |
 
 ## Conformance evidence
 
 The results below were recorded on x86-64 Linux on 2026-11-23 at `cf34db7`.
+On 2026-11-29 the AArch64 JIT, run under QEMU user mode, produced the same
+riscv-arch-test results as the reference interpreter in every suite. CI
+repeats the conformance jobs on native AArch64 runners.
 
 | Evidence | Scope | Result |
 | --- | --- | --- |
@@ -585,9 +578,6 @@ delivery, PMP, or privilege switching, which Risky does not model:
   deviations.
 - Self-modifying code in the predecoded interpreter and the JIT. This is a
   known deviation, not a test gap.
-- AArch64 native FP, the AArch64 inline memory path, and the AArch64 rows of
-  `native_semantics.rs`. These were not run for this document; CI's
-  coverage of AArch64 was not checked.
 - `SparsePages` against the conformance corpora. The harnesses use
   `ContigArena`.
 - The Cranelift block tier, the trace JIT, and AOT images. `engine_diff` does

@@ -410,3 +410,99 @@ fn store_beside_a_word_reservation_keeps_it() {
     assert_eq!(cpu.xregs[8], 0, "non-overlapping store must not break the reservation");
     assert_eq!(arena.read_bytes_unchecked(DATA + 0x44, 4).unwrap(), &9u32.to_le_bytes());
 }
+
+#[cfg(target_arch = "aarch64")]
+fn mulhsu(rd: u32, rs1: u32, rs2: u32) -> u32 { r_type(0x33, 2, 1, rd, rs1, rs2) }
+fn jalr(rd: u32, rs1: u32, imm: i32) -> u32 { i_type(0x67, 0, rd, rs1, imm) }
+/// OP-FP with `rm = rne`: `funct7` selects the operation and precision.
+#[cfg(target_arch = "aarch64")]
+fn fp_op(f7: u32, rd: u32, rs1: u32, rs2: u32) -> u32 { r_type(0x53, 0, f7, rd, rs1, rs2) }
+
+/// The value the test puts in register `reg`: `a` in x10, `b` in x11.
+#[cfg(target_arch = "aarch64")]
+fn cpu_input(a: u64, b: u64, reg: u32) -> u64 {
+    if reg == 10 { a } else { b }
+}
+
+/// Reference `mulhsu`: high 64 bits of signed `a` times unsigned `b`.
+#[cfg(target_arch = "aarch64")]
+fn mulhsu_ref(a: u64, b: u64) -> u64 {
+    ((i128::from(a as i64) * i128::from(b)) >> 64) as u64
+}
+
+/// Regression (AArch64): `mulhsu` wrote its destination before computing the
+/// sign correction from its operands, so `rd == rs1` or `rd == rs2` produced
+/// the unsigned high product instead. The x86-64 JIT leaves `mulhsu` to the
+/// interpreter.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn mulhsu_with_the_destination_equal_to_a_source() {
+    let (a, b) = ((-0xb504_f332i64) as u64, 5u64);
+    // (10, 10, 10) is riscv-arch-test's `mulhsu x29, x29, x29` case, where
+    // both operands are the destination's (negative) value.
+    for (rd, rs1, rs2) in [(10, 10, 11), (11, 10, 11), (12, 10, 11), (10, 10, 10)] {
+        for terminator in [ECALL, BEQ_ALWAYS_8] {
+            let mut arena = contig(0x1000, Perm::RW);
+            let mut cpu = Cpu64::new();
+            cpu.xregs[10] = a;
+            cpu.xregs[11] = b;
+            run(&[mulhsu(rd, rs1, rs2), terminator], BackendKind::ContigArena, &mut cpu, &mut arena);
+            let expected = mulhsu_ref(cpu_input(a, b, rs1), cpu_input(a, b, rs2));
+            assert_eq!(cpu.xregs[rd as usize], expected, "block path, mulhsu x{rd}, x{rs1}, x{rs2}");
+        }
+        {
+            let mut arena = contig(0x1000, Perm::RW);
+            let mut cpu = Cpu64::new();
+            cpu.xregs[10] = a;
+            cpu.xregs[11] = b;
+            let jump = risky_jit::lower::TerminatorSpec::Jump { target_pc: 0x2000, link_reg: 0, link_pc: 0 };
+            run_ir(&[mulhsu(rd, rs1, rs2)], jump, &mut cpu, &mut arena);
+            let expected = mulhsu_ref(cpu_input(a, b, rs1), cpu_input(a, b, rs2));
+            assert_eq!(cpu.xregs[rd as usize], expected, "IR path, mulhsu x{rd}, x{rs1}, x{rs2}");
+        }
+    }
+}
+
+/// Regression (AArch64): `jalr` did not clear bit 0 of its target, so a
+/// target with bit 0 set made the next fetch fault.
+#[test]
+fn jalr_clears_bit_0_of_the_target() {
+    let mut arena = contig(0x1000, Perm::RW);
+    let mut cpu = Cpu64::new();
+    cpu.xregs[5] = 0x2000;
+    let stop = run(&[jalr(1, 5, 1)], BackendKind::ContigArena, &mut cpu, &mut arena);
+    assert_ne!(stop, STOP_FAULT);
+    assert_eq!(cpu.pc, 0x2000);
+    assert_eq!(cpu.xregs[1], CODE_PC + 4, "link register");
+}
+
+/// Regression (AArch64): native floating-point arithmetic propagated NaN
+/// payloads and skipped the NaN-box check, where RISC-V returns the
+/// canonical NaN. The x86-64 JIT leaves floating point to the interpreter.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn fp_arithmetic_returns_the_canonical_nan() {
+    const SINGLE_NAN: u64 = 0xffff_ffff_7fc0_0000;
+    const DOUBLE_NAN: u64 = 0x7ff8_0000_0000_0000;
+    let single_one = 0xffff_ffff_3f80_0000;
+    let cases = [
+        // (funct7, rs1 bits, rs2 bits, expected rd bits)
+        (0x00, 0xffff_ffff_7fc0_0001, single_one, SINGLE_NAN), // fadd.s, NaN with payload
+        (0x08, single_one, 0xffff_ffff_ffc5_5555, SINGLE_NAN), // fmul.s, negative NaN with payload
+        (0x0c, 0x0000_0000_3f80_0000, single_one, SINGLE_NAN), // fdiv.s, operand not NaN-boxed
+        (0x2c, 0xffff_ffff_7fc0_0001, 0, SINGLE_NAN),          // fsqrt.s
+        (0x01, 0x7ff8_0000_0000_0001, 0x3ff0_0000_0000_0000, DOUBLE_NAN), // fadd.d
+        (0x0d, 0, 0, DOUBLE_NAN),                              // fdiv.d 0/0
+        (0x2d, 0xfff8_0000_0000_0001, 0, DOUBLE_NAN),          // fsqrt.d
+    ];
+    for (f7, a, b, expected) in cases {
+        let mut arena = contig(0x1000, Perm::RW);
+        let mut cpu = Cpu64::new();
+        cpu.fregs[1] = a;
+        cpu.fregs[2] = b;
+        // FSQRT encodes rs2 = 0; the other operations read f2.
+        let rs2 = if f7 & 0x7c == 0x2c { 0 } else { 2 };
+        run(&[fp_op(f7, 3, 1, rs2), ECALL], BackendKind::ContigArena, &mut cpu, &mut arena);
+        assert_eq!(cpu.fregs[3], expected, "funct7 {f7:#x} on {a:#018x}, {b:#018x}");
+    }
+}
