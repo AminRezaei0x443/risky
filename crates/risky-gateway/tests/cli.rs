@@ -11,7 +11,12 @@ fn run(args: &[&str], env_keys: Option<&str>, stdin: &[u8]) -> Output {
         cmd.env("RISKY_GATEWAY_TRUSTED", keys);
     }
     let mut child = cmd.spawn().expect("spawn risky-gateway");
-    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    // A gateway that refuses to start can exit before reading its input,
+    // which closes the pipe; the exit status and stderr are what matter.
+    match child.stdin.take().unwrap().write_all(stdin) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        result => result.unwrap(),
+    }
     child.wait_with_output().unwrap()
 }
 
@@ -20,7 +25,6 @@ const INIT: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n
 
 #[test]
 fn refuses_to_start_without_trusted_signers() {
-    // Previously the binary accepted capsules from any signer by default.
     let out = run(&[], None, INIT);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("no trusted signer"));
