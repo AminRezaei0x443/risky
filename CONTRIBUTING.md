@@ -29,6 +29,8 @@ crates to crates.io whenever a GitHub release is published.
 
 Publishing runs in the `crates-io` GitHub environment, whose
 `CRATES_IO_TOKEN` secret must be allowed to publish every workspace package.
-Add required reviewers to that environment to approve each upload. If a run
-fails partway, rerun it: crates already published at that version are
-skipped.
+Add required reviewers to that environment to approve each upload. crates.io
+limits how quickly new crate names can be published, so the first release of
+new crates can take a while: the workflow waits out the limit and continues.
+If a run fails partway, rerun it: crates already published at that version
+are skipped.
