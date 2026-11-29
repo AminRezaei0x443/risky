@@ -9,9 +9,11 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-risky-elf = { path = "../crates/risky-elf" }
+risky-elf = { path = "../crates/risky-elf", features = ["linux"] }
 risky-core = { path = "../crates/risky-core" }
-risky-runtime = { path = "../crates/risky-runtime" }
+risky-runtime = { path = "../crates/risky-runtime", features = ["jit"] }
+risky-memory = { path = "../crates/risky-memory" }
+risky-capsule = { path = "../crates/risky-capsule" }
 
 [[bin]]
 name = "elf_parse"
@@ -30,6 +32,34 @@ bench = false
 [[bin]]
 name = "module_from_elf"
 path = "fuzz_targets/module_from_elf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "arena_ops"
+path = "fuzz_targets/arena_ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "engine_diff"
+path = "fuzz_targets/engine_diff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "capsule_decode"
+path = "fuzz_targets/capsule_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "elf_load"
+path = "fuzz_targets/elf_load.rs"
 test = false
 doc = false
 bench = false

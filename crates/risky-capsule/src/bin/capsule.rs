@@ -1,11 +1,28 @@
-//! `capsule` — sign, verify, and inspect capsules.
+//! `capsule`: create, sign, verify, and inspect capsule files.
 //!
 //! ```text
-//! capsule keygen  <key-file>
-//! capsule sign    <payload-elf> <key-file> <out.capsule> [name] [fuel]
-//! capsule verify  <capsule> [signer-pubkey-hex]
-//! capsule inspect <capsule>
+//! capsule keygen       <key-file>
+//! capsule sign         <payload-elf> <key-file> <out.capsule> [name] [fuel]
+//! capsule build        <payload-elf> <tool-manifest.json> <key-file> <out.capsule>
+//! capsule build-python <cpython-elf> <tool.py> <tool-manifest.json> <key-file> <out.capsule>
+//! capsule build-js     <qjs-elf> <tool.js> <tool-manifest.json> <key-file> <out.capsule>
+//! capsule verify       <capsule> [signer-pubkey-hex]
+//! capsule inspect      <capsule>
 //! ```
+//!
+//! - `keygen` writes a random 32-byte seed as hex. The file is the secret
+//!   signing key and is created with default permissions.
+//! - `sign` packages an ELF with a single `Cycles` cap of `fuel` (default
+//!   10,000,000) and a 64 MiB envelope.
+//! - `build` takes caps and envelope from an authoring JSON manifest
+//!   (`risky_capsule::authoring`). `build-python` and `build-js` also freeze an
+//!   interpreter argv with the tool source (`python3 -S -c <source>`, or
+//!   `<name> -e <source>`).
+//! - `verify` checks the capsule; without a public key it accepts any signer.
+//! - `inspect` prints the body without verifying it.
+//!
+//! All capsules are built with the `Mcp` profile and the `Elf` payload kind.
+//! Exits with status 1 on any error.
 
 use std::process::ExitCode;
 
@@ -25,7 +42,8 @@ fn to_hex(b: &[u8]) -> String {
 
 fn from_hex(s: &str) -> Option<Vec<u8>> {
     let s = s.trim();
-    if !s.len().is_multiple_of(2) {
+    // Byte-index slicing below needs ASCII; reject anything else.
+    if !s.is_ascii() || !s.len().is_multiple_of(2) {
         return None;
     }
     (0..s.len() / 2)

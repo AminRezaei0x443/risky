@@ -1,37 +1,90 @@
-//! X86_64 machine-code emission and baseline RV64I codegen.
+//! x86-64 code generation for guest basic blocks (x86-64 hosts only).
 //!
-//! The backend uses the SysV ABI: entry arguments are `cpu` in RDI and
-//! memory in RSI. Blocks save both in a small stack frame so helper
-//! calls have aligned stacks and linked tail-calls can restore the
-//! original arguments before jumping into another block.
+//! [`compile_block_for`] scans a block from the predecoded table and
+//! compiles it along one of two paths:
+//!
+//! 1. If the block ends in a branch or direct/indirect jump, it first tries
+//!    the IR path: with the `cranelift` feature and the `ContigArena`
+//!    backend, blocks of at least
+//!    `cranelift_backend::min_instrs()` instructions go through Cranelift;
+//!    otherwise the block is lowered with [`lower`],
+//!    optimized with CSE and DCE, and emitted by [`compile_ir_for`], which
+//!    keeps every IR value in a stack slot.
+//! 2. Otherwise, or if the IR path declines, a direct emitter translates
+//!    each instruction. It supports RV64I, `mul`/`mulw`, integer loads and
+//!    stores (inline fast path for aligned accesses inside the
+//!    `ContigArena` window, helper calls otherwise),
+//!    the A extension, F/D and Zicsr through [`helpers`](crate::helpers),
+//!    `wfi` (no-op), `mret`, `sret`, branches, `jal`, `jalr` (with an inline
+//!    indirect-branch-cache probe), and the fused forms. A block stops before
+//!    the first unsupported instruction (for example `ecall`, `fence`, or
+//!    `div`) with [`STOP_UNSUPPORTED`].
+//!
+//! # Entry ABI
+//!
+//! Offset 0 of every block is a System V entry:
+//! `extern "C" fn(cpu: *mut Cpu64, mem: *mut M) -> u64` with `cpu` in `rdi`
+//! and `mem` in `rsi`. The block stores both in a small stack frame, keeps
+//! `rdi`/`rsi` reloaded after helper calls, and restores them before a
+//! linked tail-call, which tears down its own frame and jumps to the target
+//! block's entry with the original arguments.
+//!
+//! A block may also be built with a register-resident entry, reported by
+//! [`CompiledBlock::linked_entry_offset`]. Such blocks keep guest registers
+//! `x2`, `x8`, `x10`, `x11`, `x14`, and `x15` in `rbx`, `rbp`, `r12`, `r13`,
+//! `r14`, and `r15` across linked transfers between resident blocks. The
+//! resident entry is reached only by a jump from another resident block,
+//! with that block's 72-byte frame on the stack, `rdi`/`rsi` holding
+//! `cpu`/`mem`, and the six guest registers live in those host registers.
+//! Resident compilation is used only for blocks of at least
+//! `RISKY_RESIDENT_MIN_INSTRS` instructions (environment variable read once
+//! per process; unset means never).
 
 use risky_core::decode::Instr;
 use risky_core::{Cpu64, Predecoded};
 use crate::{ir, lower};
 
-/// JIT reached the end of a compiled block. `cpu.pc` points at the next
-/// guest block to dispatch.
+/// The block (or linked chain) finished normally. `cpu.pc` is the next guest
+/// PC to dispatch.
 pub const STOP_NEXT_BLOCK: u64 = 0;
-/// JIT stopped before an unsupported instruction. `cpu.pc` points at it.
+/// The block stopped in front of an instruction it does not compile.
+/// `cpu.pc` is that instruction's PC and it has not executed; the runtime
+/// should interpret it. Cranelift-compiled blocks also return this after a
+/// guest access misses the inline memory window, with `cpu.pc` at the access.
 pub const STOP_UNSUPPORTED: u64 = 1;
-/// JIT memory/helper fault. `cpu.pending_trap` carries the precise trap.
+/// A helper reported a guest fault. `cpu.pc` is the faulting instruction,
+/// `cpu.instret` counts only the instructions before it, and
+/// `cpu.pending_trap` holds the trap.
 pub const STOP_FAULT: u64 = 2;
-/// A fuel-exact multi-block tier cannot admit the next complete guest
-/// block. No instruction from that block retired; `cpu.pc` points at it.
+/// Returned only by code from `trace::compile_aot_function` (`cranelift`
+/// feature): the remaining fuel is smaller than the next guest block. No
+/// instruction of that block has retired, and `cpu.pc` is its start.
 pub const STOP_FUEL: u64 = 4;
 
-/// Recorded location of a block-linking literal-pool entry.
+/// A patchable linked exit in [`CompiledBlock::bytes`].
+///
+/// The exit loads an 8-byte target address from `pool_offset`
+/// (`mov rax, [rip + disp32]`) and jumps to it after decrementing
+/// `cpu.jit_link_budget`. As emitted, the pool word is the address of
+/// [`jit_exit_to_runtime`] for canonical blocks and 0 for register-resident
+/// blocks; a resident exit treats 0 as "return to the runtime". The runtime
+/// links the exit by writing the target block's entry address there with
+/// [`ExecMem::patch_u64`](crate::ExecMem::patch_u64).
 #[derive(Debug, Clone, Copy)]
 pub struct LinkSite {
-    /// Byte offset of the 8-byte pool entry within the native block.
+    /// Byte offset of the 8-byte, 8-aligned pool word within the block.
     pub pool_offset: usize,
-    /// Guest PC this pool entry should tail-call after the target block
-    /// is compiled.
+    /// Guest PC whose compiled block this exit should jump to. `cpu.pc`
+    /// already holds this value when the exit is taken.
     pub target_pc: u64,
 }
 
-/// Initial block-link target. Reached via `jmp` after `cpu.pc` has
-/// already been written by the source block.
+/// Target of an unlinked canonical exit: returns [`STOP_NEXT_BLOCK`]
+/// without touching its arguments.
+///
+/// A source block reaches it by tail-jump with `cpu.pc` already set to the
+/// exit target, so returning from it returns from the native call to the
+/// runtime.
 #[unsafe(no_mangle)]
 pub extern "C" fn jit_exit_to_runtime(
     _cpu: *mut Cpu64,
@@ -40,30 +93,40 @@ pub extern "C" fn jit_exit_to_runtime(
     STOP_NEXT_BLOCK
 }
 
-/// Memory backend the JIT is compiling for.
+/// Guest memory type a block is compiled for. A block may only be entered
+/// with a `mem` pointer of this type, and may only be linked to blocks
+/// compiled for the same backend.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum BackendKind {
-    /// Single contiguous arena.
+    /// [`risky_memory::ContigArena`]. Aligned loads and stores entirely
+    /// inside the arena's `jit_load_*`/`jit_fast_*` window run inline; all
+    /// others call a helper.
     ContigArena,
-    /// Sparse page-table backend.
+    /// [`risky_memory::SparsePages`]. Every load and store calls a helper.
     SparsePages,
 }
 
-/// Result of compiling one guest block.
+/// Native code for one guest block, as returned by [`compile_block_for`]
+/// and the other compile functions. The bytes are position-independent and
+/// can be copied into an [`ExecMem`](crate::ExecMem) unchanged.
 #[derive(Debug)]
 pub struct CompiledBlock {
-    /// Guest start PC.
+    /// Guest PC of the first instruction.
     pub start_pc: u64,
-    /// Guest PC immediately after the scanned block.
+    /// Guest PC immediately after the last instruction scanned. For trace,
+    /// region, and AOT code this equals the head or function start.
     pub end_pc: u64,
-    /// Raw x86_64 machine code.
+    /// Host machine code, entry at offset 0, followed by the link pools.
     pub bytes: Vec<u8>,
-    /// Retired RISC-V instruction count covered by this block.
+    /// Guest instructions retired when the block runs to its end (fused
+    /// pairs count as 2). Trace and region code report 0 because they update
+    /// `cpu.instret` themselves.
     pub instr_count: u32,
-    /// Patchable direct-link exits.
+    /// Patchable linked exits, in emission order.
     pub link_sites: Vec<LinkSite>,
-    /// Byte offset of the register-resident linked-entry ABI. `None` means
-    /// linked callers must use the canonical SysV entry at offset zero.
+    /// Offset of the register-resident entry described in the module
+    /// documentation. `None` for canonical blocks, which callers and linking
+    /// sources enter only at offset 0.
     pub linked_entry_offset: Option<usize>,
 }
 
@@ -166,6 +229,11 @@ fn resident_min_instrs() -> u32 {
 }
 
 #[inline]
+fn jit_reservation_granule_off() -> i32 {
+    core::mem::offset_of!(Cpu64, jit_reservation_granule) as i32
+}
+
+#[inline]
 fn jit_fault_off() -> i32 {
     core::mem::offset_of!(Cpu64, jit_fault) as i32
 }
@@ -200,12 +268,26 @@ fn arena_load_host_ptr_off() -> i32 {
     core::mem::offset_of!(risky_memory::ContigArena, jit_load_host_ptr) as i32
 }
 
-/// Compile a basic block targeting [`BackendKind::ContigArena`].
+/// [`compile_block_for`] with [`BackendKind::ContigArena`].
 pub fn compile_block(predecoded: &Predecoded, start_pc: u64) -> Option<CompiledBlock> {
     compile_block_for(predecoded, start_pc, BackendKind::ContigArena)
 }
 
-/// Compile a basic block starting at `start_pc`.
+/// Compile the guest basic block that starts at `start_pc`.
+///
+/// Scanning reads instructions from `predecoded` and stops after the first
+/// branch, jump, `mret`, or `sret`; in front of the first unsupported
+/// instruction or PC missing from `predecoded`; or once 256 or more
+/// instructions have been scanned (a fused pair counts as 2). See the module
+/// documentation for the compile paths. The code is valid only for memory of
+/// type `backend`.
+///
+/// Returns `None` if the first instruction is unsupported or not in
+/// `predecoded`.
+///
+/// Reads the environment variables `RISKY_RESIDENT_MIN_INSTRS`,
+/// `RISKY_JIT_IBC_STATS`, and (with `cranelift`) `RISKY_CLIF_MIN_INSTRS`
+/// once per process.
 pub fn compile_block_for(
     predecoded: &Predecoded,
     start_pc: u64,
@@ -541,12 +623,12 @@ fn emit_instr(
         FltD { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FLT_D, rd, rs1, rs2, 0, 0, false),
         FleD { rd, rs1, rs2 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FLE_D, rd, rs1, rs2, 0, 0, false),
         FclassD { rd, rs1 } => emit_fp_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::FOP_FCLASS_D, rd, rs1, 0, 0, 0, false),
-        Csrrw { rd, rs1, csr } => emit_csr_helper(e, backend, pc, crate::helpers::COP_CSRRW, rd, rs1, csr),
-        Csrrs { rd, rs1, csr } => emit_csr_helper(e, backend, pc, crate::helpers::COP_CSRRS, rd, rs1, csr),
-        Csrrc { rd, rs1, csr } => emit_csr_helper(e, backend, pc, crate::helpers::COP_CSRRC, rd, rs1, csr),
-        Csrrwi { rd, uimm, csr } => emit_csr_helper(e, backend, pc, crate::helpers::COP_CSRRWI, rd, uimm, csr),
-        Csrrsi { rd, uimm, csr } => emit_csr_helper(e, backend, pc, crate::helpers::COP_CSRRSI, rd, uimm, csr),
-        Csrrci { rd, uimm, csr } => emit_csr_helper(e, backend, pc, crate::helpers::COP_CSRRCI, rd, uimm, csr),
+        Csrrw { rd, rs1, csr } => emit_csr_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::COP_CSRRW, rd, rs1, csr),
+        Csrrs { rd, rs1, csr } => emit_csr_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::COP_CSRRS, rd, rs1, csr),
+        Csrrc { rd, rs1, csr } => emit_csr_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::COP_CSRRC, rd, rs1, csr),
+        Csrrwi { rd, uimm, csr } => emit_csr_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::COP_CSRRWI, rd, uimm, csr),
+        Csrrsi { rd, uimm, csr } => emit_csr_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::COP_CSRRSI, rd, uimm, csr),
+        Csrrci { rd, uimm, csr } => emit_csr_helper(e, backend, pc, retired.saturating_sub(1), crate::helpers::COP_CSRRCI, rd, uimm, csr),
         Wfi => {}
         Beq { rs1, rs2, imm } => emit_branch(e, link_sites, rs1, rs2, pc, length, imm, XCond::E, retired),
         Bne { rs1, rs2, imm } => emit_branch(e, link_sites, rs1, rs2, pc, length, imm, XCond::Ne, retired),
@@ -809,6 +891,13 @@ fn emit_contig_load_fast(e: &mut Emit, kind: LoadKind) -> Vec<usize> {
 
 fn emit_contig_store_fast(e: &mut Emit, size: StoreSize) -> Vec<usize> {
     let mut slow = Vec::new();
+    // A store to the 8-byte granule of an LR reservation takes the helper,
+    // which clears an overlapping reservation as the interpreter does.
+    e.mov_rr64(Reg64::Rax, Reg64::Rdx);
+    e.and_ri32(Reg64::Rax, -8);
+    e.mov_rm64(Reg64::R10, Reg64::Rdi, jit_reservation_granule_off());
+    e.cmp_rr64(Reg64::Rax, Reg64::R10);
+    slow.push(e.jcc_rel32(XCond::E));
     emit_contig_bounds_check(
         e,
         arena_fast_base_off(),
@@ -834,6 +923,13 @@ fn emit_contig_bounds_check(
     width: u8,
     slow: &mut Vec<usize>,
 ) {
+    // A misaligned guest address takes the helper, which reports the same
+    // MisalignedLoad/MisalignedStore trap as the interpreter.
+    if width > 1 {
+        e.mov_rr64(Reg64::Rax, Reg64::Rdx);
+        e.and_ri32(Reg64::Rax, i32::from(width - 1));
+        slow.push(e.jcc_rel32(XCond::Ne));
+    }
     e.mov_rm64(Reg64::R10, Reg64::Rsi, base_off);
     e.mov_rr64(Reg64::R11, Reg64::Rdx);
     e.sub_rr64(Reg64::R11, Reg64::R10);
@@ -991,10 +1087,12 @@ fn emit_fp_helper(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_csr_helper(
     e: &mut Emit,
     backend: BackendKind,
     pc: u64,
+    retired_before: u32,
     op_id: u32,
     rd: u8,
     rs1_or_uimm: u8,
@@ -1002,6 +1100,10 @@ fn emit_csr_helper(
 ) {
     let regs = crate::helpers::pack_regs(rd, rs1_or_uimm, 0, 0);
     restore_args(e);
+    // Blocks add their retired count at exits. Make cpu.instret exact for
+    // the duration of the call so `cycle`/`instret` reads match the
+    // interpreter, then take the temporary amount back out.
+    emit_bump_instret(e, retired_before);
     e.mov_ri64(Reg64::Rdx, u64::from(op_id));
     e.mov_ri64(Reg64::Rcx, u64::from(regs));
     e.mov_ri64(Reg64::R8, u64::from(csr));
@@ -1012,6 +1114,9 @@ fn emit_csr_helper(
     };
     emit_call_abs(e, target);
     restore_args(e);
+    if retired_before != 0 {
+        e.add_m64_imm32(Reg64::Rdi, instret_off(), -(retired_before as i32));
+    }
 }
 
 fn emit_xret_helper(e: &mut Emit, retired: u32, is_mret: bool) {
@@ -1498,11 +1603,23 @@ fn try_compile_via_ir(
     compile_ir_for(&block, backend)
 }
 
-/// Compile an IR block to x86_64 using the ContigArena ABI.
+/// [`compile_ir_for`] with [`BackendKind::ContigArena`].
 pub fn compile_ir(block: &ir::Block) -> Option<CompiledBlock> {
     compile_ir_for(block, BackendKind::ContigArena)
 }
 
+/// Emit an IR block with every value in its own stack slot.
+///
+/// The code reads `ReadXreg` values from `cpu.xregs`, writes
+/// [`live_out`](ir::Block::live_out), adds `instr_count` to `cpu.instret`,
+/// sets `cpu.pc`, and leaves through linked exits. It never touches guest
+/// memory, so the output works with either backend; `backend` is unused.
+///
+/// Returns `None` if the block contains `Load`, `Store`, `Mulh`, `Mulhsu`,
+/// `Mulhu`, or any division or remainder op; if the terminator is
+/// [`Indirect`](ir::Terminator::Indirect); if a branch condition is not one
+/// of `EQ`, `NE`, `LT`, `GE`, `LO`, `HS`; or if the frame size overflows
+/// `i32`.
 pub fn compile_ir_for(block: &ir::Block, _backend: BackendKind) -> Option<CompiledBlock> {
     if matches!(block.terminator, ir::Terminator::Indirect { .. }) {
         return None;
@@ -1898,7 +2015,7 @@ fn store_xreg_canonical(e: &mut Emit, idx: u8, src: Reg64) {
     }
 }
 
-/// Integer 64-bit register in x86_64 encoding order.
+/// x86-64 general-purpose register; the discriminant is its 4-bit encoding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum Reg64 {
@@ -1982,7 +2099,8 @@ impl XCond {
     }
 }
 
-/// Byte emitter for a single x86_64 code buffer.
+/// Append-only x86-64 instruction encoder. Each method appends one
+/// instruction with a 32-bit displacement or immediate where applicable.
 #[derive(Clone, Debug, Default)]
 pub struct Emit {
     bytes: Vec<u8>,
@@ -2032,8 +2150,9 @@ impl Emit {
         self.bytes.push(0xc3);
     }
 
-    /// Emit `call rel32` with a placeholder displacement; returns the
-    /// offset of the imm32 for later `patch_rel32`.
+    /// Emit `call rel32` with displacement 0 and return the byte offset of the
+    /// displacement. The caller must overwrite those 4 bytes with
+    /// `target - (offset + 4)` (little-endian `i32`) before the code runs.
     #[cfg(feature = "cranelift")]
     pub fn call_rel32(&mut self) -> usize {
         self.bytes.push(0xe8);
@@ -2042,7 +2161,7 @@ impl Emit {
         off
     }
 
-    /// Append raw pre-encoded machine code (a Cranelift-compiled body).
+    /// Append already-encoded machine code unchanged.
     #[cfg(feature = "cranelift")]
     pub fn raw_bytes(&mut self, b: &[u8]) {
         self.bytes.extend_from_slice(b);
@@ -2068,7 +2187,7 @@ impl Emit {
         self.modrm(0b11, src.low3(), dst.low3());
     }
 
-    /// Emit `mov dst32, src32`.
+    /// Emit `mov dst32, src32`, which zeroes bits 63..32 of `dst`.
     pub fn mov_rr32(&mut self, dst: Reg64, src: Reg64) {
         self.rex(false, src.high(), false, dst.high());
         self.bytes.push(0x89);
@@ -2118,7 +2237,9 @@ impl Emit {
         self.modrm_mem_disp32(Reg64::Rax.low3(), base, disp);
     }
 
-    /// Emit `mov rax, [rip + disp32]`. Returns the displacement offset.
+    /// Emit `mov rax, [rip + disp32]` and return the byte offset of the
+    /// displacement field. `disp` is relative to the end of the instruction,
+    /// which is the returned offset plus 4.
     pub fn mov_rax_rip_disp32(&mut self, disp: i32) -> usize {
         self.bytes.extend_from_slice(&[0x48, 0x8b, 0x05]);
         let off = self.bytes.len();

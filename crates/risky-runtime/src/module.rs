@@ -12,32 +12,48 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
 
-/// Options for parsing an ELF into a [`Module`].
+/// Options for building a [`Module`].
+///
+/// [`ModuleConfig::new`] and [`ModuleConfig::default`] are equivalent: a
+/// `page_size` of 0 is treated as 4 KiB.
 #[derive(Clone, Debug, Default)]
 pub struct ModuleConfig {
-    /// 4 KiB on RISC-V psABI.
+    /// Page size passed to the ELF loader for segment alignment. 0 means
+    /// 4 KiB, the RISC-V Linux page size. The runtime's heap layout always
+    /// uses 4 KiB pages.
     pub page_size: u64,
-    /// Optional persistent native-code cache directory. When set on a
-    /// native-JIT host, compiled ContigArena blocks are saved under a
-    /// versioned module hash key and reloaded by later `Module::from_elf`
-    /// calls in the same or a future process.
+    /// Directory for the persistent baseline-JIT code cache. Requires the
+    /// `jit` feature and has an effect only on x86-64 and AArch64.
+    ///
+    /// When set, `ContigArena` blocks are loaded from and written to a file
+    /// in this directory keyed by the SHA-256 of the ELF bytes, the host
+    /// architecture and OS, the backend, and the cache format version.
+    /// Unreadable, stale, or invalid files are treated as misses and write
+    /// errors are ignored. `SparsePages` blocks are never persisted.
+    ///
+    /// The cache holds native code that is executed after loading. Its
+    /// checks detect corruption and mismatches, not tampering: only use a
+    /// directory that untrusted parties cannot write.
     #[cfg(feature = "jit")]
     pub code_cache_dir: Option<PathBuf>,
-    /// Optional hybrid Cranelift AOT artifact for this exact ELF image.
+    /// Hybrid Cranelift AOT artifact to install for this ELF. Requires the
+    /// `cranelift` feature on x86-64.
     ///
-    /// Available only on x86_64 builds with the `cranelift` feature. An
-    /// explicitly configured artifact is validated and installed eagerly;
-    /// a mismatch or corruption fails module construction.
+    /// The artifact is read, checked against the exact ELF bytes and the
+    /// current AOT ABI, and installed when the module is built; any failure
+    /// makes [`Module::from_elf`] return [`ModuleError::Aot`]. As with
+    /// `code_cache_dir`, the checks do not authenticate the artifact.
     #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
     pub aot_image_path: Option<PathBuf>,
-    /// Minimum static guest instructions required to install an AOT
-    /// function. Tiny functions remain on the baseline JIT.
+    /// Install only AOT functions with at least this many static guest
+    /// instructions; smaller functions stay on the baseline JIT. Default: 0.
     #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
     pub aot_min_guest_instructions: u64,
 }
 
 impl ModuleConfig {
-    /// Defaults: 4 KiB page size.
+    /// A configuration with a 4 KiB page size and no code cache or AOT
+    /// image.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -51,7 +67,7 @@ impl ModuleConfig {
         }
     }
 
-    /// Enable the persistent native-code cache under `dir`.
+    /// Set [`code_cache_dir`](Self::code_cache_dir).
     #[must_use]
     #[cfg(feature = "jit")]
     pub fn with_ondisk_cache_dir(mut self, dir: impl AsRef<Path>) -> Self {
@@ -59,10 +75,9 @@ impl ModuleConfig {
         self
     }
 
-    /// Load a module-keyed hybrid Cranelift AOT image from `path`.
-    ///
-    /// The image is checked against the exact ELF bytes and current native
-    /// AOT ABI, then copied into W^X mappings shared by all module instances.
+    /// Set [`aot_image_path`](Self::aot_image_path). The artifact is
+    /// installed into W^X executable memory shared by every runtime built
+    /// from the module.
     #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
     #[must_use]
     pub fn with_aot_image(mut self, path: impl AsRef<Path>) -> Self {
@@ -70,7 +85,7 @@ impl ModuleConfig {
         self
     }
 
-    /// Leave smaller AOT functions on the baseline JIT.
+    /// Set [`aot_min_guest_instructions`](Self::aot_min_guest_instructions).
     #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
     #[must_use]
     pub fn with_aot_min_guest_instructions(mut self, minimum: u64) -> Self {
@@ -79,11 +94,17 @@ impl ModuleConfig {
     }
 }
 
-/// Parsed ELF image shared by runtime instances.
+/// An immutable, parsed RV64 ELF image.
 ///
-/// Clones share ELF bytes, decoded instructions, and optional JIT caches.
-/// Each new runtime loads its own guest memory. With `sparse` and `snapshot`,
-/// `Runtime::instantiate_sparse_from` can share a template's pages copy-on-write.
+/// A module holds the ELF bytes, entry point, symbol table, and the
+/// instructions of every executable `PT_LOAD` segment decoded ahead of time.
+/// With `jit`, it also owns the native block caches. Guest memory and
+/// registers belong to each [`Runtime`](crate::Runtime); every runtime
+/// construction loads the segments into fresh memory (except the snapshot
+/// constructors).
+///
+/// `Module` is `Send + Sync`. Clones are cheap and share all of the above,
+/// including the JIT caches.
 #[derive(Clone)]
 pub struct Module {
     pub(crate) bytes: Arc<[u8]>,
@@ -101,11 +122,8 @@ pub struct Module {
     pub(crate) jit_cache: Arc<crate::jit::JitBlockCache>,
     /// Per-Module shared JIT cache for the SparsePages backend. SparsePages
     /// emits different machine code than ContigArena (always-helper, no inline
-    /// fast path), so it needs its own cache. Holding it on the Module (it was
-    /// previously a private per-Runtime cache that recompiled for every
-    /// instance) lets multiple SparsePages instances share compiled blocks.
-    /// In-memory only for now — on-disk persistence waits on cross-process
-    /// helper relocation.
+    /// fast path), so it needs its own cache. Shared by every SparsePages
+    /// instance of the module. In-memory only; it is never persisted.
     #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     #[cfg(feature = "sparse")]
     pub(crate) jit_cache_sparse: Arc<crate::jit::JitBlockCache>,
@@ -128,15 +146,18 @@ impl std::fmt::Debug for Module {
 /// Why building a [`Module`] failed.
 #[derive(Debug, Error)]
 pub enum ModuleError {
-    /// The ELF image failed to parse (bad header, unsupported layout).
+    /// The ELF header, program headers, or symbol table is malformed, or an
+    /// executable segment lies outside the file.
     #[error("elf parse: {0}")]
     Elf(#[from] risky_elf::ElfError),
-    /// The `.risky` blob did not start with the expected magic, used an
-    /// unknown format version, or failed to deserialize.
+    /// A `.risky` image has the wrong magic or format version, fails to
+    /// deserialize, or describes an executable segment outside its ELF
+    /// bytes.
     #[error("invalid .risky image")]
     RiskyFormat,
-    /// The requested hybrid AOT image could not be read, validated, or
-    /// installed into W^X executable memory.
+    /// The configured hybrid AOT artifact could not be read, does not match
+    /// this ELF or the current AOT ABI, or could not be installed into W^X
+    /// executable memory.
     #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
     #[error("AOT image: {0}")]
     Aot(#[from] crate::aot::AotError),
@@ -147,11 +168,10 @@ pub enum ModuleError {
 #[cfg(feature = "image-cache")]
 const RISKY_MAGIC: &[u8; 8] = b"RISKYv01";
 
-/// Pre-laid-out program image. Holds everything `Module::from_elf`
-/// computes — entry, symbols, page size, and the *predecoded* slot tables —
-/// so `from_risky` skips both ELF parsing and the predecode pass. The raw ELF
-/// `bytes` are kept too because `Runtime::instantiate` still streams the
-/// PT_LOAD segments into guest memory from them.
+/// Serialized module metadata: entry, symbols, page size, and executable
+/// segment ranges, plus the raw ELF bytes that `Runtime::instantiate` still
+/// loads from. `from_risky` skips ELF header and symbol-table parsing but
+/// re-runs the predecode pass.
 #[cfg(feature = "image-cache")]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RiskyImage {
@@ -168,9 +188,28 @@ struct RiskyImage {
     bytes: Vec<u8>,
 }
 
+fn executable_bytes(bytes: &[u8], vaddr: u64, offset: u64, size: u64) -> Option<&[u8]> {
+    vaddr.checked_add(size)?;
+    let start = usize::try_from(offset).ok()?;
+    let end = usize::try_from(offset.checked_add(size)?).ok()?;
+    bytes.get(start..end)
+}
+
 impl Module {
-    /// Parse an ELF into a Module — the immutable code cache that
-    /// every [`Runtime`](crate::Runtime) instantiates from.
+    /// Parse an RV64 ELF, read its symbol table, and decode every
+    /// executable `PT_LOAD` segment.
+    ///
+    /// Segment placement is not checked here; a segment that does not fit
+    /// the runtime's memory window fails later, at runtime construction. With
+    /// `jit` and a `code_cache_dir`, previously cached native blocks are
+    /// loaded eagerly.
+    ///
+    /// # Errors
+    ///
+    /// - [`ModuleError::Elf`] for a malformed ELF header, program header
+    ///   table, or symbol table, or an executable segment outside the file.
+    /// - `ModuleError::Aot` (with `cranelift` on x86-64) if the configured
+    ///   AOT artifact cannot be read, validated, or installed.
     pub fn from_elf(bytes: impl Into<Arc<[u8]>>, cfg: &ModuleConfig) -> Result<Self, ModuleError> {
         let bytes: Arc<[u8]> = bytes.into();
         let elf = Elf64::parse(&bytes)?;
@@ -191,17 +230,9 @@ impl Module {
             if ph.p_type != PT_LOAD || (ph.p_flags & PF_X) == 0 || ph.p_filesz == 0 {
                 continue;
             }
-            let off = ph.p_offset as usize;
-            let end = off + ph.p_filesz as usize;
-            if end > bytes.len() {
-                continue;
-            }
-            // Round filesz down to even so the predecoder sees whole half-words.
-            let even_end = end & !1;
-            predecoded.push_region(PredecodedRegion::from_bytes(
-                ph.p_vaddr,
-                &bytes[off..even_end],
-            ));
+            let segment = executable_bytes(&bytes, ph.p_vaddr, ph.p_offset, ph.p_filesz)
+                .ok_or(risky_elf::ElfError::BadPhdr)?;
+            predecoded.push_region(PredecodedRegion::from_bytes(ph.p_vaddr, segment));
         }
 
         #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -244,10 +275,12 @@ impl Module {
         })
     }
 
-    /// serialize this Module into a pre-laid-out `.risky` blob — entry,
-    /// symbols, page size, the *predecoded* slot tables, and the ELF bytes —
-    /// so a later [`Module::from_risky`] skips ELF parsing and the predecode
-    /// pass. Version-tagged; this is what a `risky-compile` step would emit.
+    /// Serialize the module as a `.risky` image: a version tag, the entry
+    /// point, symbol table, page size, executable segment ranges, and the
+    /// ELF bytes. Decoded instructions and native code are not included.
+    ///
+    /// [`Module::from_risky`] rebuilds the module without parsing the ELF
+    /// headers or symbol table; it still decodes the executable segments.
     #[must_use]
     #[cfg(feature = "image-cache")]
     pub fn to_risky(&self) -> Vec<u8> {
@@ -277,10 +310,19 @@ impl Module {
         out
     }
 
-    /// reconstruct a Module from a `.risky` blob, skipping the ELF parse
-    /// and the predecode pass. Honors `cfg` for the page-size override and the
-    /// OnDisk JIT cache directory, exactly like [`Module::from_elf`]. Returns
-    /// [`ModuleError::RiskyFormat`] on a bad magic / version / payload.
+    /// Rebuild a module from a `.risky` image written by
+    /// [`Module::to_risky`]. `cfg` is applied as in [`Module::from_elf`]; its
+    /// `page_size` replaces the stored one.
+    ///
+    /// The entry point, symbol table, and segment ranges are taken from the
+    /// image as-is and are not cross-checked against the embedded ELF. Only
+    /// load images produced by a trusted [`Module::to_risky`].
+    ///
+    /// # Errors
+    ///
+    /// - [`ModuleError::RiskyFormat`] for a wrong magic or version, a payload
+    ///   that fails to deserialize, or a segment range outside the ELF bytes.
+    /// - `ModuleError::Aot` as for [`Module::from_elf`].
     #[cfg(feature = "image-cache")]
     pub fn from_risky(data: &[u8], cfg: &ModuleConfig) -> Result<Self, ModuleError> {
         let body = data
@@ -292,16 +334,9 @@ impl Module {
         // parse entirely.
         let mut predecoded = Predecoded::new();
         for &(vaddr, off, filesz) in &img.exec_segments {
-            let off = off as usize;
-            let end = off.saturating_add(filesz as usize);
-            if end > img.bytes.len() {
-                continue;
-            }
-            let even_end = end & !1;
-            predecoded.push_region(PredecodedRegion::from_bytes(
-                vaddr,
-                &img.bytes[off..even_end],
-            ));
+            let segment = executable_bytes(&img.bytes, vaddr, off, filesz)
+                .ok_or(ModuleError::RiskyFormat)?;
+            predecoded.push_region(PredecodedRegion::from_bytes(vaddr, segment));
         }
         let bytes: Arc<[u8]> = img.bytes.into();
         let page_size = if cfg.page_size == 0 {
@@ -348,29 +383,32 @@ impl Module {
         })
     }
 
-    /// Address of the ELF entry point (the guest `_start`).
+    /// The ELF header's entry point (`e_entry`). Runtime construction sets
+    /// the PC to it, or to the loader's entry if it is 0.
     #[must_use]
     pub fn entry(&self) -> u64 {
         self.entry
     }
 
-    /// Resolve an exported symbol by name to its guest address.
-    /// Returns `None` if the symbol isn't in the table.
+    /// Address of the named entry in the ELF `SHT_SYMTAB` symbol tables, of
+    /// any symbol type or binding. `None` if absent, including for stripped
+    /// binaries. When several entries share a name, the last one read wins.
     #[must_use]
     pub fn symbol(&self, name: &str) -> Option<u64> {
         self.symbols.get(name).copied()
     }
 
-    /// Snapshot of the per-Module JIT cache for diagnostic use —
-    /// returns one [`crate::BlockStat`] per compiled block. Empty
-    /// on hosts without a native JIT backend.
+    /// One [`BlockStat`](crate::BlockStat) per successfully compiled block
+    /// in the `ContigArena` JIT cache, including blocks loaded from the
+    /// on-disk cache. The `SparsePages` cache is not included. Requires `jit`
+    /// on x86-64 or AArch64.
     #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     pub fn jit_stats(&self) -> Vec<crate::BlockStat> {
         self.jit_cache.stats()
     }
 
     /// Number of guest block-entry PCs backed by the installed hybrid AOT
-    /// image, or zero when no image was configured.
+    /// image, or 0 when none is configured. Requires `cranelift` on x86-64.
     #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
     #[must_use]
     pub fn aot_mapped_pcs(&self) -> usize {

@@ -12,8 +12,9 @@
 //! Engines: `risky-ref` | `risky-fast` | `risky-jit` | `libriscv` |
 //! `ckb-interp` | `ckb-asm`.
 //!
-//! libriscv runs with its native Linux syscall emulation (binary
-//! translation enabled by the dev-dependency feature). ckb-vm is built
+//! libriscv runs with its native Linux syscall emulation, using its threaded
+//! interpreter, or binary translation when built with the
+//! `libriscv-binary-translation` feature. Its RESULT line names the mode. ckb-vm is built
 //! with `ISA_IMC | A | B` — it has **no F/D extension**, so hard-float
 //! RV64GC binaries are expected to fail there; the harness reports the
 //! failure instead of panicking (that datapoint is the point).
@@ -139,6 +140,13 @@ fn run_risky(engine: &str, elf: &[u8], prog: &str, mem: usize, guest_args: &[&st
     );
 }
 
+/// libriscv's execution mode, fixed when it is built.
+const LIBRISCV: &str = if cfg!(feature = "libriscv-binary-translation") {
+    "libriscv-bintr"
+} else {
+    "libriscv-interp"
+};
+
 fn run_libriscv(elf: &[u8], prog: &str, mem: usize, guest_args: &[&str]) {
     use libriscv::{Machine, Options, SyscallRegistry};
     let options = Options::builder()
@@ -153,7 +161,7 @@ fn run_libriscv(elf: &[u8], prog: &str, mem: usize, guest_args: &[&str]) {
         Ok(m) => m,
         Err(e) => {
             println!(
-                "RESULT engine=libriscv wall_ms=0 instr=0 exit=fail out=\"\" error=\"new: {e}\""
+                "RESULT engine={LIBRISCV} wall_ms=0 instr=0 exit=fail out=\"\" error=\"new: {e}\""
             );
             return;
         }
@@ -177,12 +185,12 @@ fn run_libriscv(elf: &[u8], prog: &str, mem: usize, guest_args: &[&str]) {
             let rv = machine.return_value();
             let status = if rv == 0 { "ok" } else { "fail" };
             println!(
-                "RESULT engine=libriscv wall_ms={wall:.1} instr={instr} exit={status} out=\"(host stdout)\" ret={rv}"
+                "RESULT engine={LIBRISCV} wall_ms={wall:.1} instr={instr} exit={status} out=\"(host stdout)\" ret={rv}"
             );
         }
         Err(e) => {
             println!(
-                "RESULT engine=libriscv wall_ms={wall:.1} instr={instr} exit=fail out=\"\" error=\"run: {e}\""
+                "RESULT engine={LIBRISCV} wall_ms={wall:.1} instr={instr} exit=fail out=\"\" error=\"run: {e}\""
             );
         }
     }

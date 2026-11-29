@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::path::PathBuf;
 
 use risky_runtime::{
-    CallTarget, Engine, Limits, Module, ModuleConfig, Runtime, RuntimeConfig, Tracer,
+    CallTarget, Limits, Module, ModuleConfig, Runtime, RuntimeConfig, Tracer,
 };
 
 /// Records every hook invocation for later assertions.
@@ -45,13 +45,13 @@ fn load_callable() -> Option<Module> {
     Some(Module::from_elf(std::fs::read(&p).unwrap(), &ModuleConfig::new()).unwrap())
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[test]
 fn tracer_observes_jit_compile_and_dispatch() {
     let Some(module) = load_callable() else { return };
     let tracer = Arc::new(RecordingTracer::default());
     let cfg = RuntimeConfig::default()
-        .with_engine(Engine::Jit)
+        .with_engine(risky_runtime::Engine::Jit)
         .with_tracer(tracer.clone());
     let mut rt = Runtime::instantiate(&module, cfg).unwrap();
     rt.call(&module, CallTarget::Symbol("square"), &[5]).unwrap();

@@ -1,19 +1,27 @@
-//! Sparse guest memory with copy-on-write pages.
+//! Sparse guest memory with copy-on-write page sharing.
 //!
-//! Pages are allocated on mapping and indexed by guest page number. Unmapped
-//! accesses fault. Clones share page buffers until a write requires a private
-//! copy. Permission changes invalidate the cached page metadata used by native
-//! memory helpers; shared pages never advertise an unchecked writable pointer.
+//! [`SparsePages`] stores guest memory as [`PAGE_SIZE`]-byte pages keyed by
+//! page number (`addr >> PAGE_BITS`), each with its own [`Perm`] set. Any
+//! 64-bit guest address can be mapped, and host memory is allocated only for
+//! mapped pages. Accesses to unmapped pages fault with
+//! [`MemFault::PermissionDenied`] and `have: Perm::NONE`.
 //!
-//! Unlike [`crate::ContigArena`], guest addresses need not fit one contiguous
-//! host allocation. Page lookup and cross-page accesses have additional overhead.
+//! [`SparsePages::cow_clone`] creates a copy that shares every page buffer
+//! with the original. The first write to a shared page, from either copy,
+//! copies that page before writing.
+//!
+//! Compared with [`crate::ContigArena`], every access performs a page lookup
+//! and accesses that cross a page boundary are split per page.
 
 use core::cell::Cell;
 use risky_core::{GuestMemory, LoaderMemory, MemFault, Perm};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// log2 of [`PAGE_SIZE`].
 pub const PAGE_BITS: u32 = 12;
+/// Page size in bytes (4 KiB). Mapping, unmapping, and permissions apply to
+/// whole pages.
 pub const PAGE_SIZE: u64 = 1 << PAGE_BITS;
 const PAGE_MASK: u64 = PAGE_SIZE - 1;
 
@@ -21,8 +29,8 @@ const PAGE_MASK: u64 = PAGE_SIZE - 1;
 struct Page {
     perm: Perm,
     dirty: bool,
-    /// Per-page generation bumped on permission changes so the future
-    /// JIT can invalidate cached code mappings.
+    /// Value of `SparsePages::generation` when this page was last mapped or
+    /// had its permissions changed.
     generation: u32,
     /// `Arc` so cloning a `SparsePages` (e.g. instantiating another
     /// instance of the same module) shares the page byte buffer copy-on-write.
@@ -52,17 +60,79 @@ impl Page {
     }
 }
 
+/// Page-granular guest memory with copy-on-write cloning.
+///
+/// # Guest access checks
+///
+/// The [`GuestMemory`] methods check, in this order:
+///
+/// 1. Alignment. 2-, 4-, and 8-byte data accesses must be naturally aligned.
+///    `fetch_u16` and `fetch_u32` need only 2-byte alignment (RVC). Failure
+///    returns [`MemFault::Misaligned`].
+/// 2. Mapping and permission, per page touched. Each page must be mapped and
+///    grant `R` (reads), `W` (writes), or `X` (fetches). Failure returns
+///    [`MemFault::PermissionDenied`] with the first failing address in that
+///    page. A `fetch_u32` at the last two bytes of a page reads from two
+///    pages; aligned data accesses never cross a page.
+///
+/// Writes check every touched page before writing, so a rejected access does
+/// not modify memory.
+///
+/// # Mapping
+///
+/// [`map`](Self::map), [`unmap`](Self::unmap), and
+/// [`protect`](Self::protect) round the range outward to whole pages: every
+/// page that overlaps `[addr, addr + len)` is affected.
+///
+/// # Host-side methods
+///
+/// [`write_bytes_unchecked`](Self::write_bytes_unchecked) (also the
+/// [`LoaderMemory`] impl) ignores permissions but still requires mapped
+/// pages. It is for loaders and must not be called with guest-chosen ranges
+/// on the guest's behalf.
+///
+/// # Native-engine fields
+///
+/// The public `jit_page_*` fields form a one-page cache that native engines
+/// read at fixed offsets to access a page without a call. The backend
+/// maintains them. Safe code can assign them, but an engine that trusts
+/// modified values can access arbitrary host memory, so treat them as
+/// read-only.
+///
+/// # Example
+///
+/// ```
+/// use risky_memory::{GuestMemory, MemFault, Perm, SparsePages};
+///
+/// let mut base = SparsePages::new();
+/// // Rounded out to the two pages 0x7fff_0000_0000..0x7fff_0000_2000.
+/// base.map(0x7fff_0000_0000, 0x1001, Perm::RW)?;
+/// base.write_u64(0x7fff_0000_0000, 1)?;
+///
+/// let mut child = base.cow_clone();
+/// assert_eq!(child.shared_pages(), 2);
+///
+/// // The child's write copies only the page it touches.
+/// child.write_u64(0x7fff_0000_0000, 2)?;
+/// assert_eq!(base.read_u64(0x7fff_0000_0000)?, 1);
+/// assert_eq!(child.read_u64(0x7fff_0000_0000)?, 2);
+/// assert_eq!(child.shared_pages(), 1);
+///
+/// // Unmapped pages fault.
+/// assert!(matches!(
+///     base.read_u8(0x1000),
+///     Err(MemFault::PermissionDenied { have: Perm::NONE, .. })
+/// ));
+/// # Ok::<(), MemFault>(())
+/// ```
 #[derive(Debug)]
 pub struct SparsePages {
     /// page_number -> Page. Page number = guest_addr >> PAGE_BITS.
     pages: BTreeMap<u64, Page>,
-    /// Last-looked-up page number (with cell so &self lookups can update).
+    /// Page number of the last successful lookup, or `NO_PAGE`. A `Cell` so
+    /// `&self` lookups can update it.
     last_page: Cell<u64>,
-    /// Sentinel for "no cached page" — chosen so it never matches a real
-    /// page number (since guest addresses are 64-bit but page numbers
-    /// are addr >> 12, valid range is 0..2^52).
-    /// Using u64::MAX as sentinel.
-    /// Global mutation counter bumped on every map/protect/unmap.
+    /// Mutation counter bumped on every `map`, `protect`, and `unmap`.
     generation: u32,
 
     // ---- JIT inline page-walk cache.
@@ -80,30 +150,33 @@ pub struct SparsePages {
     // `jit_page_num` to `NO_PAGE` so stale snapshots can't survive
     // a page-table mutation.
     //
-    /// Page number currently cached, or `NO_PAGE` (== u64::MAX) if
-    /// the cache is empty. JIT reads this with one `ldr`.
+    /// Page number (`addr >> PAGE_BITS`) described by
+    /// [`jit_page_host`](Self::jit_page_host) and
+    /// [`jit_page_perm`](Self::jit_page_perm), or `u64::MAX` when the cache
+    /// is empty.
     ///
-    /// Wrapped in `Cell` because the GuestMemory `read_*` methods
-    /// take `&self` — successful reads still update the cache so
-    /// repeated reads to the same page short-circuit. `Cell` is
-    /// `repr(transparent)`, so the JIT's raw-pointer offset reads
-    /// see the same byte pattern as a plain `u64`.
+    /// Set after each successful checked data read or write (not after
+    /// fetches) to the page containing the access's first byte. Cleared by
+    /// [`map`](Self::map), [`unmap`](Self::unmap), and
+    /// [`protect`](Self::protect), and when a copy-on-write copy moves the
+    /// cached page's buffer. `Cell<u64>` has the same layout as `u64`.
     pub jit_page_num: Cell<u64>,
-    /// Host pointer to the cached page's data (`Box<[u8; 4096]>`
-    /// contents). Stable for the lifetime of the page (Box doesn't
-    /// move). JIT does `LDR/STR Xt, [jit_page_host, offset]` where
-    /// `offset = addr & 0xFFF`.
+    /// Host address of the cached page's [`PAGE_SIZE`]-byte buffer, or null.
+    /// Native engines access guest address `addr` at
+    /// `jit_page_host + (addr & (PAGE_SIZE - 1))` when
+    /// `addr >> PAGE_BITS == jit_page_num` and the access stays in the page.
     pub jit_page_host: Cell<*const u8>,
-    /// Perm bits of the cached page. R = 0b001 (`Perm::R`), W =
-    /// 0b010 (`Perm::W`), X = 0b100. JIT checks the appropriate
-    /// bit (R for loads, W for stores) via `tbz` and falls to the
-    /// helper on mismatch.
+    /// [`Perm`] bits of the cached page, or 0 when the cache is empty. `W` is
+    /// cleared if the page buffer was shared with a
+    /// [`cow_clone`](Self::cow_clone) copy when the cache was filled, so that
+    /// inline stores go through the checked path that copies the page.
     pub jit_page_perm: Cell<u8>,
 }
 
 const NO_PAGE: u64 = u64::MAX;
 
 impl SparsePages {
+    /// Create an empty address space with no pages mapped.
     pub fn new() -> Self {
         Self {
             pages: BTreeMap::new(),
@@ -115,13 +188,20 @@ impl SparsePages {
         }
     }
 
-    /// copy-on-write clone. Shares every page's byte buffer with `self`
-    /// via `Arc` (cheap — no page bytes copied), so instantiating many
-    /// instances of one module costs ~one image, not N. The first write to a
-    /// shared page copies just that page. The fresh instance starts with an
-    /// empty JIT page-host cache (the shared pages may relocate under CoW).
+    /// Return a copy that shares every page buffer with `self`.
+    ///
+    /// No page bytes are copied. The page table and permissions are copied
+    /// and are independent afterwards. The first write to a shared page
+    /// through either copy (a checked guest write or
+    /// [`write_bytes_unchecked`](Self::write_bytes_unchecked)) copies that
+    /// one page and writes to the copy, so neither copy observes the other's
+    /// writes. Both copies leave this call with an empty native-engine page
+    /// cache: the source's cache may record write permission for a page that
+    /// is now shared, and native stores trust that cache without checking
+    /// the page's owner count.
     #[must_use]
     pub fn cow_clone(&self) -> Self {
+        self.invalidate_jit_page_cache();
         Self {
             pages: self.pages.clone(), // clones the map; each Page clones its Arc (shares bytes)
             last_page: Cell::new(NO_PAGE),
@@ -132,15 +212,16 @@ impl SparsePages {
         }
     }
 
-    /// Number of resident (mapped) pages.
+    /// Number of mapped pages.
     #[must_use]
     pub fn resident_pages(&self) -> usize {
         self.pages.len()
     }
 
-    /// diagnostics: how many resident pages are still shared copy-on-write
-    /// with another `SparsePages` (i.e. their byte buffer has >1 owner). After
-    /// a CoW write to a page it drops out of this count.
+    /// Number of mapped pages whose buffer is currently shared with at least
+    /// one other [`SparsePages`] created by [`cow_clone`](Self::cow_clone).
+    /// A page leaves this count once either side writes to it or the other
+    /// side unmaps or drops it.
     #[must_use]
     pub fn shared_pages(&self) -> usize {
         self.pages
@@ -188,14 +269,24 @@ impl SparsePages {
         self.jit_page_perm.set(0);
     }
 
+    /// Number of mapped pages. Same value as
+    /// [`resident_pages`](Self::resident_pages).
     pub fn page_count(&self) -> usize {
         self.pages.len()
     }
 
-    /// Map `len` bytes starting at `addr`. `addr` and `len` are
-    /// page-aligned (rounded down / up respectively). Newly-mapped pages
-    /// are zero-filled. Existing pages in the range have their perm
-    /// overwritten (this mirrors Linux `mmap` with `MAP_FIXED`).
+    /// Map every page that overlaps `[addr, addr + len)` with permissions
+    /// `perm`.
+    ///
+    /// Pages that were not mapped are allocated and zero-filled. Pages that
+    /// were already mapped keep their contents and get `perm`; unlike Linux
+    /// `mmap(MAP_FIXED)`, they are not replaced with zero pages. `len == 0`
+    /// does nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`MemFault::OutOfBounds`] if `addr + len` overflows `u64`. Nothing is
+    /// changed on error.
     pub fn map(&mut self, addr: u64, len: usize, perm: Perm) -> Result<(), MemFault> {
         if len == 0 {
             return Ok(());
@@ -217,7 +308,14 @@ impl SparsePages {
         Ok(())
     }
 
-    /// Remove all pages overlapping `[addr, addr+len)`.
+    /// Unmap every page that overlaps `[addr, addr + len)` and discard its
+    /// contents in this address space. Pages in the range that are not mapped
+    /// are skipped. `len == 0` does nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`MemFault::OutOfBounds`] if `addr + len` overflows `u64`. Nothing is
+    /// changed on error.
     pub fn unmap(&mut self, addr: u64, len: usize) -> Result<(), MemFault> {
         if len == 0 {
             return Ok(());
@@ -237,8 +335,18 @@ impl SparsePages {
         Ok(())
     }
 
-    /// Change permissions on already-mapped pages in `[addr, addr+len)`.
-    /// Returns `Err(PermissionDenied)` if any page in the range is unmapped.
+    /// Set permissions `perm` on every page that overlaps
+    /// `[addr, addr + len)`. Contents are not changed. `len == 0` does
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// - [`MemFault::OutOfBounds`] if `addr + len` overflows `u64`.
+    /// - [`MemFault::PermissionDenied`] with `addr` set to the start of the
+    ///   first unmapped page, `want: perm`, and `have: Perm::NONE` if any page
+    ///   in the range is unmapped.
+    ///
+    /// No page is changed on error.
     pub fn protect(&mut self, addr: u64, len: usize, perm: Perm) -> Result<(), MemFault> {
         if len == 0 {
             return Ok(());
@@ -270,9 +378,18 @@ impl SparsePages {
         Ok(())
     }
 
-    /// Bulk write that bypasses guest permission checks. Used by the ELF
-    /// loader to populate `.text` after mapping pages as RX. The address
-    /// range must already be mapped; missing pages fault.
+    /// Host-side write of `src` at `addr` that ignores page permissions.
+    ///
+    /// Every page the range touches must be mapped. The ELF loader uses this
+    /// to fill segments, including read-only and execute-only ones. Writing a
+    /// shared page copies it first, as for guest writes.
+    ///
+    /// # Errors
+    ///
+    /// [`MemFault::OutOfBounds`] with the address and length of the first
+    /// chunk that falls in an unmapped page. The write proceeds page by page,
+    /// so bytes in earlier pages of the range are already written when this
+    /// error is returned.
     pub fn write_bytes_unchecked(&mut self, addr: u64, src: &[u8]) -> Result<(), MemFault> {
         let mut p = addr;
         let mut written = 0usize;
@@ -627,6 +744,26 @@ mod tests {
         s.map(high, 0x1000, Perm::RW).unwrap();
         s.write_u64(high + 0x10, 42).unwrap();
         assert_eq!(s.read_u64(high + 0x10).unwrap(), 42);
+    }
+
+    #[test]
+    fn cow_clone_revokes_cached_store_permission_on_the_source() {
+        // A store refreshes the source's native-engine cache with W for a
+        // page it owns alone. After cloning, that page is shared, so the
+        // cached W must be gone: AArch64 inline stores trust it.
+        let mut src = SparsePages::new();
+        src.map(0x1000, 0x1000, Perm::RW).unwrap();
+        src.write_u64(0x1000, 1).unwrap();
+        assert_eq!(src.jit_page_num.get(), 1);
+        assert_ne!(src.jit_page_perm.get() & Perm::W.0, 0);
+
+        let clone = src.cow_clone();
+        assert_eq!(src.jit_page_perm.get() & Perm::W.0, 0, "source still caches W for a shared page");
+        assert!(src.jit_page_host.get().is_null());
+
+        src.write_u64(0x1000, 2).unwrap();
+        assert_eq!(clone.read_u64(0x1000).unwrap(), 1);
+        assert_eq!(src.read_u64(0x1000).unwrap(), 2);
     }
 
     #[test]

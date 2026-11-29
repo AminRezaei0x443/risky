@@ -15,7 +15,7 @@ git -C "$work/source" checkout -q --detach FETCH_HEAD
 cmake -S "$work/source" -B "$work/build" \
   -DCMAKE_C_COMPILER="$compiler" \
   -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=riscv64 \
-  -DCMAKE_C_FLAGS="-O2 -march=rv64gc -mabi=lp64d -static -no-pie" \
+  -DCMAKE_C_FLAGS="-O2 -march=rv64gc -mabi=lp64d -static -no-pie -Wno-error=maybe-uninitialized" \
   -DCMAKE_EXE_LINKER_FLAGS="-static -no-pie" \
   -DCMAKE_C_STANDARD_LIBRARIES="-lm -lpthread -ldl $work/atomic_shim.o" \
   -DBUILD_SHARED_LIBS=OFF

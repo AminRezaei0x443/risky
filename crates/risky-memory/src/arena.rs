@@ -1,9 +1,17 @@
-//! Contiguous-arena memory backend.
+//! Contiguous guest memory backend.
 //!
-//! Guest addresses are absolute. A single `Vec<u8>` backs a configurable
-//! window `[base, base + size)`; addresses outside fault as
-//! [`MemFault::OutOfBounds`]. Permissions are tracked per region in a sorted
-//! vector keyed by start address.
+//! [`ContigArena`] backs the guest address window `[base, base + size)` with
+//! one host allocation of `size` bytes, zeroed at creation. Guest addresses are
+//! absolute: guest address `a` is byte `a - base` of the allocation. Mapped
+//! regions, each with one [`Perm`] set, are kept in a table sorted by start
+//! address.
+//!
+//! Guest accesses through [`GuestMemory`] succeed only inside a mapped region
+//! that grants the required permission. Unmapped addresses, including
+//! addresses outside the window, fault with [`MemFault::PermissionDenied`]
+//! and `have: Perm::NONE`. [`MemFault::OutOfBounds`] is reported for address
+//! arithmetic that overflows `u64`, and by the mapping and host-side methods
+//! for ranges outside the window.
 
 use core::cell::Cell;
 use risky_core::{GuestMemory, LoaderMemory, MemFault, Perm};
@@ -16,16 +24,125 @@ struct Region {
     perm: Perm,
 }
 
-/// Captured arena state — bytes + permission table. Cloneable.
+/// Copy of a [`ContigArena`]'s bytes and region table.
+///
+/// Produced by [`ContigArena::snapshot`] and consumed by
+/// [`ContigArena::from_snapshot`] and [`ContigArena::restore_from`]. The
+/// fields are public, so a snapshot can also be built or edited by hand. Both
+/// consumers check that the layout is valid:
+///
+/// - every region satisfies `base <= start <= end <= base + bytes.len()`;
+/// - regions are in ascending order of `start`;
+/// - non-empty regions do not overlap.
+///
+/// Native-engine cache fields are not stored; they are recomputed on restore.
 #[derive(Clone, Debug)]
 pub struct ArenaSnapshot {
+    /// Guest address of `bytes[0]`.
     pub base: u64,
+    /// Contents of the whole window, including bytes outside mapped regions.
     pub bytes: Vec<u8>,
-    /// (start, end, perm) for each mapped region, in sorted order.
+    /// `(start, end, perm)` for each mapped region, with `end` exclusive, in
+    /// ascending order of `start`.
     pub regions: Vec<(u64, u64, Perm)>,
 }
 
-/// Contiguous-arena guest memory.
+impl ArenaSnapshot {
+    fn valid_layout(&self) -> bool {
+        let Some(arena_end) = self.base.checked_add(self.bytes.len() as u64) else {
+            return false;
+        };
+        let mut previous_start = self.base;
+        let mut previous_end = self.base;
+        for &(start, end, _) in &self.regions {
+            if start < previous_start || end < start || end > arena_end {
+                return false;
+            }
+            if start < end {
+                if start < previous_end {
+                    return false;
+                }
+                previous_end = end;
+            }
+            previous_start = start;
+        }
+        true
+    }
+}
+
+/// Guest memory backed by one contiguous host allocation.
+///
+/// # Guest access checks
+///
+/// The [`GuestMemory`] methods check, in this order:
+///
+/// 1. Alignment. 2-, 4-, and 8-byte data accesses must be naturally aligned.
+///    `fetch_u16` and `fetch_u32` need only 2-byte alignment (RVC). Failure
+///    returns [`MemFault::Misaligned`].
+/// 2. Mapping and permission. The whole access must lie inside the one mapped
+///    region that contains `addr`, and that region must grant `R` (reads),
+///    `W` (writes), or `X` (fetches). Failure returns
+///    [`MemFault::PermissionDenied`]. An access that would continue into an
+///    adjacent region is denied even if both regions grant the permission.
+///
+/// A rejected access does not modify memory.
+///
+/// Mapping and permission changes do not touch the bytes. Bytes are zero when
+/// the arena is created and keep any later contents, so re-used or
+/// host-written bytes are visible once their range is mapped.
+///
+/// # Host-side methods
+///
+/// [`write_bytes_unchecked`](Self::write_bytes_unchecked),
+/// [`read_bytes_unchecked`](Self::read_bytes_unchecked),
+/// [`as_mut_slice`](Self::as_mut_slice), and the
+/// [`LoaderMemory::write_bytes_unchecked`] impl check only that the range is
+/// inside the window. They ignore the region table and permissions, so they
+/// can read or write unmapped bytes and read-only or execute-only regions.
+/// They exist for loaders and embedders and must not be called with
+/// guest-chosen ranges on the guest's behalf.
+///
+/// # Native-engine fields
+///
+/// The public `jit_*` fields let native engines read access bounds at fixed
+/// offsets and access the allocation without a call. The arena recomputes
+/// them whenever the region table changes. Safe code can assign them, but an
+/// engine that trusts modified values can access host memory outside the
+/// arena, so treat them as read-only.
+///
+/// # Example
+///
+/// ```
+/// use risky_memory::{ContigArena, GuestMemory, MemFault, Perm};
+///
+/// let mut mem = ContigArena::new(0x1_0000, 0x2000);
+/// mem.map(0x1_0000, 0x1000, Perm::RW)?;
+/// mem.map(0x1_1000, 0x1000, Perm::R)?;
+///
+/// mem.write_u32(0x1_0000, 0xdead_beef)?;
+/// assert_eq!(mem.read_u32(0x1_0000)?, 0xdead_beef);
+///
+/// // A write to the read-only region is rejected and changes nothing.
+/// assert!(matches!(
+///     mem.write_u8(0x1_1000, 1),
+///     Err(MemFault::PermissionDenied { want: Perm::W, have: Perm::R, .. })
+/// ));
+/// assert_eq!(mem.read_u8(0x1_1000)?, 0);
+///
+/// // Data accesses must be naturally aligned.
+/// assert!(matches!(mem.read_u32(0x1_0002), Err(MemFault::Misaligned { .. })));
+///
+/// // Addresses outside every mapped region are denied.
+/// assert!(matches!(
+///     mem.read_u8(0x5_0000),
+///     Err(MemFault::PermissionDenied { have: Perm::NONE, .. })
+/// ));
+///
+/// // The loader-side write ignores permissions.
+/// mem.write_bytes_unchecked(0x1_1000, &[7])?;
+/// assert_eq!(mem.read_u8(0x1_1000)?, 7);
+/// # Ok::<(), MemFault>(())
+/// ```
 #[derive(Debug)]
 pub struct ContigArena {
     base: u64,
@@ -35,41 +152,39 @@ pub struct ContigArena {
     /// successful lookup is cached. Tried first on every access — most
     /// hot loops touch one or two regions, so this turns the per-access
     /// scan into a single compare on the steady state. Invalidated by
-    /// `map` / `protect` / `unmap`.
+    /// `map`, `protect`, and snapshot restore.
     last_region: Cell<u32>,
-    /// JIT inline-load/store fast path — describes the *largest contiguous*
-    /// `RW` mapped region. The aarch64 JIT loads these fields per access:
-    /// if `addr ∈ [jit_fast_base, jit_fast_base + jit_fast_size)` it
-    /// emits an inline `LDR/STR` against `jit_data_ptr + (addr - base)`
-    /// directly. Otherwise it falls back to a helper call (which
-    /// re-validates and reports precise faults). `jit_fast_size == 0`
-    /// disables the fast path (no RW region or no mappings yet).
+    /// Start address of the longest run of adjacent mapped regions that all
+    /// grant both `R` and `W` (the first such run on ties), or 0 if there is
+    /// none. Native engines perform stores whose whole access lies in
+    /// `[jit_fast_base, jit_fast_base + jit_fast_size)` inline and send other
+    /// stores to a checked helper. See "Native-engine fields" above.
     pub jit_fast_base: u64,
+    /// Length in bytes of the span starting at
+    /// [`jit_fast_base`](Self::jit_fast_base). 0 disables the inline path.
     pub jit_fast_size: u64,
-    /// Host pointer to the start of the fast region — that is,
-    /// `bytes.as_mut_ptr() + (jit_fast_base - base)`. The JIT does
-    /// `LDR/STR Xt, [jit_fast_host_ptr, off]` where
-    /// `off = addr - jit_fast_base` (verified to be in
-    /// `[0, jit_fast_size)`). Recomputed alongside `jit_fast_base`/
-    /// `jit_fast_size` whenever the region table changes.
+    /// Host address of guest byte [`jit_fast_base`](Self::jit_fast_base)
+    /// inside the arena allocation, or null when
+    /// [`jit_fast_size`](Self::jit_fast_size) is 0.
     pub jit_fast_host_ptr: *mut u8,
-    /// JIT inline-LOAD fast path — describes the *largest contiguous*
-    /// R-readable mapped region (any region whose perm includes `R`,
-    /// including RX `.text`+`.rodata`, RW heap/stack, etc.).
-    /// Covers more of the address space than `jit_fast_base` (which
-    /// is RW-only) so loads from read-only data like a SHA-256 K[]
-    /// table can hit the inline path instead of dispatching the
-    /// helper. Stores still use `jit_fast_base`.
+    /// Start address of the longest run of adjacent mapped regions that all
+    /// grant `R` (the first such run on ties), or 0 if there is none. Native
+    /// engines perform loads inside this span inline. The span can include
+    /// read-only and read-execute regions, so it is never used for stores.
     pub jit_load_base: u64,
-    /// Length of the load-region cache; 0 = invalid.
+    /// Length in bytes of the span starting at
+    /// [`jit_load_base`](Self::jit_load_base). 0 disables the inline path.
     pub jit_load_size: u64,
-    /// Host pointer for the start of the load-region cache.
+    /// Host address of guest byte [`jit_load_base`](Self::jit_load_base)
+    /// inside the arena allocation, or null when
+    /// [`jit_load_size`](Self::jit_load_size) is 0.
     pub jit_load_host_ptr: *mut u8,
 }
 
-// SAFETY: `jit_data_ptr` points into `bytes` (which is owned by `self`)
-// and never aliases. The lifetime of the pointer is tied to `self`, so
-// sending the arena to another thread is equivalent to sending the Vec.
+// SAFETY: `jit_fast_host_ptr` and `jit_load_host_ptr` are null or point into
+// the heap buffer of `bytes`, which `self` owns and never resizes. Moving the
+// arena does not move that buffer, so sending the arena to another thread is
+// equivalent to sending the Vec.
 unsafe impl Send for ContigArena {}
 
 /// `(start, size)` of the largest contiguous span matching some perm
@@ -118,12 +233,18 @@ fn scan_fast_regions(regions: &[Region]) -> (FastRegion, FastRegion) {
 }
 
 impl ContigArena {
-    /// Create an empty arena with `size` bytes spanning `[base, base+size)`.
-    /// No regions are mapped initially.
+    /// Create an arena for the window `[base, base + size)`.
+    ///
+    /// Allocates `size` zeroed bytes immediately. No regions are mapped, so
+    /// every guest access faults until [`map`](Self::map) is called.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `base + size` overflows `u64`.
     pub fn new(base: u64, size: usize) -> Self {
+        assert!(base.checked_add(size as u64).is_some(), "arena address range overflows");
         let bytes = vec![0u8; size];
-        // No fast/load region yet — host_ptr is benign garbage, never
-        // read while size = 0 (the inline check fails first).
+        // Empty mappings disable the native access caches.
         Self {
             base,
             bytes,
@@ -159,8 +280,8 @@ impl ContigArena {
         if let Some((start, span)) = best_rw {
             self.jit_fast_base = start;
             self.jit_fast_size = span;
-            // SAFETY: `start` came from `map`, validated against arena
-            // bounds; `bytes` is at least `(end - base)` long.
+            // SAFETY: the region table is validated by mapping and snapshot
+            // constructors. The start lies within the byte allocation.
             let off = (start - self.base) as usize;
             self.jit_fast_host_ptr = unsafe { self.bytes.as_mut_ptr().add(off) };
         } else {
@@ -172,6 +293,7 @@ impl ContigArena {
             self.jit_load_base = start;
             self.jit_load_size = span;
             let off = (start - self.base) as usize;
+            // SAFETY: the validated region starts inside the allocation.
             self.jit_load_host_ptr = unsafe { self.bytes.as_mut_ptr().add(off) };
         } else {
             self.jit_load_base = 0;
@@ -180,21 +302,35 @@ impl ContigArena {
         }
     }
 
+    /// Lowest guest address in the window.
     pub fn base(&self) -> u64 {
         self.base
     }
 
+    /// Exclusive end of the window: `base() + size()`.
     pub fn end(&self) -> u64 {
         self.base + self.bytes.len() as u64
     }
 
+    /// Size of the window and of the host allocation, in bytes.
     pub fn size(&self) -> usize {
         self.bytes.len()
     }
 
-    /// Map a region with the given permissions. Overlapping a previously
-    /// mapped region is rejected. Returns `Err` if the range is out of
-    /// arena bounds.
+    /// Add the region `[addr, addr + len)` with permissions `perm`.
+    ///
+    /// There is no alignment requirement. The bytes in the range are not
+    /// changed. A zero-length range is recorded but grants no access.
+    ///
+    /// # Errors
+    ///
+    /// - [`MemFault::OutOfBounds`] if `addr + len` overflows or the range is
+    ///   not inside the window.
+    /// - [`MemFault::PermissionDenied`] with `want: perm` and `have` set to
+    ///   the existing region's permissions if the range overlaps a mapped
+    ///   region. Existing regions cannot be extended or replaced.
+    ///
+    /// The region table is unchanged on error.
     pub fn map(&mut self, addr: u64, len: usize, perm: Perm) -> Result<(), MemFault> {
         let end = addr.checked_add(len as u64).ok_or(MemFault::OutOfBounds {
             addr,
@@ -219,8 +355,14 @@ impl ContigArena {
         Ok(())
     }
 
-    /// Change permissions on a previously mapped exact range. Keeps this
-    /// strict — partial overlap is rejected.
+    /// Replace the permissions of the region that starts at `addr` and is
+    /// exactly `len` bytes long. Bytes are not changed.
+    ///
+    /// # Errors
+    ///
+    /// [`MemFault::OutOfBounds`] if no region has exactly these bounds.
+    /// Regions are never split or merged, so a sub-range or a range spanning
+    /// several regions is rejected.
     pub fn protect(&mut self, addr: u64, len: usize, perm: Perm) -> Result<(), MemFault> {
         let end = addr.wrapping_add(len as u64);
         for r in &mut self.regions {
@@ -233,31 +375,51 @@ impl ContigArena {
         Err(MemFault::OutOfBounds { addr, len: len as u64 })
     }
 
-    /// Direct host-side write into a mapped region (e.g. for loaders that
-    /// populate `.text` before the guest runs). Bypasses guest permission
-    /// checks but still bounds-checks against the arena.
+    /// Host-side write of `src` at `addr` that ignores the region table and
+    /// permissions.
+    ///
+    /// The range only has to lie inside the window, so this can write
+    /// unmapped bytes and read-only or execute-only regions. Loaders use it to
+    /// fill segments before the guest runs.
+    ///
+    /// # Errors
+    ///
+    /// [`MemFault::OutOfBounds`] if `addr + src.len()` overflows or the range
+    /// is not inside the window. Nothing is written on error.
     pub fn write_bytes_unchecked(&mut self, addr: u64, src: &[u8]) -> Result<(), MemFault> {
         let off = self.offset_of(addr, src.len() as u64)?;
         self.bytes[off..off + src.len()].copy_from_slice(src);
         Ok(())
     }
 
-    /// Direct host-side read from the arena. Bypasses guest permission
-    /// checks.
+    /// Host-side read of `len` bytes at `addr` that ignores the region table
+    /// and permissions.
+    ///
+    /// # Errors
+    ///
+    /// [`MemFault::OutOfBounds`] if `addr + len` overflows or the range is
+    /// not inside the window.
     pub fn read_bytes_unchecked(&self, addr: u64, len: usize) -> Result<&[u8], MemFault> {
         let off = self.offset_of(addr, len as u64)?;
         Ok(&self.bytes[off..off + len])
     }
 
-    /// Bytes mutable slice for the whole arena (host-side use only).
+    /// The whole window as a mutable byte slice; index 0 is guest address
+    /// [`base`](Self::base).
+    ///
+    /// Ignores the region table and permissions. The slice length is fixed,
+    /// so writing through it does not invalidate the native-engine pointers.
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         &mut self.bytes
     }
 
-    /// Build a fresh arena that's an exact clone of a snapshot. Skips
-    /// the zero-init + restore-overwrite that `ContigArena::new` +
-    /// `restore_from` would do.
+    /// Build a new arena with a copy of `snap`'s window, bytes, and regions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `snap` does not have a valid layout (see [`ArenaSnapshot`]).
     pub fn from_snapshot(snap: &ArenaSnapshot) -> Self {
+        assert!(snap.valid_layout(), "invalid arena snapshot layout");
         let bytes = snap.bytes.clone();
         let mut s = Self {
             base: snap.base,
@@ -277,8 +439,11 @@ impl ContigArena {
         s
     }
 
-    /// Capture a snapshot of the arena state. The returned struct can be
-    /// restored later with [`Self::restore_from`].
+    /// Copy the region table and all [`size`](Self::size) bytes of the
+    /// window, mapped or not.
+    ///
+    /// Restore with [`restore_from`](Self::restore_from) or
+    /// [`from_snapshot`](Self::from_snapshot).
     pub fn snapshot(&self) -> ArenaSnapshot {
         ArenaSnapshot {
             base: self.base,
@@ -287,10 +452,16 @@ impl ContigArena {
         }
     }
 
-    /// Restore arena state from a snapshot. The arena's `base` and total
-    /// size must match — restoring across geometries returns `Err`.
+    /// Overwrite this arena's bytes and region table with those in `snap`.
+    ///
+    /// # Errors
+    ///
+    /// [`MemFault::OutOfBounds`] with `addr: snap.base` and
+    /// `len: snap.bytes.len()` if `snap` has a different base or size or an
+    /// invalid layout (see [`ArenaSnapshot`]). The arena is unchanged on
+    /// error.
     pub fn restore_from(&mut self, snap: &ArenaSnapshot) -> Result<(), MemFault> {
-        if snap.base != self.base || snap.bytes.len() != self.bytes.len() {
+        if snap.base != self.base || snap.bytes.len() != self.bytes.len() || !snap.valid_layout() {
             return Err(MemFault::OutOfBounds {
                 addr: snap.base,
                 len: snap.bytes.len() as u64,
@@ -536,5 +707,46 @@ mod tests {
         assert!(matches!(err, MemFault::PermissionDenied { .. }));
         let err = a.read_u32(0x2000).unwrap_err();
         assert!(matches!(err, MemFault::PermissionDenied { .. }));
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn checked_access_respects_mapping() {
+        const SIZE: usize = 16;
+        let base: u64 = kani::any();
+        kani::assume(base <= u64::MAX - SIZE as u64);
+        let start: u64 = kani::any();
+        let end: u64 = kani::any();
+        kani::assume(start < end && end <= SIZE as u64);
+        let mapped = Perm(kani::any::<u8>() & 7);
+        let wanted = Perm(kani::any::<u8>() & 7);
+        let addr: u64 = kani::any();
+        let width: u64 = kani::any();
+        kani::assume(matches!(width, 1 | 2 | 4 | 8));
+
+        let mut arena = ContigArena::new(base, SIZE);
+        assert!(arena.map(base + start, (end - start) as usize, mapped).is_ok());
+        if kani::any() {
+            assert!(arena.region_at(base + start).is_some());
+        }
+
+        // Use a wider domain so the reference interval cannot wrap.
+        let access_end = u128::from(addr) + u128::from(width);
+        let expected = addr >= base + start
+            && access_end <= u128::from(base + end)
+            && mapped.0 & wanted.0 == wanted.0;
+        let result = arena.check_access(addr, width, wanted);
+        assert_eq!(result.is_ok(), expected);
+        kani::cover!(result.is_ok());
+        kani::cover!(result.is_err());
+        if let Ok(offset) = result {
+            assert_eq!(base + offset as u64, addr);
+            assert!(offset + width as usize <= arena.size());
+        }
     }
 }

@@ -1,6 +1,6 @@
 # Python guest
 
-Run [report.py](report.py) using a static RISC-V CPython interpreter embedded in
+Run [report.py](../../crates/risky-runtime/examples/guests/report.py) using a static RISC-V CPython interpreter embedded in
 Rust. The [launcher](../../crates/risky-runtime/examples/python.rs) supplies the
 script through `-c`, mounts CPython's standard library read-only, captures stdout
 and stderr, and checks for a successful guest exit.

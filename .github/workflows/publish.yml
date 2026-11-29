@@ -1,0 +1,45 @@
+name: Publish to crates.io
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Upload the packages to crates.io
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency: crates-io-release
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo check --locked --workspace --all-targets
+      - name: Check the contents of each release package
+        run: |
+          for crate in risky-core risky-memory risky-elf risky-syscall risky-jit risky-runtime risky-capsule risky-cli risky-gateway; do
+            cargo package --locked --list -p "$crate"
+          done
+
+  publish:
+    if: inputs.publish && github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-24.04
+    environment: crates-io
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Publish workspace crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "risky-runtime") | .version')
+          test "$GITHUB_REF_NAME" = "v$version"
+          for crate in risky-core risky-memory risky-elf risky-syscall risky-jit risky-runtime risky-capsule risky-cli risky-gateway; do
+            cargo publish --locked -p "$crate"
+          done

@@ -1,11 +1,25 @@
-//! Risky-elf: ELF64 RISC-V loader.
+//! Parser and loader for little-endian RISC-V ELF64 executables.
 //!
-//! Parses little-endian ELF64, validates the target, and loads `PT_LOAD`
-//! segments through the guest memory interface. Exposes entry points and
-//! symbols for runtime setup and guest inspection.
+//! [`Elf64::parse`] checks the ELF header (class, byte order, machine, and
+//! type). The [`Elf64`] methods then read the program headers, section
+//! headers, and symbol tables on demand, checking each table's bounds against
+//! the input. [`load_into`] maps the `PT_LOAD` segments and the TLS block
+//! into any [`LoaderMemory`] backend, copies their file contents, and returns
+//! the entry point and initial register values as a [`LoadedImage`].
 //!
-//! Enable `linux` for Linux-style argv/envp/auxv stack setup.
-//! The default loader maps guest segments without a Linux process environment.
+//! Only statically linked images are supported: `ET_DYN` images are loaded
+//! at their link-time addresses, and relocations and `PT_INTERP` are
+//! ignored.
+//!
+//! # Features
+//!
+//! - `linux`: lets [`LoadOptions::setup_linux_stack`] map a stack and write
+//!   the Linux initial process stack (argc, argv, envp, auxiliary vector).
+//!   Without it, requesting a stack fails with [`LoadError::LinuxDisabled`].
+//!
+//! [`LoaderMemory`]: risky_core::LoaderMemory
+
+#![warn(missing_docs)]
 
 #[cfg(feature = "linux")]
 mod linux;

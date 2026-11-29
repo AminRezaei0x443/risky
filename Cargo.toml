@@ -21,7 +21,7 @@ default-members = ["crates/risky-runtime"]
 exclude = ["elfs", "lab"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
@@ -77,12 +77,12 @@ many_single_char_names = "allow"
 case_sensitive_file_extension_comparisons = "allow"
 
 [workspace.dependencies]
-risky-core = { path = "crates/risky-core" }
-risky-memory = { path = "crates/risky-memory" }
-risky-elf = { path = "crates/risky-elf", default-features = false }
-risky-syscall = { path = "crates/risky-syscall" }
-risky-runtime = { path = "crates/risky-runtime" }
-risky-jit = { path = "crates/risky-jit" }
+risky-core = { version = "0.9.0", path = "crates/risky-core" }
+risky-memory = { version = "0.9.0", path = "crates/risky-memory" }
+risky-elf = { version = "0.9.0", path = "crates/risky-elf", default-features = false }
+risky-syscall = { version = "0.9.0", path = "crates/risky-syscall" }
+risky-runtime = { version = "0.9.0", path = "crates/risky-runtime" }
+risky-jit = { version = "0.9.0", path = "crates/risky-jit" }
 thiserror = "2"
 libm = "0.2"
 sha2 = { version = "0.10", features = ["asm"] }

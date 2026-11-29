@@ -1,10 +1,16 @@
-//! Standalone model of signal sets, delivery, and virtual timers.
+//! Model of signal sets, dispositions, masks, delivery order, and an
+//! instruction-count timer.
 //!
-//! Models handler registration, blocked masks, self-directed delivery, and
-//! instruction-count timers. This is not wired into the Linux runtime adapter.
-//! The signal-set primitives include Kani proof harnesses.
+//! Not wired into the runtime: `LinuxLike` accepts `rt_sigaction` and
+//! `rt_sigprocmask` as no-ops and never delivers signals. The signal-set
+//! primitives have Kani proof harnesses.
+//!
+//! Signal numbers are `1..=64`. [`SigSet::with`] and [`SigSet::has`] require
+//! that range: other values overflow the shift, which panics in debug builds
+//! and selects an unrelated bit in release builds. The [`SignalState`]
+//! methods ignore out-of-range numbers instead.
 
-/// A set of signals as a bitmask (signals 1..=64, bit `sig-1`).
+/// A set of signals 1..=64, stored with signal `n` at bit `n - 1`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct SigSet(pub u64);
 
@@ -14,12 +20,12 @@ impl SigSet {
     pub const fn empty() -> Self {
         Self(0)
     }
-    /// Add signal `sig` (1..=64).
+    /// This set plus `sig`, which must be in `1..=64`.
     #[must_use]
     pub const fn with(self, sig: u8) -> Self {
         Self(self.0 | (1u64 << (sig as u64 - 1)))
     }
-    /// Is `sig` a member?
+    /// Whether `sig`, which must be in `1..=64`, is in the set.
     #[must_use]
     pub const fn has(self, sig: u8) -> bool {
         self.0 & (1u64 << (sig as u64 - 1)) != 0
@@ -29,11 +35,11 @@ impl SigSet {
     }
 }
 
-/// Common signal numbers (Linux generic).
+/// Signal numbers used by the model (Linux values).
 pub mod sig {
     /// Interrupt (`Ctrl-C`).
     pub const SIGINT: u8 = 2;
-    /// Illegal / kill (uncatchable).
+    /// Kill; cannot be caught, ignored, or blocked.
     pub const SIGKILL: u8 = 9;
     /// Invalid memory access.
     pub const SIGSEGV: u8 = 11;
@@ -41,16 +47,17 @@ pub mod sig {
     pub const SIGALRM: u8 = 14;
     /// Termination request.
     pub const SIGTERM: u8 = 15;
-    /// Stop (uncatchable).
+    /// Stop; cannot be caught, ignored, or blocked.
     pub const SIGSTOP: u8 = 19;
 }
 
 /// What to do when a signal is delivered.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Disposition {
-    /// Default action (for the fatal signals here, terminate).
+    /// Default action. The model treats every default action as
+    /// termination, including for signals whose Linux default is to ignore.
     Default,
-    /// Discard the signal.
+    /// Discard the signal when raised.
     Ignore,
     /// Run a guest handler at `pc`, adding `mask` (plus the signal
     /// itself) to the blocked set for the duration.
@@ -62,7 +69,7 @@ pub enum Disposition {
     },
 }
 
-/// A delivery the run loop should perform at the current batch boundary.
+/// A handler invocation chosen by [`SignalState::next_delivery`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Delivery {
     /// Which signal.
@@ -77,10 +84,11 @@ pub struct Delivery {
 /// Why [`SignalState::next_delivery`] produced no handler delivery.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NoDelivery {
-    /// Nothing pending (that isn't blocked/ignored).
+    /// No unblocked signal is pending.
     None,
-    /// A pending signal's disposition is Default and it is fatal —
-    /// the run loop should terminate the guest with this signal.
+    /// The lowest unblocked pending signal has the default disposition;
+    /// the guest should terminate with it. The signal is removed from the
+    /// pending set.
     Terminate(u8),
 }
 
@@ -114,9 +122,11 @@ impl SignalState {
         }
     }
 
-    /// `rt_sigaction`: install a disposition for `sig`. `SIGKILL` and
-    /// `SIGSTOP` can neither be caught nor ignored — the change is
-    /// refused (returns `false`).
+    /// Set the disposition for `sig` and return `true`. Returns `false`
+    /// without changing anything for `SIGKILL`, `SIGSTOP`, or a number
+    /// outside `1..=64`. A signal that is already pending when its
+    /// disposition becomes `Ignore` is discarded by the next
+    /// [`next_delivery`](Self::next_delivery).
     pub fn sigaction(&mut self, sig: u8, disp: Disposition) -> bool {
         if sig == sig::SIGKILL || sig == sig::SIGSTOP {
             return false;
@@ -129,8 +139,7 @@ impl SignalState {
         }
     }
 
-    /// `rt_sigprocmask` (SIG_SETMASK). `SIGKILL`/`SIGSTOP` can't be
-    /// blocked — those bits are cleared from the requested mask.
+    /// Replace the blocked set with `mask`, minus `SIGKILL` and `SIGSTOP`.
     pub fn set_mask(&mut self, mask: SigSet) {
         let mut m = mask;
         m.remove(sig::SIGKILL);
@@ -138,12 +147,12 @@ impl SignalState {
         self.blocked = m;
     }
 
-    /// `rt_sigprocmask` (SIG_BLOCK): add to the blocked set.
+    /// Add `mask` to the blocked set, minus `SIGKILL` and `SIGSTOP`.
     pub fn block(&mut self, mask: SigSet) {
         self.set_mask(SigSet(self.blocked.0 | mask.0));
     }
 
-    /// `rt_sigprocmask` (SIG_UNBLOCK): remove from the blocked set.
+    /// Remove `mask` from the blocked set.
     pub fn unblock(&mut self, mask: SigSet) {
         self.blocked = SigSet(self.blocked.0 & !mask.0);
     }
@@ -154,8 +163,9 @@ impl SignalState {
         self.blocked
     }
 
-    /// Post a signal (self-directed `kill`/`tkill`, or a timer/fault).
-    /// Ignored dispositions drop it immediately.
+    /// Mark `sig` pending, unless its disposition is `Ignore` or it is
+    /// outside `1..=64`. Signals do not queue: raising a pending signal
+    /// again has no effect.
     pub fn raise(&mut self, sig: u8) {
         if !(1..NSIG as u8).contains(&sig) {
             return;
@@ -166,9 +176,8 @@ impl SignalState {
         self.pending = self.pending.with(sig);
     }
 
-    /// Decide the delivery to perform at this batch boundary. Picks the
-    /// lowest-numbered deliverable pending signal (Linux orders standard
-    /// signals by number). A blocked signal stays pending.
+    /// Take the lowest-numbered pending signal that is not blocked and
+    /// decide what to do with it. Blocked signals stay pending.
     ///
     /// - `Ok(Delivery)` — jump to the handler; the saved mask is stacked.
     /// - `Err(NoDelivery::Terminate(sig))` — a fatal default-action
@@ -205,24 +214,25 @@ impl SignalState {
         Err(NoDelivery::None)
     }
 
-    /// `rt_sigreturn`: restore the mask saved by the most recent
-    /// delivery.
+    /// Restore the blocked set saved by the most recent delivery that has
+    /// not been returned from. No effect if there is none.
     pub fn sigreturn(&mut self) {
         if let Some(m) = self.saved.pop() {
             self.blocked = m;
         }
     }
 
-    /// Is a handler currently on the delivery stack?
+    /// Whether a delivery has not yet been matched by
+    /// [`sigreturn`](Self::sigreturn).
     #[must_use]
     pub fn in_handler(&self) -> bool {
         !self.saved.is_empty()
     }
 }
 
-/// A virtual timer driven by the instruction-count clock. Fires
-/// `SIGALRM` when the guest's retired-instruction tick reaches the
-/// deadline. `interval` re-arms it (0 = one-shot), matching `setitimer`.
+/// A one-shot or periodic timer on a caller-supplied clock, such as a
+/// retired-instruction count. The caller raises `SIGALRM` when
+/// [`poll`](Self::poll) returns `true`.
 #[derive(Clone, Debug, Default)]
 pub struct VirtualTimer {
     deadline: Option<u64>,
@@ -230,7 +240,8 @@ pub struct VirtualTimer {
 }
 
 impl VirtualTimer {
-    /// Arm to fire at `now + delay`; `interval` re-arms (0 = one-shot).
+    /// Fire at `now + delay` (saturating), then every `interval` after the
+    /// poll that fired it; 0 means one-shot.
     pub fn arm(&mut self, now: u64, delay: u64, interval: u64) {
         self.deadline = Some(now.saturating_add(delay));
         self.interval = interval;
@@ -241,8 +252,9 @@ impl VirtualTimer {
         self.deadline = None;
     }
 
-    /// Advance the clock to `now`; returns `true` if the timer fired
-    /// (the run loop should `raise(SIGALRM)`). Re-arms if periodic.
+    /// Whether the deadline is at or before `now`. If so, re-arm at
+    /// `now + interval` or disarm. Fires at most once per call, however
+    /// many intervals have passed.
     pub fn poll(&mut self, now: u64) -> bool {
         match self.deadline {
             Some(d) if now >= d => {

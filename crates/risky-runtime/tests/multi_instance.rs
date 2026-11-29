@@ -92,6 +92,8 @@ fn many_threads_share_one_module() {
     }
 }
 
+// Counts JIT compiles, so it needs a native JIT backend.
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[test]
 fn module_clone_shares_jit_cache() {
     // `Module` is `Clone` (its inner Arcs are cheap to bump); a clone

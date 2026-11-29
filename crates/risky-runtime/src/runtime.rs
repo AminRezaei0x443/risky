@@ -1,7 +1,8 @@
 //! Mutable instance state and the run loop.
 
 use crate::caps::{
-    CapCheck, CapDecision, CapMediator, Caps, DenyReason, Manifest, ManifestError, Mediator,
+    CapCheck, CapDecision, CapMediator, Caps, DenyReason, FileOps, Manifest, ManifestError,
+    Mediator,
 };
 use crate::limits::{LimitState, Limits};
 use crate::module::Module;
@@ -18,77 +19,106 @@ use risky_memory::SparsePages;
 #[cfg(feature = "linux")]
 use risky_syscall::LinuxLike;
 #[cfg(feature = "linux")]
-/// Default host adapter: Linux when enabled, otherwise deny all calls.
+/// Syscall handler used by [`Runtime::instantiate`] and
+/// [`RuntimeBuilder::build`].
+///
+/// With the `linux` feature this is `LinuxLike`, which implements a subset of
+/// the RV64 Linux syscall ABI over an empty virtual filesystem by default.
+/// Without it, this is `risky_core::host::Deny`, which returns `-EPERM` for
+/// every syscall, including `exit`.
 pub type DefaultHandler = LinuxLike;
 #[cfg(not(feature = "linux"))]
-/// Default host adapter: Linux when enabled, otherwise deny all calls.
+/// Syscall handler used by [`Runtime::instantiate`] and
+/// [`RuntimeBuilder::build`].
+///
+/// With the `linux` feature this is `LinuxLike`, which implements a subset of
+/// the RV64 Linux syscall ABI over an empty virtual filesystem by default.
+/// Without it, this is `risky_core::host::Deny`, which returns `-EPERM` for
+/// every syscall, including `exit`.
 pub type DefaultHandler = risky_core::host::Deny;
 
 use std::sync::Arc;
 use thiserror::Error;
 
-/// How the run loop terminates.
+/// Why a run returned.
+///
+/// After any outcome the CPU and memory state remain inspectable, and the
+/// cumulative limit counters have been saved to [`Runtime::limit_state`].
 #[derive(Clone, Debug)]
 pub enum RunOutcome {
-    /// Guest called the `exit` syscall with the carried code.
+    /// The syscall handler returned `SyscallOutcome::Exit` with this code
+    /// (for `LinuxLike`, the guest called `exit` or `exit_group`).
     Exited(i32),
-    /// Guest hit a trap the runtime doesn't translate (illegal
-    /// instruction, misaligned access, page fault, ECALL outside of
-    /// userspace mode).
+    /// The guest raised a trap the run loop does not handle: an illegal
+    /// instruction, a load, store, or fetch fault, a misaligned access, or
+    /// `EBREAK`. `ECALL` is not reported here; it is dispatched to the
+    /// syscall handler ([`RunMode::Userspace`]) or vectored to `mtvec`
+    /// ([`RunMode::TestRunner`]).
     Trapped(Trap),
-    /// A [`Limits`] cap fired; the static string names which one.
+    /// A limit was reached at an engine checkpoint. The string names it:
+    /// `"instruction_limit"`, `"syscall_limit"`, `"output_byte_limit"`,
+    /// `"wall_deadline"`, or `"cancelled"`. When several are exceeded, the
+    /// first in that order is reported.
     LimitReached(&'static str),
-    /// Set only when running in test-runner mode: guest signalled via
-    /// `tohost` magic memory location. Payload 1 = pass; otherwise the
-    /// `(code >> 1)` failcode (where the spec encodes `(n << 1) | 1`).
+    /// Only in [`RunMode::TestRunner`]: the 64-bit word at `tohost_addr`
+    /// became non-zero. riscv-tests encodes pass as `1` and failure `n` as
+    /// `(n << 1) | 1`.
     TestSignal {
-        /// Raw `tohost` payload — encoded `(failcode << 1) | 1`; 1 == pass.
+        /// Raw value read from `tohost`.
         raw: u64,
     },
-    /// the capability layer requested a hard abort — a gate
-    /// returned [`CapDecision::Halt`] (e.g.
-    /// [`RuntimeConfig::halt_on_cap_deny`] escalating a denial). The
-    /// guest did **not** execute the offending syscall and the run
-    /// stopped immediately; CPU/memory state is inspectable but the
-    /// guest is mid-flight (PC still at the `ecall`).
+    /// The capability gate returned [`CapDecision::Halt`] for a syscall,
+    /// which happens for any denial when
+    /// [`RuntimeConfig::halt_on_cap_deny`] is set. The syscall was not
+    /// dispatched and the PC still points at its `ECALL`.
     Halted(DenyReason),
 }
 
-/// How the run loop interprets `ECALL` and the `tohost` poll.
+/// How the run loop handles `ECALL` and test termination.
 #[derive(Clone, Debug)]
 pub enum RunMode {
-    /// Linux-style userspace: ECALL goes to the syscall handler.
+    /// `ECALL` is a syscall: it is counted, capability-gated, traced, and
+    /// dispatched to the syscall handler.
     Userspace,
-    /// riscv-tests style: poll `tohost_addr` after each step; exit on non-zero.
+    /// riscv-tests convention. `ECALL` writes `mepc`, `mcause = 11`, and
+    /// `mtval = 0` and jumps to `mtvec` (direct mode) without calling the
+    /// syscall handler. The run ends with [`RunOutcome::TestSignal`] when
+    /// the word at `tohost_addr` becomes non-zero. The reference interpreter
+    /// polls after every instruction, the predecoded interpreter every 256
+    /// instructions, and the JIT before each native dispatch. Runtime
+    /// construction maps every ELF segment RWX in this mode, as the
+    /// riscv-tests physical-memory environment expects.
     TestRunner {
-        /// Guest address polled for the `tohost` payload.
+        /// Guest address of the 64-bit `tohost` word.
         tohost_addr: u64,
     },
 }
 
-/// Which execution engine the high-level [`Runtime::run`] /
-/// [`Runtime::call`] paths use. Selected via
-/// [`RuntimeConfig::engine`] / [`RuntimeConfig::with_engine`].
+/// Execution engine used by [`Runtime::run_engine`], [`Runtime::call`],
+/// and the typed and async call paths. Set it with [`RuntimeConfig::engine`]
+/// or [`RuntimeBuilder::engine`].
 ///
-/// The low-level `run_reference` / `run_fast` / `run_jit` methods
-/// remain available directly; `Engine` just picks the default for
-/// the ergonomic entry points.
+/// [`Runtime::run`] and [`Runtime::run_fast`] ignore this setting and always
+/// use the reference and predecoded interpreters respectively.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Engine {
-    /// Reference interpreter — slowest, simplest, always available.
-    /// The conformance oracle.
+    /// Reference interpreter ([`Runtime::run`]). Decodes and checks limits
+    /// before every instruction. Always available.
     Reference,
-    /// Predecoded fast interpreter — batched limit checks, no JIT.
-    /// Available on all targets.
+    /// Predecoded interpreter ([`Runtime::run_fast`]). Executes
+    /// instructions decoded when the module was built, checks limits every
+    /// 256 retired instructions, and falls back to the reference step for
+    /// PCs outside the predecoded executable segments. Always available.
     Fast,
-    /// Baseline JIT — fastest where a native backend is available.
-    /// Falls back to the fast interpreter when `jit` is disabled or the host ISA is unsupported.
+    /// Baseline native JIT (`Runtime::run_jit`). Requires the `jit` feature
+    /// and an x86-64 or AArch64 host; otherwise [`Runtime::run_engine`] runs
+    /// the predecoded interpreter instead.
     Jit,
 }
 
 impl Engine {
-    /// The best engine available on the build target: `Jit` on native
-    /// JIT hosts, `Fast` elsewhere.
+    /// `Jit` when built with the `jit` feature for x86-64 or AArch64,
+    /// otherwise `Fast`.
     #[must_use]
     pub fn best() -> Self {
         #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -102,55 +132,72 @@ impl Engine {
     }
 }
 
-/// Per-instance configuration for [`Runtime`]. Build via
-/// [`RuntimeConfig::default`] + `with_*` setters, or use the
-/// [`RuntimeBuilder`] chain (`Runtime::builder()`).
+/// Per-instance configuration consumed when a [`Runtime`] is constructed.
+///
+/// Start from [`RuntimeConfig::default`] and use the `with_*` setters or
+/// struct update syntax, or use [`RuntimeBuilder`]. After construction, only
+/// the limits can be changed ([`Runtime::limits_mut`]).
 #[derive(Clone)]
 pub struct RuntimeConfig {
-    /// Total guest memory window. `[mem_base, mem_base + mem_size)`.
+    /// Lowest guest address of the contiguous memory window
+    /// `[mem_base, mem_base + mem_size)`. Default: 0. The `SparsePages`
+    /// constructors use the window only for the geometry checks.
     pub mem_base: u64,
-    /// Size of the guest memory window, in bytes.
+    /// Size of the guest memory window in bytes. Default: 64 MiB. The
+    /// `ContigArena` constructors allocate this much host memory up front.
+    /// Assigning this field does not move `stack_top`; use
+    /// [`with_mem_size`](Self::with_mem_size) or
+    /// [`RuntimeBuilder::mem_size`] to move both.
     pub mem_size: usize,
-    /// Resource limits (instruction count, syscall count, output bytes,
-    /// wall deadline, cancellation token).
+    /// Execution limits. Default: [`Limits::default`].
     pub limits: Limits,
-    /// Stack region. Used only when `linux_stack` is true.
+    /// Initial stack pointer and top of the stack region. Used only when
+    /// `linux_stack` is true; must not exceed `mem_base + mem_size`.
+    /// Default: 64 MiB, the end of the default window.
     pub stack_top: u64,
-    /// Size of the stack region (descending from `stack_top`).
+    /// Size in bytes of the stack region below `stack_top`. Used only when
+    /// `linux_stack` is true. Default: 256 KiB.
     pub stack_size: u64,
-    /// Build a Linux-like initial stack with argv/envp/auxv.
+    /// Build the Linux initial stack (argv, envp, auxv), set `sp`, and
+    /// map the region between the program break and the stack as RW
+    /// brk/mmap space. Default: `true` with the `linux` feature, `false`
+    /// without it. Setting it without `linux` makes construction fail with
+    /// `RuntimeError::Load(LoadError::LinuxDisabled)`.
     pub linux_stack: bool,
-    /// argv passed to the guest. Default: `["program"]`.
+    /// Guest `argv` (requires `linux_stack`). Default: `["program"]`.
     pub argv: Vec<Vec<u8>>,
-    /// envp passed to the guest as `KEY=VAL` byte strings.
+    /// Guest environment as `KEY=VAL` byte strings (requires
+    /// `linux_stack`). Default: empty.
     pub envp: Vec<Vec<u8>>,
-    /// HWCAP bits advertised via AT_HWCAP. Default: RV64IMAC.
+    /// Value of the `AT_HWCAP` auxv entry (requires `linux_stack`).
+    /// Default: `risky_elf::HWCAP_IMAC`. This only advertises features; it
+    /// does not change which instructions the engines execute.
     pub hwcap: u64,
-    /// How the run loop interprets `ECALL` / `tohost` polling.
+    /// How `ECALL` and test termination are handled. Default:
+    /// [`RunMode::Userspace`].
     pub mode: RunMode,
-    /// Execution engine for the ergonomic [`Runtime::run`] /
-    /// [`Runtime::call`] entry points. Default: [`Engine::best`]
-    /// (JIT when compiled for a supported host, otherwise the fast interpreter).
+    /// Engine used by [`Runtime::run_engine`] and the call APIs. Default:
+    /// [`Engine::best`].
     pub engine: Engine,
-    /// Optional observability sink. `None` (default) means no tracing
-    /// overhead. Set via [`RuntimeConfig::with_tracer`].
+    /// Optional event observer. Default: `None`, which costs one `Option`
+    /// check per event site.
     pub tracer: Option<Arc<dyn Tracer>>,
-    /// Capabilities granted to the guest. **Default is [`Caps::empty`] —
-    /// default-deny**: `host_alloc` and boundary-crossing
-    /// syscalls (openat/connect/getrandom/…) are denied unless explicitly
-    /// granted. [`Caps::permissive_legacy`] explicitly grants broad access
-    /// for trusted workloads.
+    /// Capabilities granted to the guest. Default: [`Caps::empty`], which
+    /// denies [`Runtime::host_alloc`] and every syscall that
+    /// [`syscall_required_cap`](crate::syscall_required_cap) maps to a
+    /// capability kind. See the crate-level capability notes for what is
+    /// and is not enforced. [`Caps::permissive_legacy`] grants every kind
+    /// and is intended for trusted workloads only.
     pub caps: Caps,
-    /// Plugin manifest — declares the capabilities the plugin requires.
-    /// Validated against `caps` at instantiate time; mismatches fail
-    /// fast with [`RuntimeError::ManifestUnsatisfied`]. Default is
-    /// [`Manifest::empty`] (no requirements, no validation).
+    /// Capabilities the guest declares it requires. Checked against `caps`
+    /// with [`Manifest::validate`] before anything else during
+    /// construction; failure returns [`RuntimeError::ManifestUnsatisfied`].
+    /// Default: [`Manifest::empty`], which always validates.
     pub manifest: Manifest,
-    /// Escalate capability denials to a hard run abort. When
-    /// `true`, a syscall the mediator denies ends the run with
-    /// [`RunOutcome::Halted`] instead of returning `-EPERM` to the
-    /// guest and continuing. Default `false` (soft-deny) — the guest
-    /// keeps running and can handle the error like a real `EPERM`.
+    /// When `true`, a denied syscall ends the run with
+    /// [`RunOutcome::Halted`] instead of returning `-EPERM` to the guest.
+    /// Default: `false`. Does not affect [`Runtime::host_alloc`], which
+    /// always reports a denial as [`AllocError::Denied`].
     pub halt_on_cap_deny: bool,
 }
 
@@ -202,69 +249,65 @@ impl Default for RuntimeConfig {
 }
 
 impl RuntimeConfig {
-    /// Fluent setter for the execution engine. Chains off
-    /// [`RuntimeConfig::default`]:
-    /// `RuntimeConfig::default().with_engine(Engine::Fast)`.
+    /// Set [`engine`](Self::engine).
     #[must_use]
     pub fn with_engine(mut self, engine: Engine) -> Self {
         self.engine = engine;
         self
     }
 
-    /// Fluent setter for an observability [`Tracer`]. Off by default.
+    /// Set [`tracer`](Self::tracer).
     #[must_use]
     pub fn with_tracer(mut self, tracer: Arc<dyn Tracer>) -> Self {
         self.tracer = Some(tracer);
         self
     }
 
-    /// Fluent setter for the granted [`Caps`]. Default:
-    /// [`Caps::empty`]; grant only the capabilities the guest needs.
+    /// Set the granted [`caps`](Self::caps).
     #[must_use]
     pub fn with_caps(mut self, caps: Caps) -> Self {
         self.caps = caps;
         self
     }
 
-    /// Fluent setter for the plugin [`Manifest`]. Validated against
-    /// `caps` at instantiate. Default: [`Manifest::empty`] (no
-    /// requirements declared).
+    /// Set the required [`manifest`](Self::manifest).
     #[must_use]
     pub fn with_manifest(mut self, manifest: Manifest) -> Self {
         self.manifest = manifest;
         self
     }
 
-    /// Fluent setter for [`halt_on_cap_deny`](Self::halt_on_cap_deny).
-    /// `true` turns capability denials into hard run aborts.
+    /// Set [`halt_on_cap_deny`](Self::halt_on_cap_deny).
     #[must_use]
     pub fn with_halt_on_cap_deny(mut self, halt: bool) -> Self {
         self.halt_on_cap_deny = halt;
         self
     }
 
-    /// Fluent setter for resource limits.
+    /// Set [`limits`](Self::limits).
     #[must_use]
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
         self
     }
 
-    /// Fluent setter for guest argv (each element a byte string).
+    /// Set the guest [`argv`](Self::argv).
     #[must_use]
     pub fn with_argv(mut self, argv: Vec<Vec<u8>>) -> Self {
         self.argv = argv;
         self
     }
 
-    /// Fluent setter for guest envp (`KEY=VAL` byte strings).
+    /// Set the guest environment ([`envp`](Self::envp)).
     #[must_use]
     pub fn with_envp(mut self, envp: Vec<Vec<u8>>) -> Self {
         self.envp = envp;
         self
     }
 
-    /// Fluent setter for the guest memory window size (bytes).
+    /// Set [`mem_size`](Self::mem_size) and move
+    /// [`stack_top`](Self::stack_top) to `mem_size`. The stack then ends at
+    /// the top of the window only when `mem_base` is 0.
     #[must_use]
     pub fn with_mem_size(mut self, mem_size: usize) -> Self {
         self.mem_size = mem_size;
@@ -273,65 +316,75 @@ impl RuntimeConfig {
     }
 }
 
-/// Fluent builder for [`Runtime`]. The recommended construction path:
+/// Builder for [`Runtime`] that accumulates a [`RuntimeConfig`].
+///
+/// Each setter consumes and returns the builder. A terminal `build*` method
+/// constructs the runtime; see [`Runtime::instantiate_with`] for the
+/// construction steps and errors.
 ///
 /// ```no_run
-/// # use risky_runtime::{Engine, Runtime, Module, ModuleConfig};
-/// # let bytes: Vec<u8> = vec![];
-/// # let module = Module::from_elf(bytes, &ModuleConfig::new()).unwrap();
-/// let mut rt = Runtime::builder()
-///     .engine(Engine::Jit)
-///     .mem_size(16 * 1024 * 1024)
-///     .build(&module)
-///     .unwrap();
-/// ```
+/// use risky_runtime::{Cap, Caps, Engine, FileOps, Limits, Module, ModuleConfig, PathPattern, Runtime};
 ///
-/// Each setter consumes and returns `self` so calls chain. The
-/// terminal `.build(&module)` (or `.build_with` / `.build_sparse`)
-/// constructs the runtime and returns ownership.
+/// let module = Module::from_elf(std::fs::read("plugin.elf")?, &ModuleConfig::new())?;
+/// let caps = Caps::empty().grant(Cap::File {
+///     paths: vec![PathPattern::Prefix("/data/".into())],
+///     ops: FileOps::READ,
+/// });
+/// let mut rt = Runtime::builder()
+///     .engine(Engine::best())
+///     .mem_size(16 * 1024 * 1024)
+///     .caps(caps)
+///     .limits(Limits { instruction_limit: 50_000_000, ..Limits::default() })
+///     .build(&module)?;
+/// let outcome = rt.run_engine();
+/// # let _ = outcome;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Clone, Debug, Default)]
 pub struct RuntimeBuilder {
     cfg: RuntimeConfig,
 }
 
 impl RuntimeBuilder {
-    /// Equivalent to [`Runtime::builder`]; spell out a fresh builder
-    /// from anywhere a `RuntimeBuilder` is in scope.
+    /// A builder holding [`RuntimeConfig::default`]. Same as
+    /// [`Runtime::builder`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Set the execution engine (default: [`Engine::best`]).
+    /// Set [`RuntimeConfig::engine`] (default: [`Engine::best`]).
     #[must_use]
     pub fn engine(mut self, e: Engine) -> Self {
         self.cfg.engine = e;
         self
     }
 
-    /// Set resource limits (default: `Limits::default()`).
+    /// Set [`RuntimeConfig::limits`] (default: [`Limits::default`]).
     #[must_use]
     pub fn limits(mut self, l: Limits) -> Self {
         self.cfg.limits = l;
         self
     }
 
-    /// Set guest argv (default: `[b"program"]`).
+    /// Set [`RuntimeConfig::argv`] (default: `["program"]`).
     #[must_use]
     pub fn argv(mut self, argv: Vec<Vec<u8>>) -> Self {
         self.cfg.argv = argv;
         self
     }
 
-    /// Set guest envp as `KEY=VAL` byte strings (default: empty).
+    /// Set [`RuntimeConfig::envp`] (`KEY=VAL` byte strings; default: empty).
     #[must_use]
     pub fn envp(mut self, envp: Vec<Vec<u8>>) -> Self {
         self.cfg.envp = envp;
         self
     }
 
-    /// Set the guest memory window size in bytes (default: 64 MiB).
-    /// Also pushes `stack_top` to the new ceiling.
+    /// Set [`RuntimeConfig::mem_size`] (default: 64 MiB) and move
+    /// [`RuntimeConfig::stack_top`] to `n`. The builder has no `stack_top`
+    /// setter; when `mem_base` is not 0, set `stack_top` in a
+    /// [`RuntimeConfig`] and pass it with [`config`](Self::config).
     #[must_use]
     pub fn mem_size(mut self, n: usize) -> Self {
         self.cfg.mem_size = n;
@@ -339,98 +392,104 @@ impl RuntimeBuilder {
         self
     }
 
-    /// Set the guest memory base address (default: 0).
+    /// Set [`RuntimeConfig::mem_base`] (default: 0). Does not move
+    /// `stack_top`.
     #[must_use]
     pub fn mem_base(mut self, base: u64) -> Self {
         self.cfg.mem_base = base;
         self
     }
 
-    /// Set the stack region size (default: 256 KiB).
+    /// Set [`RuntimeConfig::stack_size`] (default: 256 KiB).
     #[must_use]
     pub fn stack_size(mut self, n: u64) -> Self {
         self.cfg.stack_size = n;
         self
     }
 
-    /// Toggle the Linux-style initial stack (argv/envp/auxv) setup.
-    /// Default: on. Turn off for bare-metal entry without a libc.
+    /// Set [`RuntimeConfig::linux_stack`]. Default: on with the `linux`
+    /// feature, off without it. Turn it off for guests that set up their
+    /// own stack.
     #[must_use]
     pub fn linux_stack(mut self, on: bool) -> Self {
         self.cfg.linux_stack = on;
         self
     }
 
-    /// Set the HWCAP bits advertised via AT_HWCAP (default:
-    /// `HWCAP_IMAC`).
+    /// Set [`RuntimeConfig::hwcap`] (default: `risky_elf::HWCAP_IMAC`).
     #[must_use]
     pub fn hwcap(mut self, hwcap: u64) -> Self {
         self.cfg.hwcap = hwcap;
         self
     }
 
-    /// Set the run mode (default: `RunMode::Userspace`).
+    /// Set [`RuntimeConfig::mode`] (default: [`RunMode::Userspace`]).
     #[must_use]
     pub fn mode(mut self, mode: RunMode) -> Self {
         self.cfg.mode = mode;
         self
     }
 
-    /// Attach an observability tracer (default: none).
+    /// Set [`RuntimeConfig::tracer`] (default: none).
     #[must_use]
     pub fn tracer(mut self, t: Arc<dyn Tracer>) -> Self {
         self.cfg.tracer = Some(t);
         self
     }
 
-    /// Grant capabilities. The default is [`Caps::empty`].
+    /// Set [`RuntimeConfig::caps`] (default: [`Caps::empty`]).
     #[must_use]
     pub fn caps(mut self, caps: Caps) -> Self {
         self.cfg.caps = caps;
         self
     }
 
-    /// Declare the plugin [`Manifest`] (required capabilities). The
-    /// granted caps are validated against this at `.build()` —
-    /// missing kinds fail fast with
-    /// [`RuntimeError::ManifestUnsatisfied`].
+    /// Set [`RuntimeConfig::manifest`]. The `build*` methods return
+    /// [`RuntimeError::ManifestUnsatisfied`] if the granted caps do not
+    /// cover it.
     #[must_use]
     pub fn manifest(mut self, manifest: Manifest) -> Self {
         self.cfg.manifest = manifest;
         self
     }
 
-    /// Escalate capability denials to a hard run abort
-    /// ([`RunOutcome::Halted`]) instead of a guest-visible `-EPERM`.
-    /// Default: off (soft-deny).
+    /// Set [`RuntimeConfig::halt_on_cap_deny`] (default: `false`).
     #[must_use]
     pub fn halt_on_cap_deny(mut self, halt: bool) -> Self {
         self.cfg.halt_on_cap_deny = halt;
         self
     }
 
-    /// Replace the accumulated config wholesale. Useful when most of
-    /// the config is held externally and the builder is just used for
-    /// the final construction step.
+    /// Replace the accumulated configuration, discarding earlier setter
+    /// calls.
     #[must_use]
     pub fn config(mut self, cfg: RuntimeConfig) -> Self {
         self.cfg = cfg;
         self
     }
 
-    /// View the accumulated config without consuming the builder.
+    /// The configuration accumulated so far.
     #[must_use]
     pub fn current_config(&self) -> &RuntimeConfig {
         &self.cfg
     }
 
-    /// Terminal step: construct a Runtime with the default
-    /// `LinuxLike` handler + [`ContigArena`] backend.
+    /// Construct a runtime with [`DefaultHandler`] and [`ContigArena`]
+    /// memory. Equivalent to [`Runtime::instantiate`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Runtime::instantiate_with`].
     pub fn build(self, module: &Module) -> Result<Runtime, RuntimeError> {
         Runtime::instantiate(module, self.cfg)
     }
 
-    /// Construct a Runtime with a custom syscall handler.
+    /// Construct a runtime with a custom syscall handler and
+    /// [`ContigArena`] memory. Equivalent to [`Runtime::instantiate_with`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Runtime::instantiate_with`].
     pub fn build_with<H: SyscallHandler>(
         self,
         module: &Module,
@@ -439,8 +498,12 @@ impl RuntimeBuilder {
         Runtime::instantiate_with(module, self.cfg, handler)
     }
 
-    /// Construct a Runtime backed by [`SparsePages`] instead of the
-    /// default [`ContigArena`].
+    /// Construct a runtime with `LinuxLike` and [`SparsePages`] memory.
+    /// Equivalent to `Runtime::instantiate_sparse`.
+    ///
+    /// # Errors
+    ///
+    /// See [`Runtime::instantiate_sparse_with`].
     #[cfg(all(feature = "linux", feature = "sparse"))]
     pub fn build_sparse(
         self,
@@ -449,8 +512,13 @@ impl RuntimeBuilder {
         Runtime::instantiate_sparse(module, self.cfg)
     }
 
-    /// Construct a SparsePages-backed Runtime with a custom syscall
-    /// handler.
+    /// Construct a runtime with a custom syscall handler and
+    /// [`SparsePages`] memory. Equivalent to
+    /// [`Runtime::instantiate_sparse_with`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Runtime::instantiate_sparse_with`].
     #[cfg(feature = "sparse")]
     pub fn build_sparse_with<H: SyscallHandler>(
         self,
@@ -461,20 +529,25 @@ impl RuntimeBuilder {
     }
 }
 
-/// A live guest instance. Holds CPU state, the memory backend `M`,
-/// the syscall handler `H`, and per-Runtime caches (limit state,
-/// JIT mirror, capability mediator). Construct via
-/// [`Runtime::builder`] or the lower-level `instantiate*` constructors.
+/// One guest instance: CPU state, guest memory `M`, syscall handler `H`,
+/// cumulative limit counters, and a capability mediator built from
+/// [`RuntimeConfig::caps`].
+///
+/// Construct with [`Runtime::builder`] or the `instantiate*` constructors.
+/// Execution methods take `&mut self`; a runtime is driven by one thread at a
+/// time. Code caches are shared with the [`Module`] and with other runtimes
+/// built from it.
 pub struct Runtime<H: SyscallHandler = DefaultHandler, M: LoaderMemory = ContigArena> {
     cpu: Cpu64,
     mem: M,
-    /// Syscall handler — `LinuxLike` by default. Exposed so embedders
-    /// can read handler-specific state (e.g. captured stdout from
-    /// `LinuxLike`) after a run.
+    /// The syscall handler. Public so embedders can read or adjust
+    /// handler state between runs, such as `LinuxLike::captured_stdout`.
     pub syscalls: H,
     pub(crate) cfg: RuntimeConfig,
     tohost_addr: Option<u64>,
-    /// Heap region layout for the LinuxLike handler. Computed once at load.
+    /// Heap, mmap, and stack layout computed at construction and passed to
+    /// [`SyscallHandler::configure_layout`]. Modifying it afterwards does not
+    /// reconfigure the handler.
     pub layout: HeapLayout,
     /// Cumulative limit counters (retired/syscalls/output_bytes/wall_start).
     /// Persists across `run` / `run_slice` invocations so a budget set on
@@ -524,36 +597,60 @@ struct JitLocalEntry {
     keepalive: Arc<crate::jit::JitEntry>,
 }
 
-/// Errors from `instantiate*` constructors.
+/// Errors from runtime construction and snapshot restore.
 #[derive(Debug, Error)]
 pub enum RuntimeError {
-    /// Invalid arena or stack geometry.
+    /// `mem_base + mem_size` overflows, or (with `linux_stack`) the stack
+    /// region `[stack_top - stack_size, stack_top)` underflows or starts
+    /// below `mem_base`.
     #[error("invalid runtime memory layout")]
     InvalidLayout,
-    /// Memory-backend error (mapping, permission, bounds).
+    /// The memory backend rejected an operation: mapping the brk/mmap
+    /// region during construction, or (for `Runtime::reset`) a snapshot
+    /// whose arena geometry does not match.
     #[error("memory: {0:?}")]
     Mem(risky_core::MemFault),
-    /// ELF loader error.
+    /// The ELF loader failed, for example on a segment outside guest memory
+    /// or on `linux_stack` without the `linux` feature
+    /// (`LoadError::LinuxDisabled`).
     #[error("load: {0}")]
     Load(#[from] risky_elf::LoadError),
-    /// `stack_top` falls outside the configured memory window.
+    /// With `linux_stack`, `stack_top` is above `mem_base + mem_size`.
     #[error("stack top {stack_top:#x} above arena end {arena_end:#x}")]
     StackOutOfRange {
         /// Configured `stack_top`.
         stack_top: u64,
-        /// Computed `mem_base + mem_size`.
+        /// `mem_base + mem_size`.
         arena_end: u64,
     },
-    /// Plugin manifest required a capability the host didn't grant.
-    /// Caught at `instantiate` — the guest never runs.
+    /// [`Manifest::validate`] rejected the granted caps. This check runs
+    /// first; no memory is allocated and the guest never runs.
     #[error("manifest unsatisfied: {0}")]
     ManifestUnsatisfied(#[from] ManifestError),
 }
 
 impl<H: SyscallHandler> Runtime<H, ContigArena> {
-    /// Instantiate a runtime from a parsed module, with a custom syscall
-    /// handler. Always backed by [`ContigArena`]; for SparsePages use
-    /// `instantiate_sparse_with` with the `sparse` feature.
+    /// Construct a runtime with a custom syscall handler and [`ContigArena`]
+    /// guest memory.
+    ///
+    /// Steps, in order: validate `cfg.manifest` against `cfg.caps`; check
+    /// the memory and stack geometry; allocate `cfg.mem_size` bytes; load the
+    /// ELF segments (and, with `linux_stack`, the initial stack and an RW
+    /// brk/mmap region between the program break and the stack); set the
+    /// PC to the ELF entry point, `sp`, and `tp`; and call
+    /// [`SyscallHandler::configure_layout`] with the computed
+    /// [`HeapLayout`]. Limit counters start at zero and the wall clock starts
+    /// now.
+    ///
+    /// # Errors
+    ///
+    /// - [`RuntimeError::ManifestUnsatisfied`] if the caps do not cover the
+    ///   manifest.
+    /// - [`RuntimeError::InvalidLayout`] or [`RuntimeError::StackOutOfRange`]
+    ///   for inconsistent memory or stack geometry.
+    /// - [`RuntimeError::Load`] if the ELF cannot be loaded into the window,
+    ///   or if `linux_stack` is set without the `linux` feature.
+    /// - [`RuntimeError::Mem`] if the brk/mmap region cannot be mapped.
     pub fn instantiate_with(
         module: &Module,
         cfg: RuntimeConfig,
@@ -617,10 +714,15 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
 
 #[cfg(feature = "sparse")]
 impl<H: SyscallHandler> Runtime<H, SparsePages> {
-    /// Instantiate a runtime backed by [`SparsePages`] — supports `mmap`
-    /// at arbitrary high guest addresses. Unlike the `ContigArena`
-    /// flavor, this doesn't pre-allocate any host memory; pages appear
-    /// only when the ELF loader / heap layout maps them.
+    /// Construct a runtime with a custom syscall handler and
+    /// [`SparsePages`] guest memory.
+    ///
+    /// Same steps and errors as [`Runtime::instantiate_with`], except that
+    /// no window is allocated up front: host memory is allocated per page as
+    /// the loader and heap layout map it. `mem_base` and `mem_size` are still
+    /// used for the geometry checks. With `jit`, sparse runtimes use the
+    /// module's separate `SparsePages` block cache, which is not persisted
+    /// to disk.
     pub fn instantiate_sparse_with(
         module: &Module,
         cfg: RuntimeConfig,
@@ -685,22 +787,25 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
 }
 
 impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
-    /// Host-driven anonymous allocation in guest memory. Forwards to
-    /// the syscall handler's [`SyscallHandler::host_alloc`] — for
-    /// `LinuxLike` that carves `len` bytes (page-rounded up) of RW
-    /// memory from the guest's mmap region. From the guest's view the
-    /// buffer was just mmap'd by "someone" and handed to it.
+    /// Allocate `len` bytes of guest memory from the host side and return
+    /// the guest address.
     ///
-    /// Pair with [`host_free`](Self::host_free) when the buffer is no
-    /// longer needed. LIFO frees fully reclaim the address space; out-
-    /// of-order frees leak until the runtime is reset.
+    /// The capability mediator is consulted first (and the decision is
+    /// reported to [`Tracer::on_cap_check`]); then the call is forwarded to
+    /// [`SyscallHandler::host_alloc`]. `LinuxLike` carves `len` bytes,
+    /// rounded up to 4 KiB, from the top of its mmap region, the same way a
+    /// guest anonymous `mmap` would. The memory is not zeroed if it was used
+    /// before. Free it with [`host_free`](Self::host_free).
     ///
-    /// **Capability gating:** consults the capability [`Mediator`] before
-    /// allocating. Returns [`AllocError::Denied`] when `Cap::Mem` is
-    /// not granted by the runtime's [`Caps`].
+    /// # Errors
     ///
-    /// Custom handlers without an mmap-equivalent return
-    /// [`AllocError::Unsupported`].
+    /// - [`AllocError::Denied`] if no [`Cap::Mem`](crate::Cap::Mem) is
+    ///   granted. A `Halt` decision is also reported as `Denied`.
+    /// - [`AllocError::Unsupported`] from handlers that do not override
+    ///   `host_alloc` (including the deny-all default).
+    /// - [`AllocError::OutOfMemory`] from `LinuxLike` when `len` is 0 or the
+    ///   mmap region is exhausted. The region is empty unless the runtime
+    ///   was built with `linux_stack`.
     pub fn host_alloc(&mut self, len: u64) -> Result<u64, AllocError> {
         let op = CapCheck::MemAlloc { len };
         let decision = self.mediator.check(op);
@@ -715,54 +820,66 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
         }
     }
 
-    /// Release an allocation made via [`host_alloc`](Self::host_alloc).
-    /// LIFO with respect to other live host allocations.
+    /// Release an allocation made by [`host_alloc`](Self::host_alloc).
+    /// Forwards to [`SyscallHandler::host_free`] without a capability check.
+    /// `LinuxLike` reclaims address space only when `addr` is the most
+    /// recent live allocation, so free in reverse allocation order;
+    /// out-of-order frees leak address space for the runtime's lifetime.
     pub fn host_free(&mut self, addr: u64, len: u64) {
         self.syscalls.host_free(addr, len);
     }
 }
 
 impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
-    /// Read-only view of the guest CPU state (`x`/`f` registers, PC,
-    /// CSRs, instret counter).
+    /// The guest CPU state: integer and FP registers, PC, CSRs, and
+    /// `instret`. `instret` equals the cumulative retired-instruction count
+    /// as of the end of the last run.
     pub fn cpu(&self) -> &Cpu64 {
         &self.cpu
     }
 
-    /// Mutable view of the guest CPU state. Useful for setting up
-    /// custom entry conditions before `run` / `run_slice`.
+    /// Mutable guest CPU state, for example to set registers or the PC
+    /// before a run. Writing `instret` has no lasting effect: each run
+    /// overwrites it from the limit counters.
     pub fn cpu_mut(&mut self) -> &mut Cpu64 {
         &mut self.cpu
     }
 
-    /// Mutable access to the backing memory. Embedders can scribble
-    /// into guest memory directly with this — pair with `read_guest`
-    /// / `write_guest` for permission-checked bulk ops.
+    /// The guest memory backend. Accesses through it are subject to the
+    /// backend's own bounds and permission checks but not to capability
+    /// checks. Code executed by the predecoded interpreter and the JIT is
+    /// decoded from the module's ELF bytes, so writing to code pages here
+    /// does not change what those engines execute.
     pub fn mem(&mut self) -> &mut M {
         &mut self.mem
     }
 
-    /// Cumulative native AOT entries through this module-shared image.
-    ///
-    /// The counter is shared across runtimes instantiated from the same
-    /// module. Zero means no image is installed or no covered PC ran yet.
+    /// Number of entries into native AOT code, counted on the
+    /// module-shared image and therefore summed over every runtime built
+    /// from the same module. Zero if no image is installed. Requires
+    /// `cranelift` on x86-64.
     #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
     #[must_use]
     pub fn aot_entries(&self) -> u64 {
         self.aot_image.as_ref().map_or(0, |image| image.entries())
     }
 
-    /// Guest instructions retired in AOT code when `RISKY_AOT_STATS` is
-    /// enabled before installing the module image.
+    /// Guest instructions retired inside AOT code, summed over every
+    /// runtime built from the same module. Counted only if the
+    /// `RISKY_AOT_STATS` environment variable was set when the image was
+    /// installed; otherwise 0. Requires `cranelift` on x86-64.
     #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
     #[must_use]
     pub fn aot_retired(&self) -> u64 {
         self.aot_image.as_ref().map_or(0, |image| image.retired())
     }
 
-    /// Read `len` bytes from guest memory at `addr`. Requires `R`
-    /// permission on every covered address. Returns a fresh `Vec<u8>`;
-    /// for zero-copy reads use [`Runtime::mem`] directly.
+    /// Copy `len` bytes of guest memory starting at `addr`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Trap::LoadFault`] with the current PC and the start
+    /// `addr` if any byte is unmapped or not readable.
     pub fn read_guest(&self, addr: u64, len: usize) -> Result<Vec<u8>, Trap> {
         let mut buf = vec![0u8; len];
         self.mem
@@ -774,8 +891,13 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
         Ok(buf)
     }
 
-    /// Write `src` to guest memory starting at `addr`. Requires `W`
-    /// permission on every covered address.
+    /// Copy `src` into guest memory starting at `addr`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Trap::StoreFault`] with the current PC and the start
+    /// `addr` if any byte is unmapped or not writable. Bytes before the
+    /// faulting address may already have been written.
     pub fn write_guest(&mut self, addr: u64, src: &[u8]) -> Result<(), Trap> {
         self.mem
             .write_bytes(addr, src)
@@ -785,9 +907,9 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
             })
     }
 
-    /// Mutate the resource [`Limits`] in-place. Embedders use this to
-    /// tighten or relax bounds between runs without rebuilding the
-    /// whole `RuntimeConfig`.
+    /// Mutable access to the configured [`Limits`]. Changes apply from the
+    /// next checkpoint. The cumulative counters are not reset; use
+    /// [`reset_limits`](Self::reset_limits) for that.
     pub fn limits_mut(&mut self) -> &mut Limits {
         &mut self.cfg.limits
     }
@@ -823,18 +945,16 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
         self.limit_state = state.clone();
     }
 
-    /// Read-only view of the cumulative limit counters
-    /// (retired/syscalls/output bytes/wall start). Updates after each
-    /// `run` / `run_slice` invocation.
+    /// Cumulative limit counters. Updated when a run returns, not while it
+    /// executes.
     pub fn limit_state(&self) -> &LimitState {
         &self.limit_state
     }
 
-    /// Restart the budget without touching CPU or memory. Resets
-    /// retired/syscalls/output_bytes to 0 and `wall_start` to now.
-    /// Useful when an embedder wants to continue a guest past a hit
-    /// `LimitReached` (e.g. with a freshly-granted budget) without
-    /// snapshotting.
+    /// Reset the cumulative counters to zero and restart the wall clock,
+    /// without touching CPU or memory. After a [`RunOutcome::LimitReached`],
+    /// this lets the guest continue from where it stopped on the next run.
+    /// `cpu().instret` is also reset by the next run.
     pub fn reset_limits(&mut self) {
         self.limit_state = LimitState::new();
     }
@@ -855,24 +975,39 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
         }
     }
 
-    /// Consult the capability mediator before a boundary-crossing
-    /// syscall, firing the `on_cap_check` audit hook for the (single) final
-    /// decision. Also checks `openat` path scope: even when the `File` *kind*
-    /// is granted, the target path must match a granted `Cap::File` pattern.
-    /// When [`RuntimeConfig::halt_on_cap_deny`] is set, a `Deny` from
-    /// either check escalates to `Halt` — the audit hook sees the final
-    /// (escalated) decision.
+    /// Consult the capability mediator before a boundary-crossing syscall,
+    /// then check the path argument of file syscalls, and fire the
+    /// `on_cap_check` audit hook once with the final decision.
+    ///
+    /// When the mediator allows `openat`, `unlinkat`, or the path form of
+    /// `newfstatat`, the guest path must also be covered by one granted
+    /// [`Cap::File`](crate::Cap::File) with the operations the call needs
+    /// (see [`file_syscall_needs`]); the path is normalized first. The call
+    /// is denied if the path cannot be read as a NUL-terminated UTF-8 string
+    /// of at most 4095 bytes, or if it is relative to a directory descriptor
+    /// other than `AT_FDCWD`, because its target cannot be determined. When
+    /// [`RuntimeConfig::halt_on_cap_deny`] is set, a `Deny` from either check
+    /// escalates to `Halt`; the audit hook sees the escalated decision.
     fn gate_syscall(&self, nr: u64, args: &[u64; 6]) -> CapDecision {
         let op = CapCheck::Syscall { nr, args: *args };
         let mut decision = self.mediator.check(op);
-        if matches!(decision, CapDecision::Allow) && nr == 56 {
-            // openat(dirfd, pathname, flags, mode): a1 is the path pointer.
-            if let Some(path) = self.read_cstr(args[1]) {
-                if !self.cfg.caps.allows_file_path(&path) {
-                    decision = CapDecision::Deny(DenyReason::OutOfScope {
-                        detail: format!("openat path `{path}` outside granted Cap::File scope"),
-                    });
+        if matches!(decision, CapDecision::Allow)
+            && let Some((name, path_ptr, ops)) = file_syscall_needs(nr, args)
+        {
+            const AT_FDCWD: i32 = -100;
+            let deny = |detail: String| CapDecision::Deny(DenyReason::OutOfScope { detail });
+            match self.read_cstr(path_ptr) {
+                None => decision = deny(format!("{name} path is not a readable UTF-8 string")),
+                Some(path) if !path.starts_with('/') && args[0] as i32 != AT_FDCWD => {
+                    decision =
+                        deny(format!("{name} path `{path}` is relative to a directory descriptor"));
                 }
+                Some(path) if !self.cfg.caps.allows_file(&path, ops) => {
+                    decision = deny(format!(
+                        "{name} path `{path}` needs {ops:?}, outside the granted Cap::File scope"
+                    ));
+                }
+                Some(_) => {}
             }
         }
         if self.cfg.halt_on_cap_deny {
@@ -884,6 +1019,31 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
             t.on_cap_check(&op, &decision);
         }
         decision
+    }
+
+    /// For `write` (64) or `writev` (66) to standard output or standard
+    /// error, the number of bytes the guest asks to write; `None` for every
+    /// other call. `writev` lengths are summed from the guest's iovec array;
+    /// an unreadable entry counts as 0 bytes, since the handler then fails
+    /// the call without writing it.
+    fn stdio_write_len(&self, nr: u64, args: &[u64; 6]) -> Option<u64> {
+        if args[0] != 1 && args[0] != 2 {
+            return None;
+        }
+        match nr {
+            64 => Some(args[2]),
+            66 => {
+                let count = args[2].min(1024);
+                let total = (0..count)
+                    .map(|i| {
+                        let entry = args[1].wrapping_add(i * 16).wrapping_add(8);
+                        self.mem.read_u64(entry).unwrap_or(0)
+                    })
+                    .fold(0u64, u64::saturating_add);
+                Some(total)
+            }
+            _ => None,
+        }
     }
 
     /// Read a NUL-terminated C string from guest memory (capped at 4096
@@ -925,6 +1085,17 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
             }
             CapDecision::Allow => {}
         }
+        let output = self.stdio_write_len(nr, &args);
+        if let Some(requested) = output {
+            let limit = self.cfg.limits.output_byte_limit;
+            if limit != 0 && state.output_bytes.saturating_add(requested) > limit {
+                // The write would exceed the budget: end the run before the
+                // handler copies or captures any of it.
+                self.finalize_run_state(state);
+                self.trace_limit("output_byte_limit");
+                return Some(RunOutcome::LimitReached("output_byte_limit"));
+            }
+        }
         let ctx = SyscallContext {
             cpu: &mut self.cpu,
             mem: &mut self.mem,
@@ -933,6 +1104,12 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
         };
         match self.syscalls.dispatch(ctx) {
             SyscallOutcome::Continue => {
+                if output.is_some() {
+                    let written = self.cpu.x(10) as i64;
+                    if written > 0 {
+                        state.output_bytes = state.output_bytes.saturating_add(written as u64);
+                    }
+                }
                 self.cpu.pc = self.cpu.pc.wrapping_add(4);
                 state.retired += 1;
                 None
@@ -944,13 +1121,16 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
         }
     }
 
-    /// Run using the predecoded fast interpreter.
+    /// Run with the predecoded interpreter until an outcome is reached,
+    /// regardless of [`RuntimeConfig::engine`].
     ///
-    /// Semantics are identical to [`Self::run`]; the only difference is the
-    /// hot-path uses pre-decoded `Instr` slots and amortizes the limit /
-    /// `tohost` checks across batches of `BATCH` retired instructions.
-    /// Falls back to per-instruction `step_fast` (and ultimately `step`)
-    /// when PC enters a non-predecoded region.
+    /// Instructions are taken from the slots decoded when the module was
+    /// built; PCs outside the predecoded executable segments use the
+    /// reference step. Instruction semantics match [`run`](Self::run), but
+    /// limits and `tohost` are checked only every 256 retired instructions
+    /// and after each `ECALL`, so `instruction_limit` can be exceeded by up
+    /// to one batch. Returns every [`RunOutcome`] variant under the same
+    /// conditions as `run`.
     pub fn run_fast(&mut self) -> RunOutcome {
         // Batch size for amortizing the outer-loop limit + tohost checks.
         // Tradeoff: larger = less overhead but coarser limit precision.
@@ -1034,7 +1214,20 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
         }
     }
 
-    /// Run until exit, trap, limit, or test signal.
+    /// Run with the reference interpreter until an outcome is reached,
+    /// regardless of [`RuntimeConfig::engine`].
+    ///
+    /// Limits are checked before every instruction, so `instruction_limit`
+    /// is exact. In [`RunMode::TestRunner`], `tohost` is polled after every
+    /// instruction. Execution resumes from the current CPU state, so a
+    /// runtime that stopped with [`RunOutcome::LimitReached`] continues
+    /// after [`reset_limits`](Self::reset_limits) or a limit increase.
+    ///
+    /// Returns [`RunOutcome::Exited`] when the handler exits,
+    /// [`RunOutcome::Trapped`] on an unhandled trap,
+    /// [`RunOutcome::LimitReached`] at a limit, [`RunOutcome::Halted`] when
+    /// a syscall is halted by the capability gate, and
+    /// [`RunOutcome::TestSignal`] in test-runner mode.
     pub fn run(&mut self) -> RunOutcome {
         let mut state = self.limit_state.clone();
         loop {
@@ -1123,10 +1316,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
             RunOutcome::Exited(c) => CallResult::Exited(c),
             RunOutcome::LimitReached(s) => CallResult::LimitReached(s),
             RunOutcome::Halted(r) => CallResult::Halted(r),
-            RunOutcome::TestSignal { raw } => CallResult::Trapped(Trap::IllegalInstruction {
-                pc: self.cpu.pc,
-                raw: raw as u32,
-            }),
+            RunOutcome::TestSignal { raw } => CallResult::TestSignal { raw },
         }
     }
 }
@@ -1137,11 +1327,14 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
 // exclusive by `cfg`, so there is no overlap.
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 impl<H: SyscallHandler, M: JitBackend> Runtime<H, M> {
-    /// Run using the engine selected by [`RuntimeConfig::engine`].
+    /// Run with the engine selected by [`RuntimeConfig::engine`]:
+    /// `Reference` calls [`run`](Self::run), `Fast` calls
+    /// [`run_fast`](Self::run_fast), and `Jit` calls the backend's
+    /// `run_jit`. Outcomes and limit precision are those of the selected
+    /// engine.
     ///
-    /// `Reference` → [`run`](Self::run), `Fast` → [`run_fast`](Self::run_fast),
-    /// `Jit` → [`run_jit`](Self::run_jit). For one-off engine choice
-    /// without touching the config, call those methods directly.
+    /// With the `jit` feature on x86-64 or AArch64, this method is
+    /// available only for memory backends that implement [`JitBackend`].
     pub fn run_engine(&mut self) -> RunOutcome {
         match self.cfg.engine {
             Engine::Reference => self.run(),
@@ -1150,16 +1343,23 @@ impl<H: SyscallHandler, M: JitBackend> Runtime<H, M> {
         }
     }
 
-    /// Call a guest function and run it to completion under the
-    /// configured [`Engine`]. Resolves `target` to a PC, places up to 8
-    /// `u64` arguments in `a0..a7` (RISC-V calling convention), installs
-    /// [`CALL_RETURN_SENTINEL`] in `ra`, and runs until the guest
-    /// returns to the sentinel — at which point the fetch faults and we
-    /// report [`CallResult::Returned`].
+    /// Call a guest function and run it with the configured [`Engine`].
     ///
-    /// Works with any handler `H` and either memory backend `M`. Other
-    /// exits (exit syscall, trap, limit) surface as their own
-    /// `CallResult` variants.
+    /// Resolves `target` to a PC, writes `args[0..8]` to `a0..a7` (extra
+    /// arguments are ignored), sets `ra` to [`CALL_RETURN_SENTINEL`], sets
+    /// the PC, and runs. When the function returns, the fetch from the
+    /// sentinel faults and the call reports [`CallResult::Returned`] with
+    /// `a0` and `a1`. No other registers are reset: `sp`, `gp`, `tp`, and
+    /// memory are whatever the previous run or construction left. Limit
+    /// counters are cumulative across calls.
+    ///
+    /// Other outcomes map one-to-one to [`CallResult`] variants, including
+    /// [`RunOutcome::TestSignal`] to [`CallResult::TestSignal`].
+    ///
+    /// # Errors
+    ///
+    /// [`CallError::UnknownSymbol`] if a [`CallTarget::Symbol`] is not in the
+    /// module's symbol table. The guest state is unchanged in that case.
     pub fn call(
         &mut self,
         module: &Module,
@@ -1174,9 +1374,10 @@ impl<H: SyscallHandler, M: JitBackend> Runtime<H, M> {
 
 #[cfg(not(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64"))))]
 impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
-    /// Run using the engine selected by [`RuntimeConfig::engine`].
-    /// `Engine::Jit` falls back to the fast interpreter on targets
-    /// without a native JIT backend.
+    /// Run with the engine selected by [`RuntimeConfig::engine`]:
+    /// `Reference` calls [`run`](Self::run); `Fast` and `Jit` call
+    /// [`run_fast`](Self::run_fast), because this build has no native JIT
+    /// (the `jit` feature is off or the host is not x86-64 or AArch64).
     pub fn run_engine(&mut self) -> RunOutcome {
         match self.cfg.engine {
             Engine::Reference => self.run(),
@@ -1184,9 +1385,24 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
         }
     }
 
-    /// Call a guest function and run it under the configured [`Engine`].
-    /// See the native-JIT variant for full semantics. `Engine::Jit`
-    /// runs via the fast interpreter here.
+    /// Call a guest function and run it with the configured [`Engine`]
+    /// (`Engine::Jit` uses the predecoded interpreter in this build).
+    ///
+    /// Resolves `target` to a PC, writes `args[0..8]` to `a0..a7` (extra
+    /// arguments are ignored), sets `ra` to [`CALL_RETURN_SENTINEL`], sets
+    /// the PC, and runs. When the function returns, the fetch from the
+    /// sentinel faults and the call reports [`CallResult::Returned`] with
+    /// `a0` and `a1`. No other registers are reset: `sp`, `gp`, `tp`, and
+    /// memory are whatever the previous run or construction left. Limit
+    /// counters are cumulative across calls.
+    ///
+    /// Other outcomes map one-to-one to [`CallResult`] variants, including
+    /// [`RunOutcome::TestSignal`] to [`CallResult::TestSignal`].
+    ///
+    /// # Errors
+    ///
+    /// [`CallError::UnknownSymbol`] if a [`CallTarget::Symbol`] is not in the
+    /// module's symbol table. The guest state is unchanged in that case.
     pub fn call(
         &mut self,
         module: &Module,
@@ -1199,51 +1415,58 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     }
 }
 
-/// Where to enter when calling a guest function via [`Runtime::call`].
+/// Entry point for [`Runtime::call`].
 #[derive(Debug, Clone)]
 pub enum CallTarget<'a> {
-    /// Absolute guest PC to jump to.
+    /// Absolute guest PC. Not validated before the run starts.
     Addr(u64),
-    /// Symbol name; resolved against the [`Module`]'s symbol table.
+    /// Name looked up with [`Module::symbol`].
     Symbol(&'a str),
 }
 
-/// Magic return-address installed in `ra` for [`Runtime::call`]. The
-/// guest's eventual `ret` lands here and faults on instruction fetch,
-/// which we interpret as a successful function return.
+/// Return address that [`Runtime::call`] places in `ra`.
 ///
-/// Chosen to be 8-byte aligned and unlikely to overlap any real mapping.
+/// When the guest returns, fetching from this address faults with
+/// [`Trap::InstructionFault`], which the call path reports as
+/// [`CallResult::Returned`]. The address must not be mapped in guest memory;
+/// if a guest maps it, a return to it is not detected.
 pub const CALL_RETURN_SENTINEL: u64 = 0xdead_beef_dead_be00;
 
 /// Outcome of [`Runtime::call`].
 #[derive(Debug, Clone)]
 pub enum CallResult {
-    /// Guest returned. `a0`/`a1` carry the return values per the RISC-V
-    /// calling convention.
+    /// The function returned to [`CALL_RETURN_SENTINEL`].
     Returned {
-        /// First return-value register.
+        /// Value of `a0` at return (the first return register).
         a0: u64,
-        /// Second return-value register (used for tuple returns).
+        /// Value of `a1` at return (the second return register).
         a1: u64,
     },
-    /// Guest called `exit` mid-function.
+    /// The handler exited before the function returned; see
+    /// [`RunOutcome::Exited`].
     Exited(i32),
-    /// Guest tripped a trap we don't translate to a return — illegal
-    /// instr, misaligned, etc.
+    /// An unhandled trap other than the return fetch; see
+    /// [`RunOutcome::Trapped`].
     Trapped(Trap),
-    /// Hit a resource limit before returning.
+    /// A limit was reached before the function returned; see
+    /// [`RunOutcome::LimitReached`].
     LimitReached(&'static str),
-    /// The capability layer hard-aborted the call — see
+    /// A syscall was halted by the capability gate; see
     /// [`RunOutcome::Halted`].
     Halted(DenyReason),
+    /// Only in [`RunMode::TestRunner`]: the `tohost` word became non-zero
+    /// before the function returned; see [`RunOutcome::TestSignal`].
+    TestSignal {
+        /// Raw value read from `tohost`.
+        raw: u64,
+    },
 }
 
-/// Errors from [`Runtime::call`] before the guest runs (e.g. symbol
-/// lookup). For runtime outcomes (`Exited`/`Trapped`/`LimitReached`),
-/// see [`CallResult`].
+/// Errors that prevent [`Runtime::call`] from starting the guest. Outcomes
+/// of a started call are reported as [`CallResult`].
 #[derive(Debug, thiserror::Error)]
 pub enum CallError {
-    /// The requested symbol wasn't in the module's export table.
+    /// The symbol is not in the module's ELF symbol table.
     #[error("symbol `{0}` not found in module")]
     UnknownSymbol(String),
 }
@@ -1262,12 +1485,17 @@ impl From<ExitReason> for RunOutcome {
 
 #[cfg(not(feature = "linux"))]
 impl Runtime<DefaultHandler> {
-    /// Construct an interpreter instance with a deny-all host handler.
+    /// Construct a runtime with [`DefaultHandler`] (deny-all in this build)
+    /// and [`ContigArena`] memory.
+    ///
+    /// # Errors
+    ///
+    /// See [`Runtime::instantiate_with`].
     pub fn instantiate(module: &Module, cfg: RuntimeConfig) -> Result<Self, RuntimeError> {
         Self::instantiate_with(module, cfg, DefaultHandler::default())
     }
 
-    /// Start a builder with no implicit Linux environment.
+    /// A [`RuntimeBuilder`] with [`RuntimeConfig::default`].
     #[must_use]
     pub fn builder() -> RuntimeBuilder {
         RuntimeBuilder::new()
@@ -1284,3 +1512,49 @@ pub use linux::Snapshot;
 mod accelerated;
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub use accelerated::JitBackend;
+
+/// For a syscall whose path argument is checked against
+/// [`Cap::File`](crate::Cap::File), return its name, the guest address of
+/// the path, and the file operations it needs. Returns `None` for other
+/// syscalls and for `newfstatat` on a descriptor (`AT_EMPTY_PATH`), whose
+/// access was checked when the descriptor was opened.
+///
+/// | Syscall | Operations |
+/// | --- | --- |
+/// | `openat` with `O_RDONLY` | read |
+/// | `openat` with `O_WRONLY` | write |
+/// | `openat` with `O_RDWR` | read and write |
+/// | `openat` with `O_CREAT`, `O_TRUNC`, or `O_APPEND` | adds write |
+/// | `openat` with `O_PATH` | stat |
+/// | `unlinkat` | write |
+/// | `newfstatat` with a path | stat |
+fn file_syscall_needs(nr: u64, args: &[u64; 6]) -> Option<(&'static str, u64, FileOps)> {
+    const O_ACCMODE: u64 = 0o3;
+    const O_CREAT: u64 = 0o100;
+    const O_TRUNC: u64 = 0o1000;
+    const O_APPEND: u64 = 0o2000;
+    const O_PATH: u64 = 0o10000000;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    let none = FileOps { read: false, write: false, stat: false };
+    match nr {
+        56 => {
+            let flags = args[2];
+            let ops = if flags & O_PATH != 0 {
+                FileOps { stat: true, ..none }
+            } else {
+                let mode = flags & O_ACCMODE;
+                FileOps {
+                    read: mode == 0 || mode == 2,
+                    write: mode != 0 || flags & (O_CREAT | O_TRUNC | O_APPEND) != 0,
+                    stat: false,
+                }
+            };
+            Some(("openat", args[1], ops))
+        }
+        35 => Some(("unlinkat", args[1], FileOps { write: true, ..none })),
+        79 if args[3] & AT_EMPTY_PATH == 0 => {
+            Some(("newfstatat", args[1], FileOps { stat: true, ..none }))
+        }
+        _ => None,
+    }
+}

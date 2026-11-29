@@ -1,44 +1,47 @@
-//! Deterministic record and replay.
+//! Record a run and check that a re-run reproduces it (`audit` and `linux`
+//! features).
 //!
-//! [`record`] runs a guest once and captures a [`Recording`]: its output,
-//! retired-instruction count, and the tamper-evident audit-chain head.
-//! [`replay`] re-runs the same guest and asserts it reproduces that recording
-//! bit-for-bit. For a deterministic configuration (a seeded [`RngSource`](crate::RngSource), no
-//! wall-clock reads) this is exact — which is exactly the re-execution a
-//! blockchain validator performs, and the "replay the exact run in front of the
-//! security team" property the capsule product promises.
+//! [`record`] runs a guest once and returns a [`Recording`] of its captured
+//! stdout, retired-instruction count, outcome code, and audit-chain head.
+//! [`replay`] runs it again and reports the first of those that differs.
 //!
-//! The caller supplies a `make_cfg` closure that builds a *fresh*
-//! [`RuntimeConfig`] each call, so record and replay run identical setups. A
-//! divergence in output, instret, or audit head is located by
-//! [`ReplayVerdict`].
+//! Both use [`Runtime::instantiate`] (a fresh `LinuxLike` handler with an
+//! empty virtual filesystem and `passthrough_io` off) and the **reference
+//! interpreter** ([`Runtime::run`]), whatever engine `make_cfg` selects. Any
+//! tracer in the configuration is replaced by the recording's [`AuditLog`].
+//! `LinuxLike`'s clock and `getrandom` return zeros, so runs with this
+//! handler are reproducible unless the guest depends on something else, such
+//! as the wall-clock limit. Stderr and final memory are not compared.
 
 use std::sync::Arc;
 
 use crate::audit_chain::{AuditEvent, AuditLog};
 use crate::{Module, RunOutcome, Runtime, RuntimeConfig};
 
-/// A captured deterministic run.
+/// Observations from one run by [`record`] or [`replay`].
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Recording {
-    /// Tool / capsule name recorded in the audit invocation event.
+    /// Name stored in the first audit record ([`AuditEvent::Invocation`]).
     pub name: String,
-    /// Captured stdout.
+    /// Captured guest stdout.
     pub output: Vec<u8>,
-    /// Retired instructions.
+    /// Retired instructions at the end of the run.
     pub instret: u64,
-    /// Audit-chain head hash.
+    /// Head of the run's audit chain: an `Invocation` record, then the
+    /// tracer events, then an `Outcome` record.
     pub audit_head: [u8; 32],
-    /// Outcome code.
+    /// The exit code for [`RunOutcome::Exited`]; `-2` for `LimitReached`,
+    /// `-3` for `Halted`, and `-1` for any other outcome.
     pub code: i64,
 }
 
-/// The result of comparing a replay to its recording.
+/// Result of [`replay`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ReplayVerdict {
-    /// The replay reproduced the recording exactly.
+    /// `instret`, `output`, `code`, and `audit_head` all matched.
     Match,
-    /// The replay diverged in the named field.
+    /// The first field that differed, checked in the order `"instret"`,
+    /// `"output"`, `"code"`, `"audit_head"`.
     Diverged(&'static str),
 }
 
@@ -74,13 +77,26 @@ fn run_once<F: Fn() -> RuntimeConfig>(module: &Module, make_cfg: F, name: &str) 
     }
 }
 
-/// Run the guest once and capture a [`Recording`].
+/// Run `module` once with `make_cfg()` and return what was observed.
+///
+/// See the module docs for how the runtime is configured.
+///
+/// # Panics
+///
+/// Panics if runtime construction fails, for example when the manifest is
+/// not satisfied or the ELF does not fit the configured memory.
 pub fn record<F: Fn() -> RuntimeConfig>(module: &Module, make_cfg: F, name: &str) -> Recording {
     run_once(module, make_cfg, name)
 }
 
-/// Re-run the guest and compare against `rec`. Returns [`ReplayVerdict::Match`]
-/// on an exact reproduction, else the first field that diverged.
+/// Run `module` again with `make_cfg()` and compare the result with `rec`.
+///
+/// `name` is part of the audit chain, so it must equal the name used for
+/// `rec`, or the verdict is `Diverged("audit_head")`.
+///
+/// # Panics
+///
+/// Panics if runtime construction fails, as for [`record`].
 #[must_use]
 pub fn replay<F: Fn() -> RuntimeConfig>(
     module: &Module,

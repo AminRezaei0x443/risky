@@ -1,18 +1,25 @@
-//! Host-call ABI. No Linux implementation or ambient host access.
+//! Contract for servicing guest `ECALL`s.
+//!
+//! The run loop that drives the interpreter passes each [`Trap::EnvCall`] to
+//! a [`SyscallHandler`]. This module defines only the types; it contains no
+//! Linux implementation and performs no host I/O.
+//!
+//! [`Trap::EnvCall`]: crate::Trap::EnvCall
 
 use crate::{Cpu64, GuestMemory};
 
-/// Host-side allocation failure.
+/// Reason a host-driven allocation ([`SyscallHandler::host_alloc`]) failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AllocError {
-    /// Guest mmap region is full (or otherwise refused the allocation).
+    /// The handler's guest allocation region has no room for the request, or
+    /// the handler refused it for another reason.
     OutOfMemory,
-    /// Handler doesn't implement host-driven allocation. The
-    /// [`SyscallHandler`] default returns this; concrete handlers like
-    /// a Linux adapter override to do real mmap-backed allocation.
+    /// The handler does not implement host-driven allocation. The default
+    /// [`SyscallHandler::host_alloc`] returns this.
     Unsupported,
-    /// Allocation denied by the runtime's capability mediator. The
-    /// embedder hasn't granted the required `Cap::Mem`.
+    /// The embedder's capability policy does not permit the allocation.
+    /// `risky-runtime` returns this when `Cap::Mem` is not granted, without
+    /// calling the handler.
     Denied,
 }
 
@@ -28,46 +35,63 @@ impl core::fmt::Display for AllocError {
 
 impl core::error::Error for AllocError {}
 
-/// Outcome of a syscall invocation.
+/// Result of [`SyscallHandler::dispatch`].
 #[derive(Clone, Debug)]
 pub enum SyscallOutcome {
-    /// Syscall completed; return value already placed in `a0`; resume.
+    /// The syscall finished and any return value has been written to the
+    /// guest's registers (normally `a0`). The caller advances `pc` past the
+    /// `ECALL` and resumes the guest.
     Continue,
-    /// Guest asked to exit.
+    /// The guest asked to exit with this status code. The caller stops
+    /// running the guest.
     Exit(i32),
 }
 
+/// The state passed to [`SyscallHandler::dispatch`] for one `ECALL`.
 pub struct SyscallContext<'a> {
+    /// The calling hart. `pc` holds the address of the `ECALL`; the caller,
+    /// not the handler, advances it after [`SyscallOutcome::Continue`]
+    /// (`risky-runtime` adds 4). The handler writes return values here, for
+    /// example `cpu.set_x(10, value)` for `a0`.
     pub cpu: &'a mut Cpu64,
+    /// Guest memory, for reading and writing syscall buffers.
     pub mem: &'a mut dyn GuestMemory,
+    /// Syscall number, taken from `a7` (`x17`).
     pub nr: u64,
+    /// Syscall arguments, taken from `a0`-`a5` (`x10`-`x15`) in order.
     pub args: [u64; 6],
 }
 
+/// Services guest `ECALL`s and host-driven allocations for one guest.
 pub trait SyscallHandler {
+    /// Handle the `ECALL` described by `ctx` and say whether the guest
+    /// continues or exits.
     fn dispatch(&mut self, ctx: SyscallContext<'_>) -> SyscallOutcome;
 
-    /// Host-driven anonymous allocation in guest memory. Used by
-    /// `Runtime::typed_call` to stage buffer arguments (`&[u8]`,
-    /// `&str`) without requiring the guest to export an allocator.
+    /// Allocate `len` bytes of guest memory on behalf of the host and return
+    /// the guest address of the allocation.
     ///
-    /// Default returns [`AllocError::Unsupported`] — custom handlers
-    /// without an mmap-equivalent inherit this and reject buffer args
-    /// at typed_call time. a Linux adapter overrides to carve from the
-    /// guest's mmap region.
+    /// `risky-runtime` uses this to place buffer arguments (`&[u8]`, `&str`)
+    /// for typed calls into guest memory without requiring the guest to export
+    /// an allocator. The default implementation returns
+    /// [`AllocError::Unsupported`], so handlers that do not override it cannot
+    /// receive buffer arguments.
     fn host_alloc(&mut self, _len: u64) -> Result<u64, AllocError> {
         Err(AllocError::Unsupported)
     }
 
-    /// Release an allocation previously returned by
-    /// [`host_alloc`](Self::host_alloc). Default is a no-op.
+    /// Release the `len` bytes at `addr` previously returned by
+    /// [`host_alloc`](Self::host_alloc). The default implementation does
+    /// nothing.
     fn host_free(&mut self, _addr: u64, _len: u64) {}
 
-    /// Configure the guest heap/mmap layout computed by the loader.
-    /// Called once at instantiate so a handler that services `brk`/`mmap`
-    /// (like a Linux adapter) knows the region bounds. Default is a no-op
-    /// for handlers that don't manage guest memory.
-    ///
+    /// Receive the guest memory layout computed by the loader: the initial
+    /// program break `brk_base`, the highest allowed program break `brk_max`,
+    /// and the bounds `mmap_floor` and `mmap_top` of the region reserved for
+    /// `mmap`. `risky-runtime` calls this once while constructing a runtime,
+    /// before the guest runs, so that a handler servicing `brk` and `mmap`
+    /// knows where those regions are. The default implementation does
+    /// nothing.
     fn configure_layout(
         &mut self,
         _brk_base: u64,
@@ -78,7 +102,10 @@ pub trait SyscallHandler {
     }
 }
 
-/// Deny everything. Useful for sandbox-only profiles.
+/// Handler that fails every syscall: [`dispatch`](SyscallHandler::dispatch)
+/// writes -1 (`-EPERM` in the Linux convention) to `a0` and returns
+/// [`SyscallOutcome::Continue`]. It never exits the guest and does not support
+/// host-driven allocation.
 #[derive(Default, Debug)]
 pub struct Deny;
 
@@ -89,7 +116,9 @@ impl SyscallHandler for Deny {
     }
 }
 
-/// Extract syscall number from `a7` and args from `a0..a5`.
+/// Read a syscall request from `cpu` using the RISC-V Linux convention: the
+/// number from `a7` (`x17`) and six arguments from `a0`-`a5` (`x10`-`x15`).
+/// Returns `(number, [a0, a1, a2, a3, a4, a5])`.
 pub fn extract_args(cpu: &Cpu64) -> (u64, [u64; 6]) {
     let nr = cpu.x(17);
     let args = [

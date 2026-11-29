@@ -1,54 +1,45 @@
-//! Intra-block CSE + load forwarding.
+//! Common-subexpression elimination and store-to-load forwarding within one
+//! IR block.
 //!
-//! Runs over a single IR block. Two passes are fused into one walk:
+//! [`run`] makes one forward pass over [`Block::ops`]:
 //!
-//! 1. **CSE for pure ops.** Hash each canonical pure-op shape (op
-//!    discriminant + operand ValueIds + immediate); if it's seen
-//!    before, route consumers to the original. This collapses things
-//!    like two `AddI(sp_val, 0x10)`s into one.
+//! 1. **CSE.** Each arithmetic op, `ConstI64`, and `ReadXreg` is
+//!    canonicalized (operands replaced by their representatives) and looked
+//!    up in a hash table keyed by variant, operands, and immediates. A
+//!    repeated op is replaced by the earlier one. Deduplicating `ReadXreg` is
+//!    sound because IR blocks never write guest registers before their exit.
+//! 2. **Store-to-load forwarding.** The pass remembers the last `Store`. A
+//!    later `Load` with the same canonical base value, the same `imm`, and
+//!    the same width is not performed. For `sd`→`ld` the load's uses are
+//!    redirected to the stored value. For `sw`→`lw`, `sw`→`lwu`,
+//!    `sh`→`lhu`, and `sb`→`lbu` the load is replaced by one op that
+//!    extends the stored value's low bytes (`AddIW(v, 0)` or
+//!    `AndI(v, mask)`). `sh`→`lh` and `sb`→`lb` are not forwarded.
 //!
-//! 2. **Load forwarding.** Track the most-recent `Store` per
-//!    `(base_value, imm)` key. When a later `Load` references the
-//!    same key with a compatible size, replace the Load with the
-//!    stored value — eliminating one helper call (or even an inline
-//!    ldr) per push/pop pair.
+//! Removed ops are overwritten in place (with `ConstI64(0)` when their uses
+//! are redirected), so the block keeps its length and [`ValueId`]
+//! numbering. Run [`crate::dce::run`] afterwards to delete the placeholders.
 //!
-//! Each forwarded Load gets replaced *in place* with a pure
-//! `ConstI64(0)` so the follow-up DCE pass drops it. The Load's
-//! original `pc`/`retired_before` are discarded — the Store
-//! immediately preceding it on the same value path has already
-//! retired (or it wouldn't have written), so its fault accounting
-//! supersedes.
+//! ## Aliasing rules
 //!
-//! ## Aliasing policy (intentionally conservative)
-//!
-//! Two key simplifications:
-//!
-//! - **Equal base ValueId + equal `imm` = same address.** SSA values
-//!   are immutable per definition — two ops with the same ValueId
-//!   compute the same bit pattern. If CSE collapsed `addi sp, 0x10`
-//!   into one ValueId, both load and store reference it, and we know
-//!   the addresses match. Different ValueIds we treat as "may alias"
-//!   even if they'd compute the same address at run time (the better
-//!   answer is to CSE first, then forward — which is exactly the
-//!   order here).
-//!
-//! - **Any intervening Store kills the table.** Without value-range
-//!   analysis we can't prove a later Store doesn't alias an earlier
-//!   one. So a Store clears every prior record except its own.
-//!
-//! - **Size-exact forwarding only.** A `sd` followed by `lw` returns
-//!   the sign-extended low 32 bits of the stored value, which we
-//! could materialize with an `Sxtw`-equivalent op. This pass handles the
-//!   exact-size case (`sd`→`ld`, `sw`→`lw`/`lwu`, etc.) since that's
-//!   the push-pop pattern. Mixed widths fall through.
+//! - Two accesses alias for forwarding only if they use the same base
+//!   [`ValueId`] and the same `imm`. Different values that would compute the
+//!   same address at run time are not matched; CSE runs first so that equal
+//!   address computations share a `ValueId`.
+//! - Every `Store` forgets all earlier stores, because without range
+//!   analysis any store may alias any other.
+//! - A forwarded load can no longer fault. The pass assumes that a load from
+//!   an address and width that a preceding store wrote successfully would
+//!   also succeed.
 
 use crate::ir::{Block, IrOp, LoadKind, StoreSize, Terminator, ValueId};
 use std::collections::HashMap;
 
-/// Run CSE + load-forwarding in place on `block`. Pair with
-/// [`crate::dce::run`] afterwards to clear the placeholder ops that
-/// successful forwards leave behind.
+/// Run CSE and store-to-load forwarding on `block` in place.
+///
+/// Rewrites operands of every op, the terminator, and
+/// [`live_out`](Block::live_out). Leaves `ConstI64(0)` placeholders that
+/// [`crate::dce::run`] removes.
 pub fn run(block: &mut Block) {
     let n = block.ops.len();
     if n == 0 {
@@ -113,10 +104,18 @@ pub fn run(block: &mut Block) {
             IrOp::Load { base, imm, kind, .. } => {
                 if let Some(&(stored_val, stored_size)) =
                     store_record.get(&(base, imm))
-                    && load_matches_store(stored_size, kind)
+                    && let Some(forward) = forward_store(stored_size, kind, stored_val)
                 {
-                    remap[i] = stored_val;
-                    block.ops[i] = IrOp::ConstI64(0);
+                    match forward {
+                        // `sd` → `ld`: the loaded value is the stored value.
+                        Forward::Value(v) => {
+                            remap[i] = v;
+                            block.ops[i] = IrOp::ConstI64(0);
+                        }
+                        // Narrower widths: this position now computes the
+                        // load's extension of the stored value's low bytes.
+                        Forward::Extend(op) => block.ops[i] = op,
+                    }
                     continue;
                 }
                 // Not forwardable; this Load stays as-is.
@@ -158,14 +157,30 @@ pub fn run(block: &mut Block) {
 /// Are a Store of `stored` and a Load of `loaded` the exact-same
 /// width? The pass only forwards exact-size matches; mixed widths fall
 /// through to the helper.
-fn load_matches_store(stored: StoreSize, loaded: LoadKind) -> bool {
-    matches!(
-        (stored, loaded),
-        (StoreSize::B, LoadKind::I8 | LoadKind::U8)
-            | (StoreSize::H, LoadKind::I16 | LoadKind::U16)
-            | (StoreSize::W, LoadKind::I32 | LoadKind::U32)
-            | (StoreSize::D, LoadKind::I64)
-    )
+/// How a forwarded load is replaced.
+enum Forward {
+    /// The load's value is exactly `ValueId`.
+    Value(ValueId),
+    /// The load's value is computed by this single pure op on the stored
+    /// value.
+    Extend(IrOp),
+}
+
+/// Replacement for a load of `loaded` from the bytes written by a store of
+/// `stored` with value `val`, or `None` if the pass does not forward this
+/// pair. The load sees only the stored value's low bytes, extended per the
+/// load kind. Mixed widths and the sign-extending byte and halfword loads
+/// (which would need two ops) are not forwarded.
+fn forward_store(stored: StoreSize, loaded: LoadKind, val: ValueId) -> Option<Forward> {
+    Some(match (stored, loaded) {
+        (StoreSize::D, LoadKind::I64) => Forward::Value(val),
+        // `addiw rd, rs, 0` = sign-extend the low 32 bits.
+        (StoreSize::W, LoadKind::I32) => Forward::Extend(IrOp::AddIW(val, 0)),
+        (StoreSize::W, LoadKind::U32) => Forward::Extend(IrOp::AndI(val, 0xffff_ffff)),
+        (StoreSize::H, LoadKind::U16) => Forward::Extend(IrOp::AndI(val, 0xffff)),
+        (StoreSize::B, LoadKind::U8) => Forward::Extend(IrOp::AndI(val, 0xff)),
+        _ => return None,
+    })
 }
 
 fn remap_op(op: IrOp, remap: &[ValueId]) -> IrOp {
@@ -409,6 +424,40 @@ mod tests {
         b.live_out.push((10, loaded));
         run(&mut b);
         assert_eq!(b.live_out[0].1, loaded);
+    }
+
+    fn store_then_load(size: StoreSize, kind: LoadKind) -> (Block, ValueId, ValueId) {
+        let mut b = empty_block();
+        let sp = b.push(IrOp::ReadXreg(2));
+        let v = b.push(IrOp::ReadXreg(1));
+        b.push(IrOp::Store { base: sp, val: v, imm: 0, size, pc: 0x1000, retired_before: 0 });
+        let loaded = b.push(IrOp::Load { base: sp, imm: 0, kind, pc: 0x1004, retired_before: 1 });
+        b.live_out.push((10, loaded));
+        run(&mut b);
+        (b, v, loaded)
+    }
+
+    #[test]
+    fn narrow_forwarding_applies_the_load_extension() {
+        // sw v, 0(sp); lw 0(sp) must yield sext32(v), not v itself.
+        let (b, v, loaded) = store_then_load(StoreSize::W, LoadKind::I32);
+        assert_eq!(b.live_out[0].1, loaded);
+        assert_eq!(b.ops[loaded.idx()], IrOp::AddIW(v, 0));
+
+        let (b, v, loaded) = store_then_load(StoreSize::W, LoadKind::U32);
+        assert_eq!(b.ops[loaded.idx()], IrOp::AndI(v, 0xffff_ffff));
+        let (b, v, loaded) = store_then_load(StoreSize::H, LoadKind::U16);
+        assert_eq!(b.ops[loaded.idx()], IrOp::AndI(v, 0xffff));
+        let (b, v, loaded) = store_then_load(StoreSize::B, LoadKind::U8);
+        assert_eq!(b.ops[loaded.idx()], IrOp::AndI(v, 0xff));
+    }
+
+    #[test]
+    fn sign_extending_byte_and_halfword_loads_are_not_forwarded() {
+        for (size, kind) in [(StoreSize::B, LoadKind::I8), (StoreSize::H, LoadKind::I16)] {
+            let (b, _, loaded) = store_then_load(size, kind);
+            assert!(matches!(b.ops[loaded.idx()], IrOp::Load { .. }));
+        }
     }
 
     #[test]

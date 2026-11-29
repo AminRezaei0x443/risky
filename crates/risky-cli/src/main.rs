@@ -1,4 +1,34 @@
-//! Command-line ELF execution with selectable runtime engines.
+//! `risky`: run an RV64 guest ELF from the command line.
+//!
+//! ```text
+//! risky run <elf> [--engine ref|fast|jit] [--audit] [--mem N] [--instructions N]
+//!                 [--mem-base ADDR] [--stack-top ADDR] [--no-stack] [-- guest-args...]
+//! risky test <elf> [--tohost NAME] [--mem N] [--instructions N]
+//! risky help
+//! ```
+//!
+//! **For trusted local binaries only.** `run` grants
+//! `Caps::permissive_legacy()` and forwards guest stdout and stderr to the
+//! host. Guests run on `LinuxLike` with an empty virtual filesystem, so they
+//! see no host files. The only limit is the instruction count (default
+//! 10^9, set with `--instructions`).
+//!
+//! - `run` uses the reference interpreter unless `--engine` says otherwise.
+//!   `--engine jit` needs the `jit` feature and an x86-64 or AArch64 host,
+//!   and otherwise silently uses the predecoded interpreter. The guest's
+//!   `argv[0]` is the ELF path. `--audit` prints the distinct syscall names
+//!   and any capability denials to stderr. Sizes accept `K`, `M`, and `G`
+//!   suffixes and addresses a `0x` prefix. Without `--stack-top`, the stack
+//!   ends at the top of the guest window (`--mem-base` + `--mem`, default
+//!   64 MiB); an explicit `--stack-top` must lie inside the window.
+//! - `test` runs a riscv-tests binary with the reference interpreter in
+//!   test-runner mode, watching the `tohost` symbol (or `--tohost NAME`).
+//!
+//! Exit status: the low 8 bits of the guest's exit code, as on Linux, except
+//! that a nonzero code whose low 8 bits are 0 (such as 256) gives 1; 134 on a
+//! trap; 124 at a limit; 126 on a capability halt; 0 for a passing
+//! `test` and 1 for a failing one or an unexpected test signal; 2 for usage,
+//! load, or setup errors.
 
 use risky_runtime::{
     Caps, Engine, Module, ModuleConfig, RunOutcome, Runtime, RuntimeConfig, SyscallAudit,
@@ -144,10 +174,18 @@ fn run_cmd(opts: RunOpts) -> ExitCode {
         }
     };
     let mut cfg = RuntimeConfig::default();
-    if let Some(m) = opts.mem { cfg.mem_size = m; }
-    if let Some(b) = opts.mem_base { cfg.mem_base = b; }
+    match memory_layout(&cfg, opts.mem, opts.mem_base, opts.stack_top) {
+        Ok((size, base, top)) => {
+            cfg.mem_size = size;
+            cfg.mem_base = base;
+            cfg.stack_top = top;
+        }
+        Err(e) => {
+            eprintln!("risky: {e}");
+            return ExitCode::from(2);
+        }
+    }
     if let Some(i) = opts.instructions { cfg.limits.instruction_limit = i; }
-    if let Some(s) = opts.stack_top { cfg.stack_top = s; }
     if opts.no_stack { cfg.linux_stack = false; }
     // The CLI runs trusted local binaries — grant permissive caps so the
     // default-deny doesn't block their syscalls / host_alloc.
@@ -255,11 +293,7 @@ fn report(outcome: RunOutcome, instret: u64) -> ExitCode {
     match outcome {
         RunOutcome::Exited(code) => {
             eprintln!("risky: exited {code} ({instret} instr)");
-            if code >= 0 && code <= 255 {
-                ExitCode::from(code as u8)
-            } else {
-                ExitCode::SUCCESS
-            }
+            ExitCode::from(exit_status(code))
         }
         RunOutcome::Trapped(t) => {
             eprintln!("risky: trap {t:?} ({instret} instr)");
@@ -278,6 +312,42 @@ fn report(outcome: RunOutcome, instret: u64) -> ExitCode {
             ExitCode::from(126)
         }
     }
+}
+
+/// Host exit status for a guest exit code: the low 8 bits, as on Linux, except
+/// that a nonzero code whose low 8 bits are 0 (such as 256) maps to 1, so a
+/// failing guest never reports success.
+fn exit_status(code: i32) -> u8 {
+    let low = (code & 0xff) as u8;
+    if low == 0 && code != 0 { 1 } else { low }
+}
+
+/// Resolve `(mem_size, mem_base, stack_top)` from the `run` flags. Without
+/// `--stack-top`, the stack ends at the top of the window,
+/// `mem_base + mem_size`. An explicit `--stack-top` must lie inside
+/// `(mem_base, mem_base + mem_size]`.
+fn memory_layout(
+    defaults: &RuntimeConfig,
+    mem: Option<usize>,
+    mem_base: Option<u64>,
+    stack_top: Option<u64>,
+) -> Result<(usize, u64, u64), String> {
+    let size = mem.unwrap_or(defaults.mem_size);
+    let base = mem_base.unwrap_or(defaults.mem_base);
+    if size == 0 {
+        return Err("--mem must be greater than 0".into());
+    }
+    let end = u64::try_from(size)
+        .ok()
+        .and_then(|size| base.checked_add(size))
+        .ok_or_else(|| format!("--mem-base {base:#x} + --mem {size:#x} overflows the address space"))?;
+    let top = stack_top.unwrap_or(end);
+    if top <= base || top > end {
+        return Err(format!(
+            "--stack-top {top:#x} is outside the guest memory window ({base:#x}, {end:#x}]"
+        ));
+    }
+    Ok((size, base, top))
 }
 
 fn required(v: Option<&String>, name: &str) -> Result<String, String> {
@@ -307,5 +377,46 @@ fn parse_size(v: Option<&String>) -> Result<usize, String> {
         (1, s)
     };
     let n: usize = body.parse().map_err(|e: std::num::ParseIntError| e.to_string())?;
-    Ok(n * mult)
+    n.checked_mul(mult).ok_or_else(|| format!("size {s} is too large"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_status_never_reports_success_for_a_nonzero_code() {
+        assert_eq!(exit_status(0), 0);
+        assert_eq!(exit_status(3), 3);
+        assert_eq!(exit_status(255), 255);
+        assert_eq!(exit_status(-1), 255);
+        assert_eq!(exit_status(257), 1);
+        // Previously these all exited 0.
+        assert_eq!(exit_status(256), 1);
+        assert_eq!(exit_status(-256), 1);
+        assert_eq!(exit_status(i32::MIN), 1);
+    }
+
+    #[test]
+    fn stack_follows_the_memory_window() {
+        let d = RuntimeConfig::default();
+        // Previously `--mem 16M` kept the 64 MiB default stack top.
+        assert_eq!(memory_layout(&d, Some(16 << 20), None, None), Ok((16 << 20, 0, 16 << 20)));
+        assert_eq!(
+            memory_layout(&d, Some(1 << 20), Some(0x8000_0000), None),
+            Ok((1 << 20, 0x8000_0000, 0x8010_0000))
+        );
+        assert_eq!(memory_layout(&d, None, None, Some(0x1000)), Ok((d.mem_size, 0, 0x1000)));
+    }
+
+    #[test]
+    fn invalid_layouts_are_rejected() {
+        let d = RuntimeConfig::default();
+        assert!(memory_layout(&d, Some(16 << 20), None, Some(64 << 20)).is_err());
+        assert!(memory_layout(&d, Some(1 << 20), Some(0x1000), Some(0x1000)).is_err());
+        assert!(memory_layout(&d, Some(0), None, None).is_err());
+        assert!(memory_layout(&d, Some(1 << 20), Some(u64::MAX), None).is_err());
+        assert!(parse_size(Some(&"99999999999999999999G".to_string())).is_err());
+        assert!(parse_size(Some(&format!("{}G", usize::MAX / 1024))).is_err());
+    }
 }

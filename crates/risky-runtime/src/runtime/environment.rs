@@ -1,22 +1,31 @@
 //! ELF loading and optional process layout, independent of execution engines.
-use super::{Module, RuntimeConfig, RuntimeError};
+use super::{Module, RunMode, RuntimeConfig, RuntimeError};
 use risky_core::{LoaderMemory, Perm};
 use risky_elf::{LoadOptions, LoadedImage, load_into};
 
-/// Where the heap, mmap region, and stack live in the arena.
+/// Guest heap, mmap, and stack layout computed at construction.
+///
+/// With `linux_stack`, the free space between the page-aligned program break
+/// and `stack_base` is mapped RW: the first quarter is the `brk` heap and the
+/// rest is the mmap region, which `LinuxLike` allocates downward from
+/// `mmap_top`. Without `linux_stack`, `program_break == brk_max` and every
+/// other field is 0, so `brk` cannot grow and `mmap`/`host_alloc` fail.
 #[derive(Clone, Copy, Debug)]
 pub struct HeapLayout {
-    /// Initial program break (top of `.bss`, page-aligned).
+    /// Initial program break. Page-aligned with `linux_stack`; otherwise
+    /// the loader's unaligned end of the highest segment.
     pub program_break: u64,
     /// Upper bound for `brk` growth.
     pub brk_max: u64,
-    /// Lower bound of the mmap bump region (== `brk_max`).
+    /// Lowest address of the mmap region (equal to `brk_max`).
     pub mmap_floor: u64,
-    /// Upper bound of the mmap bump region; `mmap` carves down from here.
+    /// Highest address of the mmap region; allocations are carved
+    /// downward from here.
     pub mmap_top: u64,
-    /// Lowest address of the stack region.
+    /// Lowest address of the stack region (`stack_top - stack_size`).
     pub stack_base: u64,
-    /// Top of the stack (initial `sp`).
+    /// Top of the stack region. The initial `sp` set by the loader is
+    /// below this, after argv, envp, and auxv.
     pub stack_top: u64,
 }
 
@@ -59,6 +68,9 @@ pub(super) fn load_memory<M: LoaderMemory>(
         argv: cfg.argv.clone(),
         envp: cfg.envp.clone(),
         hwcap: cfg.hwcap,
+        // riscv-tests' physical-memory environment assumes flat RWX memory
+        // (tests copy code into data pages and store into text).
+        uniform_permissions: matches!(cfg.mode, RunMode::TestRunner { .. }).then_some(Perm::RWX),
     };
     let loaded = load_into(&module.bytes, mem, &opts)?;
 

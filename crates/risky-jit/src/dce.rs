@@ -1,18 +1,26 @@
-//! Dead-code elimination over IR blocks.
+//! Dead-code elimination for one IR block.
 //!
-//! Seed liveness from the terminator, live-out registers, and operations with
-//! observable effects, including potentially faulting memory accesses. Propagate
-//! through operands, remove unused pure values, and renumber surviving values.
+//! An op is live if the terminator or [`Block::live_out`] uses its value, if
+//! it has side effects ([`IrOp::has_side_effects`]: `Load` and `Store`, so
+//! potential faults and memory writes are preserved), or if a live op uses
+//! its value. [`run`] deletes every other op and renumbers the survivors.
 //!
-//! This removes intermediate register values superseded by later guest writes
-//! while preserving stores and memory faults.
+//! This removes intermediate values made dead by later guest writes to the
+//! same register and the placeholders left by [`crate::cse`].
 
 use crate::ir::{Block, IrOp, Terminator, ValueId};
 
-/// Run DCE in place on `block`. Pure ops whose values nothing
-/// consumes are removed; surviving ops are re-numbered with new
-/// `ValueId`s and every operand-bearing site (other ops, terminator,
-/// `live_out`) is rewritten accordingly.
+/// Run dead-code elimination on `block` in place.
+///
+/// Surviving ops keep their order and receive consecutive [`ValueId`]s;
+/// operands, the terminator, and [`live_out`](Block::live_out) are rewritten
+/// to the new numbering. Ops keep their side effects and relative order, so
+/// fault order is unchanged.
+///
+/// # Panics
+///
+/// May panic if `block` violates the IR invariant that every [`ValueId`]
+/// names an existing op that precedes its use.
 pub fn run(block: &mut Block) {
     let n = block.ops.len();
     if n == 0 {

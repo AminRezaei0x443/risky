@@ -1,26 +1,76 @@
-//! The signed capsule: a versioned capability grammar + a signed
-//! container for a guest payload.
+//! Signed capsule packages: a guest payload together with its declared
+//! capability manifest, resource envelope, and provenance, signed with
+//! Ed25519.
 //!
-//! A **capsule** is the unit of trust in the tool-runtime product: one signed
-//! artifact bundling the guest image, its declared permission manifest, a fuel
-//! envelope, and provenance. Identity travels with the code.
+//! **Status:** experimental. The container format ([`FORMAT_VERSION`]) and
+//! the capability grammar ([`GRAMMAR_VERSION`]) may change incompatibly.
 //!
-//! ## Trust boundary (inert until verified)
+//! # Contents
 //!
-//! Loading is two-stage, mirroring the AOT discipline: [`SignedCapsule`]
-//! is only decoded bytes — its payload stays inert. Calling
-//! [`SignedCapsule::verify`] checks, in order, the grammar version, the payload
-//! hash, the signer trust set, and the ed25519 signature over the canonical
-//! body bytes; only on success does it hand back a [`VerifiedCapsule`], the sole
-//! type that exposes the payload and manifest.
+//! - This module: the wire-stable grammar ([`CapSpec`], [`ManifestSpec`]) and
+//!   the container types [`Capsule`] (unsigned), [`SignedCapsule`] (decoded,
+//!   not yet verified), and [`VerifiedCapsule`].
+//! - [`policy`]: host grant ceilings, effective-grant computation, and
+//!   manifest diffs.
+//! - [`registry`]: a directory of capsule files, checked against a trusted
+//!   signer set on push and pull and against a policy on pull.
+//! - [`broker`]: a host-side model of egress authorization and credential
+//!   injection.
+//! - [`authoring`]: the JSON tool manifest accepted by the `capsule build`
+//!   commands.
 //!
-//! ## Canonical bytes
+//! This crate does not depend on `risky-runtime` and enforces nothing at run
+//! time. `risky-gateway` converts a manifest into runtime capabilities; what
+//! the runtime then enforces is described in the `risky-runtime` docs.
 //!
-//! The signature commits to `postcard`-encoded [`CapsuleBody`], and the manifest
-//! is canonicalized (caps sorted by their encoding) before signing, so the same
-//! logical manifest always produces the same bytes and the same
-//! [`SignedCapsule::content_hash`] on any host. That content hash doubles as an
-//! on-chain code commitment for the `Consensus` execution profile.
+//! # Trust model
+//!
+//! [`SignedCapsule::from_bytes`] only decodes; the payload is not reachable
+//! from a `SignedCapsule`. [`SignedCapsule::verify`] checks, in order, the
+//! manifest grammar version and size, the payload hash, membership of the
+//! signer in the caller's trusted set, and the Ed25519 signature over the
+//! canonical body bytes, and only then returns a [`VerifiedCapsule`], the type
+//! that exposes the payload.
+//!
+//! A valid signature shows that the holder of the signing key produced this
+//! body and payload. It says nothing about what the payload does. **Calling
+//! `verify` with an empty trusted set accepts any correctly signed capsule,
+//! including one self-signed by an attacker**; pass the keys you trust
+//! whenever the signer matters.
+//!
+//! # Canonical bytes
+//!
+//! The signature covers the `postcard` encoding of [`CapsuleBody`], which
+//! includes the SHA-256 of the payload. [`Capsule::new`] sorts the manifest's
+//! caps by their encoding, so declaration order does not change the bytes.
+//! [`SignedCapsule::content_hash`] is the SHA-256 of those bytes; it does not
+//! cover the signer key or signature.
+//!
+//! ```
+//! use risky_capsule::{
+//!     Capsule, CapSpec, Envelope, ExecutionProfile, ManifestSpec, PayloadKind, Provenance,
+//!     SignedCapsule, signing_key_from_seed,
+//! };
+//!
+//! // Use a secret, random seed in practice: it is the signing key.
+//! let key = signing_key_from_seed(&[7; 32]);
+//! let capsule = Capsule::new(
+//!     "echo",
+//!     ExecutionProfile::Mcp,
+//!     PayloadKind::Elf,
+//!     b"\x7fELF...".to_vec(),
+//!     ManifestSpec::new(vec![CapSpec::Cycles { max: 1_000_000 }]),
+//!     Envelope { fuel: 1_000_000, mem_bytes: 64 << 20, wall_ms: 1_000 },
+//!     Provenance::default(),
+//! )?;
+//! let bytes = capsule.sign(&key).to_bytes();
+//!
+//! let trusted = [key.verifying_key().to_bytes()];
+//! let verified = SignedCapsule::from_bytes(&bytes)?.verify(&trusted)?;
+//! assert_eq!(verified.body().name, "echo");
+//! assert_eq!(verified.payload(), b"\x7fELF...");
+//! # Ok::<(), risky_capsule::CapsuleError>(())
+//! ```
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -34,11 +84,13 @@ pub mod registry;
 
 /// Magic prefix of a `.capsule` file.
 pub const CAPSULE_MAGIC: &[u8; 8] = b"RISKYCAP";
-/// On-disk container format version. v2 adds the frozen `entry` argv template.
+/// Container format version that this build writes and accepts.
+/// [`SignedCapsule::from_bytes`] rejects any other version.
 pub const FORMAT_VERSION: u16 = 2;
-/// Permission-grammar version (the wire schema of [`ManifestSpec`]).
+/// Capability-grammar version that this build writes and accepts
+/// ([`ManifestSpec::grammar_version`]).
 pub const GRAMMAR_VERSION: u16 = 1;
-/// Upper bound on the number of caps in a manifest (adversarial-input guard).
+/// Maximum number of caps [`ManifestSpec::validate`] accepts.
 pub const MAX_CAPS: usize = 256;
 
 /// Errors from building, decoding, or verifying a capsule.
@@ -53,26 +105,28 @@ pub enum CapsuleError {
     /// Manifest grammar version is not supported by this build.
     #[error("unsupported grammar version {0}")]
     Grammar(u16),
-    /// Serialized bytes could not be decoded.
+    /// The container body is not a valid `postcard` encoding.
     #[error("decode error: {0}")]
     Decode(String),
     /// Manifest declares more caps than [`MAX_CAPS`].
     #[error("manifest too large: {0} caps (max {1})")]
     TooManyCaps(usize, usize),
-    /// The payload does not match the hash the signature commits to.
+    /// The payload's SHA-256 differs from `payload_sha256` in the body.
     #[error("payload hash mismatch")]
     PayloadHash,
-    /// The signature does not verify against the signer's key.
+    /// The signer key is not a valid Ed25519 point, the signature is not
+    /// 64 bytes, or strict Ed25519 verification of the canonical body fails.
     #[error("signature invalid")]
     BadSignature,
-    /// The signer's key is not in the caller's trusted set.
+    /// The trusted set passed to `verify` is non-empty and does not contain
+    /// the signer's key.
     #[error("untrusted signer")]
     UntrustedSigner,
 }
 
 // --------------------------------------------------------------------------
-// Permission grammar (wire-stable). Mirrors runtime `Cap`/`Caps` but is an
-// independent, versioned schema so the format is decoupled from runtime types.
+// Capability grammar. Mirrors runtime `Cap`/`Caps` but is an independent,
+// versioned schema so the format is decoupled from runtime types.
 // --------------------------------------------------------------------------
 
 /// A half-open guest address range `[start, end)`.
@@ -84,76 +138,90 @@ pub struct RangeSpec {
     pub end: u64,
 }
 
-/// Host path matcher for [`CapSpec::File`].
+/// Path pattern for [`CapSpec::File`], over paths as the guest names them.
+///
+/// `risky-gateway` maps these one-to-one to `risky_runtime::PathPattern`;
+/// the runtime matches them against normalized guest paths.
+/// [`policy::path_covers`] defines coverage between patterns.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub enum PathSpec {
-    /// Exact path match.
+    /// Exactly this path string.
     Exact(String),
-    /// Any path with this prefix.
+    /// Any path string starting with this one.
     Prefix(String),
-    /// Shell-style glob.
+    /// Shell-style glob (`*`, `?`).
     Glob(String),
 }
 
-/// File operations granted on matching paths.
+/// File operations on matching paths. `risky-runtime` checks them when a
+/// path is opened, unlinked, or stat'ed; see `risky_runtime::FileOps`.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct FileOpsSpec {
-    /// May read.
+    /// Read file contents.
     pub read: bool,
-    /// May write / create / truncate.
+    /// Write, create, or truncate files.
     pub write: bool,
-    /// May stat.
+    /// Query metadata.
     pub stat: bool,
 }
 
-/// A dialable network endpoint (host name + port).
+/// A network endpoint: host name and port.
+///
+/// In [`policy`] and [`broker`], a `host` of `"*"` matches any host and a
+/// `port` of 0 matches any port. `risky-gateway` maps a `NetSpec` to a
+/// literal `risky_runtime::NetTarget::Host`, where neither is a wildcard.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct NetSpec {
-    /// Host name checked before resolution.
+    /// Host name as the guest requests it, or `"*"`.
     pub host: String,
-    /// TCP port.
+    /// Port, or 0 for any.
     pub port: u16,
 }
 
-/// Randomness source the host exposes to the guest.
+/// Declared randomness source.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub enum RngSpec {
-    /// Real host entropy.
+    /// Host entropy.
     HostEntropy,
-    /// Deterministic seed (replayable runs; required by `Consensus`).
+    /// A deterministic stream from this seed.
     Seed(u64),
 }
 
-/// One declarative capability a capsule requires.
+/// One capability a capsule declares it requires, or (in a
+/// [`policy::Policy`]) one the host is willing to grant.
+///
+/// The variants mirror `risky_runtime::Cap`. Declaring a capability does not
+/// enforce anything; see the crate docs.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub enum CapSpec {
-    /// Readable / writable guest address ranges.
+    /// Readable and writable guest address ranges.
     Mem {
         /// Readable range.
         read: RangeSpec,
         /// Writable range.
         write: RangeSpec,
     },
-    /// Host files matching `paths` with `ops`.
+    /// Files matching `paths`, with operations `ops`.
     File {
         /// Path matchers.
         paths: Vec<PathSpec>,
         /// Allowed operations.
         ops: FileOpsSpec,
     },
-    /// Dialable endpoints and listenable host ports.
+    /// Endpoints to dial and ports to listen on.
     Net {
         /// Endpoints the guest may dial.
         dial: Vec<NetSpec>,
         /// Host ports the guest may bind.
         listen: Vec<u16>,
     },
-    /// Hash-allowlist of sub-capsules the guest may spawn.
+    /// Allowlist of child module hashes. `risky-gateway` drops this kind
+    /// when converting to runtime caps.
     Spawn {
         /// Allowed child module hashes.
         children: Vec<[u8; 32]>,
     },
-    /// Clock resolution in nanoseconds the guest observes.
+    /// Clock access at the given resolution.
     Time {
         /// Nanosecond granularity.
         resolution_ns: u64,
@@ -163,19 +231,22 @@ pub enum CapSpec {
         /// Source.
         source: RngSpec,
     },
-    /// Retired-instruction budget (`0` = unlimited).
+    /// Retired-instruction budget (`0` = unlimited). `risky-gateway` uses
+    /// the first `Cycles` cap of the effective manifest as the runtime's
+    /// instruction limit.
     Cycles {
         /// Max retired instructions.
         max: u64,
     },
 }
 
-/// A capsule's declared required capabilities, with its grammar version.
+/// A list of capabilities with its grammar version: the manifest a capsule
+/// declares, or an effective grant computed by [`policy::Policy::restrict`].
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct ManifestSpec {
     /// Grammar version this manifest was written against.
     pub grammar_version: u16,
-    /// The declared caps (canonicalized when the capsule is built).
+    /// The caps. [`Capsule::new`] stores them canonicalized.
     pub required: Vec<CapSpec>,
 }
 
@@ -186,13 +257,19 @@ impl ManifestSpec {
         Self { grammar_version: GRAMMAR_VERSION, required }
     }
 
-    /// An empty (no-caps, default-deny) manifest.
+    /// A manifest declaring no capabilities.
     #[must_use]
     pub fn empty() -> Self {
         Self::new(Vec::new())
     }
 
-    /// Check the grammar version and size bounds.
+    /// Check the grammar version and the number of caps.
+    ///
+    /// # Errors
+    ///
+    /// [`CapsuleError::Grammar`] if `grammar_version` is not
+    /// [`GRAMMAR_VERSION`]; [`CapsuleError::TooManyCaps`] if there are more
+    /// than [`MAX_CAPS`] caps.
     pub fn validate(&self) -> Result<(), CapsuleError> {
         if self.grammar_version != GRAMMAR_VERSION {
             return Err(CapsuleError::Grammar(self.grammar_version));
@@ -203,8 +280,10 @@ impl ManifestSpec {
         Ok(())
     }
 
-    /// Sort the caps by their encoding so semantically-equal manifests produce
-    /// identical canonical bytes (order-independent hashing).
+    /// Sort the caps by their `postcard` encoding, so manifests that differ
+    /// only in order encode identically. Duplicates are kept, and caps that
+    /// are equivalent but written differently (for example the same paths in
+    /// another order) still encode differently.
     #[must_use]
     pub fn canonicalized(mut self) -> Self {
         self.required.sort_by(|a, b| {
@@ -220,21 +299,26 @@ impl ManifestSpec {
 // Container.
 // --------------------------------------------------------------------------
 
-/// Which runtime semantics the capsule is built for.
+/// The execution semantics the capsule's author intends. Signed metadata
+/// only: nothing in this workspace enforces it, and `risky-gateway` ignores
+/// it.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExecutionProfile {
-    /// Tool-runtime / MCP semantics (host entropy, wall clock allowed).
+    /// An MCP tool, which may use host entropy and the wall clock.
     Mcp,
-    /// Deterministic consensus semantics (pins RNG/time; on-chain-committable).
+    /// A deterministic run, intended to use only seeded randomness and no
+    /// host clock.
     Consensus,
 }
 
-/// Kind of guest payload carried.
+/// Declared format of the payload. `risky-gateway` ignores this and
+/// always parses the payload as an ELF.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PayloadKind {
-    /// A RISC-V ELF.
+    /// An RV64 ELF executable.
     Elf,
-    /// A risky AOT image.
+    /// An ahead-of-time compiled image. Nothing in this workspace loads
+    /// this kind.
     Aot,
 }
 
@@ -247,31 +331,36 @@ pub struct SbomEntry {
     pub version: String,
 }
 
-/// Where the capsule came from and who built it.
+/// Builder-supplied provenance. Covered by the signature but not verified:
+/// every field is the signer's claim.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 pub struct Provenance {
-    /// SHA-256 of the original source archive.
+    /// Claimed SHA-256 of the source archive.
     pub source_sha256: [u8; 32],
-    /// Free-form builder identity string.
+    /// Free-form builder identity.
     pub builder: String,
-    /// Whether the build is reproducible.
+    /// Claimed reproducibility of the build.
     pub reproducible: bool,
-    /// Bill of materials.
+    /// Claimed bill of materials.
     pub sbom: Vec<SbomEntry>,
 }
 
-/// Per-invocation resource envelope.
+/// Declared resource needs for one invocation. Signed metadata; how it is
+/// applied is up to the host. The `risky-gateway` CLI uses `mem_bytes` for
+/// registered tools; `fuel` and `wall_ms` are not applied by the gateway.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Envelope {
     /// Retired-instruction budget (`0` = unlimited).
     pub fuel: u64,
-    /// Guest memory size in bytes.
+    /// Guest memory size in bytes (`0` = unspecified).
     pub mem_bytes: u64,
     /// Wall-clock budget in milliseconds (`0` = unlimited).
     pub wall_ms: u64,
 }
 
-/// The signed portion of a capsule — everything the signature commits to.
+/// The signed part of a capsule. The signature covers its canonical
+/// encoding ([`canonical_body_bytes`]); the payload is covered through
+/// `payload_sha256`.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct CapsuleBody {
     /// Container format version.
@@ -282,22 +371,24 @@ pub struct CapsuleBody {
     pub name: String,
     /// Payload kind.
     pub payload_kind: PayloadKind,
-    /// SHA-256 of the payload bytes (binds the signature to the payload).
+    /// SHA-256 of the payload bytes.
     pub payload_sha256: [u8; 32],
-    /// Declared permission manifest (canonicalized).
+    /// Declared capability manifest, canonicalized.
     pub manifest: ManifestSpec,
-    /// Resource envelope.
+    /// Declared resource envelope.
     pub envelope: Envelope,
     /// Provenance.
     pub provenance: Provenance,
-    /// Frozen entrypoint argv template (v2). Empty means "the host supplies the
-    /// argv" (e.g. a qjs `-e` script at call time); a Python tool freezes its
-    /// interpreter + source here, e.g.
-    /// `["python3", "-S", "-c", "<source>"]`, so `tools/call` passes only input.
+    /// Signed argv for starting the payload, for example
+    /// `["python3", "-S", "-c", "<source>"]` for an interpreter with frozen
+    /// tool source. Empty means the host chooses the argv. `risky-gateway`
+    /// runs a non-empty entry as-is and does not append the caller's
+    /// script.
     pub entry: Vec<String>,
 }
 
-/// An unsigned, in-memory capsule ready to be signed.
+/// An unsigned capsule. Build with [`Capsule::new`], then
+/// [`sign`](Capsule::sign).
 #[derive(Clone, Debug)]
 pub struct Capsule {
     body: CapsuleBody,
@@ -305,8 +396,13 @@ pub struct Capsule {
 }
 
 impl Capsule {
-    /// Assemble a capsule. The manifest is validated and canonicalized and the
-    /// payload hash is computed here.
+    /// Assemble a capsule with [`FORMAT_VERSION`] and an empty `entry`.
+    /// The manifest is validated and canonicalized and the payload hash is
+    /// computed.
+    ///
+    /// # Errors
+    ///
+    /// As for [`ManifestSpec::validate`].
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         name: impl Into<String>,
@@ -336,20 +432,21 @@ impl Capsule {
         })
     }
 
-    /// The (unsigned) body.
+    /// The body that [`sign`](Self::sign) will sign.
     #[must_use]
     pub fn body(&self) -> &CapsuleBody {
         &self.body
     }
 
-    /// Freeze an entrypoint argv template into the (still-unsigned) capsule.
+    /// Set [`CapsuleBody::entry`].
     #[must_use]
     pub fn with_entry(mut self, entry: Vec<String>) -> Self {
         self.body.entry = entry;
         self
     }
 
-    /// Sign the capsule with `sk`, producing a serializable [`SignedCapsule`].
+    /// Sign the canonical body with `sk` (Ed25519, deterministic) and record
+    /// `sk`'s public key as the signer.
     #[must_use]
     pub fn sign(self, sk: &SigningKey) -> SignedCapsule {
         let msg = canonical_body_bytes(&self.body);
@@ -363,8 +460,8 @@ impl Capsule {
     }
 }
 
-/// A signed capsule — serializable to/from a `.capsule` container. Its payload
-/// stays inert until [`verify`](SignedCapsule::verify) succeeds.
+/// A decoded capsule whose signature has not been checked. The payload is
+/// reachable only through [`verify`](SignedCapsule::verify).
 #[derive(Serialize, Deserialize, Clone)]
 pub struct SignedCapsule {
     body: CapsuleBody,
@@ -375,25 +472,29 @@ pub struct SignedCapsule {
 }
 
 impl SignedCapsule {
-    /// The signer's ed25519 public key.
+    /// The signer's Ed25519 public key, as recorded in the container. Not
+    /// authenticated until `verify` succeeds.
     #[must_use]
     pub fn signer(&self) -> [u8; 32] {
         self.signer
     }
 
-    /// The body (metadata only; does not imply the signature is valid).
+    /// The body. Not authenticated: treat every field as untrusted until
+    /// `verify` succeeds.
     #[must_use]
     pub fn unverified_body(&self) -> &CapsuleBody {
         &self.body
     }
 
-    /// SHA-256 of the canonical body — the capsule's content commitment.
+    /// SHA-256 of [`canonical_body_bytes`] of the body. Equal for the same
+    /// body signed by different keys.
     #[must_use]
     pub fn content_hash(&self) -> [u8; 32] {
         Sha256::digest(canonical_body_bytes(&self.body)).into()
     }
 
-    /// Encode to a `.capsule` container (magic + postcard).
+    /// Encode as a `.capsule` file: [`CAPSULE_MAGIC`] followed by the
+    /// `postcard` encoding of the signed capsule.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = CAPSULE_MAGIC.to_vec();
@@ -401,7 +502,14 @@ impl SignedCapsule {
         out
     }
 
-    /// Decode a `.capsule` container. Does **not** verify the signature.
+    /// Decode a `.capsule` file. Checks only the magic, the encoding, and
+    /// the container format version; does **not** verify anything else.
+    /// Bytes after the encoded capsule are ignored.
+    ///
+    /// # Errors
+    ///
+    /// [`CapsuleError::BadMagic`], [`CapsuleError::Decode`], or
+    /// [`CapsuleError::Format`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CapsuleError> {
         let rest = bytes
             .strip_prefix(CAPSULE_MAGIC.as_slice())
@@ -414,10 +522,19 @@ impl SignedCapsule {
         Ok(cap)
     }
 
-    /// Validate grammar, payload hash, signer trust, and signature. `trusted`
-    /// empty means "accept any valid signature" (the signer is still recorded);
-    /// otherwise the signer must be in the set. On success the payload becomes
-    /// accessible via the returned [`VerifiedCapsule`].
+    /// Verify the capsule and unlock its payload.
+    ///
+    /// If `trusted` is non-empty, the signer must be one of its keys. If it
+    /// is empty, **any** correctly signed capsule is accepted, including a
+    /// self-signed one; this only checks integrity relative to the embedded
+    /// key.
+    ///
+    /// # Errors
+    ///
+    /// Checked in this order: [`CapsuleError::Grammar`] or
+    /// [`CapsuleError::TooManyCaps`] for the manifest,
+    /// [`CapsuleError::PayloadHash`], [`CapsuleError::UntrustedSigner`], and
+    /// [`CapsuleError::BadSignature`].
     pub fn verify(self, trusted: &[[u8; 32]]) -> Result<VerifiedCapsule, CapsuleError> {
         self.body.manifest.validate()?;
         let actual: [u8; 32] = Sha256::digest(&self.payload).into();
@@ -440,14 +557,14 @@ impl SignedCapsule {
     }
 }
 
-/// A capsule whose signature, payload hash, and grammar have all been checked.
-/// Only this type exposes the payload.
+/// A capsule that passed [`SignedCapsule::verify`] against the caller's
+/// trusted set. Only this type exposes the payload.
 pub struct VerifiedCapsule {
     inner: SignedCapsule,
 }
 
 impl VerifiedCapsule {
-    /// The verified body.
+    /// The body.
     #[must_use]
     pub fn body(&self) -> &CapsuleBody {
         &self.inner.body
@@ -459,38 +576,39 @@ impl VerifiedCapsule {
         &self.inner.body.manifest
     }
 
-    /// The guest payload bytes (only reachable after verification).
+    /// The payload bytes.
     #[must_use]
     pub fn payload(&self) -> &[u8] {
         &self.inner.payload
     }
 
-    /// The frozen entrypoint argv template (empty if the host supplies argv).
+    /// [`CapsuleBody::entry`].
     #[must_use]
     pub fn entry(&self) -> &[String] {
         &self.inner.body.entry
     }
 
-    /// The signer's public key.
+    /// The signer's Ed25519 public key.
     #[must_use]
     pub fn signer(&self) -> [u8; 32] {
         self.inner.signer
     }
 
-    /// The content commitment hash.
+    /// [`SignedCapsule::content_hash`].
     #[must_use]
     pub fn content_hash(&self) -> [u8; 32] {
         self.inner.content_hash()
     }
 }
 
-/// The canonical bytes the signature commits to.
+/// The `postcard` encoding of `body`, which is what the signature covers.
 #[must_use]
 pub fn canonical_body_bytes(body: &CapsuleBody) -> Vec<u8> {
     postcard::to_allocvec(body).expect("serialize body")
 }
 
-/// Derive a signing key from a 32-byte seed (deterministic; for tests/CLI).
+/// The Ed25519 signing key for a 32-byte seed. The seed *is* the secret
+/// key: generate it randomly and keep it private.
 #[must_use]
 pub fn signing_key_from_seed(seed: &[u8; 32]) -> SigningKey {
     SigningKey::from_bytes(seed)

@@ -1,0 +1,355 @@
+{
+  "recorded_at_utc": "2026-11-24T07:48:08+00:00",
+  "source_commit": "f01c2eb",
+  "source_dirty": false,
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "platform": "Linux-6.8.0-90-generic-x86_64-with-glibc2.39",
+  "cpu": "AMD Ryzen 5 3600 6-Core Processor",
+  "versions": {
+    "libriscv": "0.3.0 (threaded interpreter)",
+    "ckb-vm": "0.24.15"
+  },
+  "command": "cargo run --release --manifest-path lab/runtime-comparisons/Cargo.toml --example interleaved",
+  "measure": "in-process, interleaved, warm",
+  "libriscv": "libriscv-interp",
+  "core_mhz": {
+    "p5": 4149,
+    "median": 4199,
+    "p95": 4200
+  },
+  "results": [
+    {
+      "fixture": "loop_int",
+      "engine": "risky-ref",
+      "rounds": 200,
+      "median_ms": 24.3963,
+      "min_ms": 23.2436,
+      "max_ms": 26.7564
+    },
+    {
+      "fixture": "loop_int",
+      "engine": "risky-fast",
+      "rounds": 200,
+      "median_ms": 14.3579,
+      "min_ms": 14.2378,
+      "max_ms": 15.0804
+    },
+    {
+      "fixture": "loop_int",
+      "engine": "risky-jit",
+      "rounds": 200,
+      "median_ms": 2.2829,
+      "min_ms": 2.183,
+      "max_ms": 3.3899
+    },
+    {
+      "fixture": "loop_int",
+      "engine": "libriscv-interp",
+      "rounds": 200,
+      "median_ms": 3.3098,
+      "min_ms": 3.2551,
+      "max_ms": 3.5416
+    },
+    {
+      "fixture": "loop_int",
+      "engine": "ckb-vm-interp",
+      "rounds": 200,
+      "median_ms": 21.2754,
+      "min_ms": 21.0934,
+      "max_ms": 24.1748
+    },
+    {
+      "fixture": "loop_int",
+      "engine": "ckb-vm-asm",
+      "rounds": 200,
+      "median_ms": 5.2515,
+      "min_ms": 5.2103,
+      "max_ms": 6.4181
+    },
+    {
+      "fixture": "loop_branch",
+      "engine": "risky-ref",
+      "rounds": 200,
+      "median_ms": 9.4856,
+      "min_ms": 9.2478,
+      "max_ms": 11.2539
+    },
+    {
+      "fixture": "loop_branch",
+      "engine": "risky-fast",
+      "rounds": 200,
+      "median_ms": 4.4207,
+      "min_ms": 4.3856,
+      "max_ms": 4.5794
+    },
+    {
+      "fixture": "loop_branch",
+      "engine": "risky-jit",
+      "rounds": 200,
+      "median_ms": 0.656,
+      "min_ms": 0.6501,
+      "max_ms": 1.1508
+    },
+    {
+      "fixture": "loop_branch",
+      "engine": "libriscv-interp",
+      "rounds": 200,
+      "median_ms": 1.0118,
+      "min_ms": 1.0052,
+      "max_ms": 1.1525
+    },
+    {
+      "fixture": "loop_branch",
+      "engine": "ckb-vm-interp",
+      "rounds": 200,
+      "median_ms": 6.3937,
+      "min_ms": 6.3386,
+      "max_ms": 7.5108
+    },
+    {
+      "fixture": "loop_branch",
+      "engine": "ckb-vm-asm",
+      "rounds": 200,
+      "median_ms": 1.6348,
+      "min_ms": 1.5996,
+      "max_ms": 1.8324
+    },
+    {
+      "fixture": "memcpy",
+      "engine": "risky-ref",
+      "rounds": 200,
+      "median_ms": 13.3547,
+      "min_ms": 13.1925,
+      "max_ms": 16.3278
+    },
+    {
+      "fixture": "memcpy",
+      "engine": "risky-fast",
+      "rounds": 200,
+      "median_ms": 5.7355,
+      "min_ms": 5.7088,
+      "max_ms": 7.6127
+    },
+    {
+      "fixture": "memcpy",
+      "engine": "risky-jit",
+      "rounds": 200,
+      "median_ms": 0.5404,
+      "min_ms": 0.5341,
+      "max_ms": 0.7752
+    },
+    {
+      "fixture": "memcpy",
+      "engine": "libriscv-interp",
+      "rounds": 200,
+      "median_ms": 1.0318,
+      "min_ms": 1.0221,
+      "max_ms": 1.3155
+    },
+    {
+      "fixture": "memcpy",
+      "engine": "ckb-vm-interp",
+      "rounds": 200,
+      "median_ms": 13.634,
+      "min_ms": 13.4323,
+      "max_ms": 15.2178
+    },
+    {
+      "fixture": "memcpy",
+      "engine": "ckb-vm-asm",
+      "rounds": 200,
+      "median_ms": 1.2124,
+      "min_ms": 1.2034,
+      "max_ms": 1.8373
+    },
+    {
+      "fixture": "fib",
+      "engine": "risky-ref",
+      "rounds": 26,
+      "median_ms": 274.8289,
+      "min_ms": 271.8812,
+      "max_ms": 278.6367
+    },
+    {
+      "fixture": "fib",
+      "engine": "risky-fast",
+      "rounds": 26,
+      "median_ms": 130.5643,
+      "min_ms": 129.9413,
+      "max_ms": 136.1896
+    },
+    {
+      "fixture": "fib",
+      "engine": "risky-jit",
+      "rounds": 26,
+      "median_ms": 19.6157,
+      "min_ms": 19.3849,
+      "max_ms": 20.2964
+    },
+    {
+      "fixture": "fib",
+      "engine": "libriscv-interp",
+      "rounds": 26,
+      "median_ms": 24.3651,
+      "min_ms": 24.1785,
+      "max_ms": 24.8606
+    },
+    {
+      "fixture": "fib",
+      "engine": "ckb-vm-interp",
+      "rounds": 26,
+      "median_ms": 280.9074,
+      "min_ms": 278.7831,
+      "max_ms": 286.0312
+    },
+    {
+      "fixture": "fib",
+      "engine": "ckb-vm-asm",
+      "rounds": 26,
+      "median_ms": 29.0431,
+      "min_ms": 28.8584,
+      "max_ms": 29.545
+    },
+    {
+      "fixture": "sha256_1mib",
+      "engine": "libriscv-interp",
+      "error": "run: Library { op: \"libriscv_run\", code: -2, message: Some(\"Machine exception\") }"
+    },
+    {
+      "fixture": "sha256_1mib",
+      "engine": "risky-ref",
+      "rounds": 5,
+      "median_ms": 1635.456,
+      "min_ms": 1602.7367,
+      "max_ms": 1643.0959
+    },
+    {
+      "fixture": "sha256_1mib",
+      "engine": "risky-fast",
+      "rounds": 5,
+      "median_ms": 749.0155,
+      "min_ms": 748.0869,
+      "max_ms": 750.601
+    },
+    {
+      "fixture": "sha256_1mib",
+      "engine": "risky-jit",
+      "rounds": 5,
+      "median_ms": 30.4481,
+      "min_ms": 30.248,
+      "max_ms": 30.5221
+    },
+    {
+      "fixture": "sha256_1mib",
+      "engine": "ckb-vm-interp",
+      "rounds": 5,
+      "median_ms": 1369.4475,
+      "min_ms": 1362.6322,
+      "max_ms": 1372.9955
+    },
+    {
+      "fixture": "sha256_1mib",
+      "engine": "ckb-vm-asm",
+      "rounds": 5,
+      "median_ms": 114.6337,
+      "min_ms": 113.5823,
+      "max_ms": 116.4226
+    },
+    {
+      "fixture": "base64_decode",
+      "engine": "risky-ref",
+      "rounds": 28,
+      "median_ms": 270.2556,
+      "min_ms": 268.3032,
+      "max_ms": 277.966
+    },
+    {
+      "fixture": "base64_decode",
+      "engine": "risky-fast",
+      "rounds": 28,
+      "median_ms": 120.8581,
+      "min_ms": 119.3484,
+      "max_ms": 124.503
+    },
+    {
+      "fixture": "base64_decode",
+      "engine": "risky-jit",
+      "rounds": 28,
+      "median_ms": 14.3972,
+      "min_ms": 14.2916,
+      "max_ms": 14.7837
+    },
+    {
+      "fixture": "base64_decode",
+      "engine": "libriscv-interp",
+      "rounds": 28,
+      "median_ms": 20.494,
+      "min_ms": 20.3725,
+      "max_ms": 21.0349
+    },
+    {
+      "fixture": "base64_decode",
+      "engine": "ckb-vm-interp",
+      "rounds": 28,
+      "median_ms": 228.4938,
+      "min_ms": 227.3402,
+      "max_ms": 236.8412
+    },
+    {
+      "fixture": "base64_decode",
+      "engine": "ckb-vm-asm",
+      "rounds": 28,
+      "median_ms": 37.8606,
+      "min_ms": 37.4259,
+      "max_ms": 38.7741
+    },
+    {
+      "fixture": "string_scan",
+      "engine": "risky-ref",
+      "rounds": 11,
+      "median_ms": 673.0639,
+      "min_ms": 661.9026,
+      "max_ms": 679.6305
+    },
+    {
+      "fixture": "string_scan",
+      "engine": "risky-fast",
+      "rounds": 11,
+      "median_ms": 320.3234,
+      "min_ms": 319.2986,
+      "max_ms": 325.2762
+    },
+    {
+      "fixture": "string_scan",
+      "engine": "risky-jit",
+      "rounds": 11,
+      "median_ms": 22.8232,
+      "min_ms": 22.7804,
+      "max_ms": 23.4295
+    },
+    {
+      "fixture": "string_scan",
+      "engine": "libriscv-interp",
+      "rounds": 11,
+      "median_ms": 55.9609,
+      "min_ms": 55.4314,
+      "max_ms": 56.9775
+    },
+    {
+      "fixture": "string_scan",
+      "engine": "ckb-vm-interp",
+      "rounds": 11,
+      "median_ms": 543.8709,
+      "min_ms": 539.738,
+      "max_ms": 559.2537
+    },
+    {
+      "fixture": "string_scan",
+      "engine": "ckb-vm-asm",
+      "rounds": 11,
+      "median_ms": 69.8721,
+      "min_ms": 69.7958,
+      "max_ms": 72.0685
+    }
+  ]
+}

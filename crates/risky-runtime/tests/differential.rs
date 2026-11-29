@@ -1,10 +1,13 @@
-//! Differential test runner: runs each ELF through both the reference
-//! interpreter (`run`) and the fast predecoded interpreter (`run_fast`),
-//! asserts they produce identical outcomes and final CPU state.
+//! Differential test runner: runs each ELF through the reference interpreter
+//! (`run`), the predecoded interpreter (`run_fast`), and on x86-64/AArch64
+//! the baseline JIT (`run_jit`). Every engine must produce the same outcome
+//! (including the complete trap value), the same final CPU state, the same
+//! guest memory contents, and the same captured standard output.
 //!
-//! Catches semantic drift between engines as new optimizations land.
-//! Covers the upstream `riscv-tests/isa/rv64u*-p-*` corpus plus the
-//! local `elfs/` fixtures.
+//! Covers the upstream `riscv-tests/isa/rv64u*-p-*` corpus plus the local
+//! `elfs/` fixtures. Agreement between engines is not evidence of ISA
+//! conformance on its own; the conformance suites and the Sail comparison
+//! check that separately.
 
 use risky_core::Cpu64;
 use risky_runtime::{Module, ModuleConfig, RunMode, RunOutcome, Runtime, RuntimeConfig};
@@ -14,57 +17,63 @@ use std::path::{Path, PathBuf};
 const ISA_DIR: &str = "../../.local/riscv-tests/isa";
 const ELFS_DIR: &str = "../../elfs";
 
-/// Compare two `RunOutcome`s for "same kind / same payload" semantics.
+/// Compare two `RunOutcome`s, including every field of a trap.
 fn outcomes_match(a: &RunOutcome, b: &RunOutcome) -> bool {
-    match (a, b) {
-        (RunOutcome::Exited(c1), RunOutcome::Exited(c2)) => c1 == c2,
-        (RunOutcome::TestSignal { raw: r1 }, RunOutcome::TestSignal { raw: r2 }) => r1 == r2,
-        (RunOutcome::LimitReached(s1), RunOutcome::LimitReached(s2)) => s1 == s2,
-        // For traps, we only compare the variant kind via Debug — the
-        // precise PC can differ if engines retire-count differently, but
-        // the *kind* of trap must agree.
-        (RunOutcome::Trapped(t1), RunOutcome::Trapped(t2)) => {
-            std::mem::discriminant(t1) == std::mem::discriminant(t2)
-        }
-        _ => false,
-    }
+    format!("{a:?}") == format!("{b:?}")
 }
 
-/// Compare two final CPU states. Returns the first mismatch description
-/// or `None` if equivalent.
+/// Compare two final CPU states. Returns every mismatch, or `None` if the
+/// states are equivalent.
 fn cpu_diff(a: &Cpu64, b: &Cpu64) -> Option<String> {
+    let mut out = Vec::new();
     // x0 is hardwired; skip it.
     for i in 1..32 {
         if a.xregs[i] != b.xregs[i] {
-            return Some(format!("x{i}: ref={:#x} fast={:#x}", a.xregs[i], b.xregs[i]));
+            out.push(format!("x{i}: ref={:#x} other={:#x}", a.xregs[i], b.xregs[i]));
         }
     }
     for i in 0..32 {
         if a.fregs[i] != b.fregs[i] {
-            return Some(format!(
-                "f{i}: ref={:#018x} fast={:#018x}",
-                a.fregs[i], b.fregs[i]
-            ));
+            out.push(format!("f{i}: ref={:#018x} other={:#018x}", a.fregs[i], b.fregs[i]));
         }
     }
     if a.pc != b.pc {
-        return Some(format!("pc: ref={:#x} fast={:#x}", a.pc, b.pc));
+        out.push(format!("pc: ref={:#x} other={:#x}", a.pc, b.pc));
     }
     if a.instret != b.instret {
-        return Some(format!("instret: ref={} fast={}", a.instret, b.instret));
+        out.push(format!("instret: ref={} other={}", a.instret, b.instret));
     }
     if a.fcsr != b.fcsr {
-        return Some(format!("fcsr: ref={:#x} fast={:#x}", a.fcsr, b.fcsr));
+        out.push(format!("fcsr: ref={:#x} other={:#x}", a.fcsr, b.fcsr));
     }
-    None
+    (!out.is_empty()).then(|| out.join(", "))
 }
 
 /// Which engine to run with.
 #[derive(Copy, Clone, Debug)]
 enum Engine { Ref, Fast, #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))] Jit }
 
-/// Build a fresh runtime + run with the chosen engine; return outcome + CPU.
-fn run_with(module: &Module, cfg: RuntimeConfig, eng: Engine) -> (RunOutcome, Cpu64) {
+/// Observable result of one run.
+struct Observed {
+    outcome: RunOutcome,
+    cpu: Cpu64,
+    /// Every byte of the guest arena after the run.
+    memory: Vec<u8>,
+    stdout: Vec<u8>,
+}
+
+/// Index and values of the first differing byte, if any.
+fn first_byte_diff(a: &[u8], b: &[u8]) -> Option<String> {
+    if a.len() != b.len() {
+        return Some(format!("length: ref={} other={}", a.len(), b.len()));
+    }
+    let i = a.iter().zip(b).position(|(x, y)| x != y)?;
+    Some(format!("offset {i:#x}: ref={:#04x} other={:#04x}", a[i], b[i]))
+}
+
+/// Build a fresh runtime, run it with the chosen engine, and capture the
+/// observable state.
+fn run_with(module: &Module, cfg: RuntimeConfig, eng: Engine) -> Observed {
     let mut rt = Runtime::instantiate(module, cfg).expect("instantiate");
     rt.syscalls.passthrough_io = false;
     let outcome = match eng {
@@ -73,7 +82,45 @@ fn run_with(module: &Module, cfg: RuntimeConfig, eng: Engine) -> (RunOutcome, Cp
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         Engine::Jit => rt.run_jit(),
     };
-    (outcome, rt.cpu().clone())
+    let mem = rt.mem();
+    let memory = mem
+        .read_bytes_unchecked(mem.base(), mem.size())
+        .expect("arena readable")
+        .to_vec();
+    Observed {
+        outcome,
+        cpu: rt.cpu().clone(),
+        memory,
+        stdout: rt.syscalls.captured_stdout.clone(),
+    }
+}
+
+/// Describe the first difference between a reference run and another
+/// engine's run, or `None` if they agree.
+fn observed_diff(reference: &Observed, other: &Observed) -> Option<Diff> {
+    if !outcomes_match(&reference.outcome, &other.outcome) {
+        return Some(Diff::OutcomeMismatch {
+            ref_o: format!("{:?}", reference.outcome),
+            fast_o: format!("{:?}", other.outcome),
+        });
+    }
+    // In test-runner mode the predecoded and JIT engines poll `tohost` once
+    // per instruction batch, so after the guest signals they keep running its
+    // `write_tohost` spin loop for up to one batch. Registers, PC, and
+    // `instret` therefore differ by design; memory and the outcome must not.
+    let polled_exit = matches!(reference.outcome, RunOutcome::TestSignal { .. });
+    if !polled_exit
+        && let Some(d) = cpu_diff(&reference.cpu, &other.cpu)
+    {
+        return Some(Diff::StateMismatch(d));
+    }
+    if let Some(d) = first_byte_diff(&reference.memory, &other.memory) {
+        return Some(Diff::StateMismatch(format!("memory {d}")));
+    }
+    if let Some(d) = first_byte_diff(&reference.stdout, &other.stdout) {
+        return Some(Diff::StateMismatch(format!("stdout {d}")));
+    }
+    None
 }
 
 #[derive(Debug)]
@@ -86,38 +133,22 @@ enum Diff {
 fn diff_program(elf_path: &Path, cfg_builder: impl Fn() -> RuntimeConfig) -> Diff {
     let bytes = fs::read(elf_path).expect("read");
     let module = Module::from_elf(bytes, &ModuleConfig::new()).expect("parse");
-    let (out_ref, cpu_ref) = run_with(&module, cfg_builder(), Engine::Ref);
-    let (out_fast, cpu_fast) = run_with(&module, cfg_builder(), Engine::Fast);
-    if !outcomes_match(&out_ref, &out_fast) {
-        return Diff::OutcomeMismatch {
-            ref_o: format!("{out_ref:?}"),
-            fast_o: format!("{out_fast:?}"),
-        };
-    }
-    let strict_state = matches!(
-        out_ref,
-        RunOutcome::Trapped(_) | RunOutcome::LimitReached(_)
-    );
-    if strict_state
-        && let Some(d) = cpu_diff(&cpu_ref, &cpu_fast)
-    {
-        return Diff::StateMismatch(d);
+    let reference = run_with(&module, cfg_builder(), Engine::Ref);
+    let fast = run_with(&module, cfg_builder(), Engine::Fast);
+    if let Some(d) = observed_diff(&reference, &fast) {
+        return d;
     }
 
     // Also diff JIT vs interpreter on native-JIT hosts.
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     {
-        let (out_jit, cpu_jit) = run_with(&module, cfg_builder(), Engine::Jit);
-        if !outcomes_match(&out_ref, &out_jit) {
-            return Diff::OutcomeMismatch {
-                ref_o: format!("{out_ref:?}"),
-                fast_o: format!("[jit] {out_jit:?}"),
-            };
-        }
-        if strict_state
-            && let Some(d) = cpu_diff(&cpu_ref, &cpu_jit)
-        {
-            return Diff::StateMismatch(format!("[jit] {d}"));
+        let jit = run_with(&module, cfg_builder(), Engine::Jit);
+        match observed_diff(&reference, &jit) {
+            Some(Diff::OutcomeMismatch { ref_o, fast_o }) => {
+                return Diff::OutcomeMismatch { ref_o, fast_o: format!("[jit] {fast_o}") };
+            }
+            Some(Diff::StateMismatch(d)) => return Diff::StateMismatch(format!("[jit] {d}")),
+            Some(Diff::Match) | None => {}
         }
     }
 

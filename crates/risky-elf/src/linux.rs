@@ -1,4 +1,4 @@
-//! Linux argv, environment and auxiliary-vector adapter.
+//! Linux initial process stack: argc, argv, envp, and auxiliary vector.
 use crate::load::{LoadError, LoadOptions};
 use crate::parse::{Elf64, PT_LOAD, PT_PHDR};
 use risky_core::LoaderMemory;
@@ -33,9 +33,14 @@ fn phdr_vaddr(elf: &Elf64<'_>, phdrs: &[crate::parse::ProgramHeader]) -> u64 {
     for ph in phdrs {
         if ph.p_type == PT_LOAD
             && ph.p_offset <= elf.e_phoff
-            && elf.e_phoff < ph.p_offset + ph.p_filesz
+            && elf.e_phoff < ph.p_offset.saturating_add(ph.p_filesz)
         {
-            return ph.p_vaddr - ph.p_offset + elf.e_phoff;
+            // AT_PHDR is a hint for the guest; wrap rather than trust
+            // attacker-controlled header arithmetic.
+            return ph
+                .p_vaddr
+                .wrapping_sub(ph.p_offset)
+                .wrapping_add(elf.e_phoff);
         }
     }
     0

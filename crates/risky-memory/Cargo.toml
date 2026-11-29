@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Guest memory backends: ContigArena (and SparsePages later)."
+description = "Guest memory backends: contiguous ContigArena and copy-on-write SparsePages."
 
 [lints]
 workspace = true

@@ -1,239 +1,1646 @@
-//! Decode 32-bit RISC-V instruction encodings.
+//! Decoding of 32-bit RISC-V instruction words into [`Instr`].
 //!
-//! The decoder recognizes the supported RV64 integer, multiply/divide, atomic,
-//! floating-point, and CSR instructions. Compressed instructions are expanded by
-//! [`crate::rvc::decompress`] before decoding. Unsupported encodings become
-//! [`Instr::Illegal`].
+//! [`decode`] recognizes RV64I, M, A, F, D, Zicsr, and Zifencei, plus `MRET`,
+//! `SRET`, and `WFI`. Compressed (C) instructions are expanded to their 32-bit
+//! equivalents by [`crate::rvc::decompress`] before decoding. Encodings outside
+//! this set decode as [`Instr::Illegal`].
 
-/// Decoded RISC-V instruction. Field naming matches the ISA manual.
+#[cfg(doc)]
+use crate::{Cpu64, Trap};
+
+/// One decoded RISC-V instruction, as produced by [`decode`] or by the
+/// predecoder's fusion pass.
+///
+/// # Conventions
+///
+/// - Register fields (`rd`, `rs1`, `rs2`, `rs3`) hold register indices in
+///   `0..=31`. Each field's docs say whether it names an integer (`x`) or a
+///   floating-point (`f`) register.
+/// - In the variant descriptions, `rs1`, `rs2`, and `rs3` stand for the values
+///   held in those registers, `pc` for the address of the instruction, and
+///   `length` for its length in bytes (the `length` argument of
+///   [`step_with_instr`](crate::step_with_instr)). Writes to `x0` are
+///   discarded.
+/// - Immediates are stored decoded: sign-extended to `i64`, and for jumps and
+///   branches as a byte offset. Integer arithmetic wraps modulo 2^64.
+/// - Memory accesses go through [`GuestMemory`](crate::GuestMemory). The
+///   backend decides whether a misaligned access succeeds; a failed access
+///   becomes one of the [`Trap`] variants.
+///
+/// # Implementation-defined behavior
+///
+/// - **Atomics.** There is a single hart, so `aq` and `rl` are ignored. LR, SC,
+///   and AMO addresses must be naturally aligned; otherwise the instruction
+///   traps before accessing memory, with [`Trap::MisalignedLoad`] for LR and
+///   [`Trap::MisalignedStore`] for SC and AMOs. An AMO whose read fails traps
+///   with [`Trap::LoadFault`]; one whose write fails traps with
+///   [`Trap::StoreFault`].
+/// - **CSRs.** Every CSR address is accepted, with no privilege or read-only
+///   checks; see [`Cpu64::read_csr`] and [`Cpu64::write_csr`] for the
+///   registers that are modeled. Writes to read-only counters are discarded
+///   instead of trapping.
+/// - **Floating point.** The `rm` field is not decoded and `frm` is ignored:
+///   arithmetic rounds to nearest, ties to even, and conversions to integer
+///   round toward zero. Reserved rounding modes do not trap. Single-precision
+///   operands that are not NaN-boxed read as the canonical NaN. NaN results of
+///   arithmetic, square root, min/max, FMA, and `FCVT.S.D`/`FCVT.D.S` are the
+///   canonical NaN. Exception flags accrue into [`Cpu64::fcsr`] as the spec
+///   requires, with two known gaps: double-precision add, subtract, multiply,
+///   and divide never raise UF, and FMA never raises OF or UF (a
+///   double-precision FMA that overflows raises no flags at all).
+/// - **Privileged instructions.** `MRET` and `SRET` only jump to `mepc` or
+///   `sepc`; `WFI`, `FENCE`, and `FENCE.I` do nothing.
+/// - **Fused variants** (`Fused*`) are produced only by
+///   [`PredecodedRegion::from_bytes`](crate::PredecodedRegion::from_bytes),
+///   never by [`decode`]. Each one replaces two adjacent 4-byte instructions,
+///   has a `length` of 8, and adds 2 to `instret`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Instr {
     // ---- U-type
-    Lui { rd: u8, imm: i64 },
-    Auipc { rd: u8, imm: i64 },
+    /// `LUI`: write `imm` to `rd`.
+    Lui {
+        /// Destination integer register index.
+        rd: u8,
+        /// Encoding bits 31:12 placed in bits 31:12, low 12 bits zero, sign-extended to 64 bits.
+        imm: i64,
+    },
+    /// `AUIPC`: write `pc + imm` to `rd`.
+    Auipc {
+        /// Destination integer register index.
+        rd: u8,
+        /// Encoding bits 31:12 placed in bits 31:12, low 12 bits zero, sign-extended to 64 bits.
+        imm: i64,
+    },
 
     // ---- J-type
-    Jal { rd: u8, imm: i64 },
+    /// `JAL`: write `pc + length` to `rd` and jump to `pc + imm`. If the target is odd (possible
+    /// only when `pc` is odd), the step traps with [`Trap::MisalignedFetch`] after `rd` has been
+    /// written.
+    Jal {
+        /// Link (destination) integer register index.
+        rd: u8,
+        /// Byte offset from `pc`: sign-extended and even, in `-1048576..=1048574`.
+        imm: i64,
+    },
 
     // ---- I-type jumps and loads
-    Jalr { rd: u8, rs1: u8, imm: i64 },
-    Lb { rd: u8, rs1: u8, imm: i64 },
-    Lh { rd: u8, rs1: u8, imm: i64 },
-    Lw { rd: u8, rs1: u8, imm: i64 },
-    Ld { rd: u8, rs1: u8, imm: i64 },
-    Lbu { rd: u8, rs1: u8, imm: i64 },
-    Lhu { rd: u8, rs1: u8, imm: i64 },
-    Lwu { rd: u8, rs1: u8, imm: i64 },
+    /// `JALR`: jump to `rs1 + imm` with bit 0 cleared and write `pc + length` to `rd`. `rs1` is
+    /// read before `rd` is written.
+    Jalr {
+        /// Link (destination) integer register index.
+        rd: u8,
+        /// Base address integer register index.
+        rs1: u8,
+        /// Byte offset added to `rs1`: a sign-extended 12-bit immediate, in `-2048..=2047`.
+        imm: i64,
+    },
+    /// `LB`: load the byte at `rs1 + imm`, sign-extend it to 64 bits, and write it to `rd`.
+    Lb {
+        /// Destination integer register index.
+        rd: u8,
+        /// Base address integer register index.
+        rs1: u8,
+        /// Byte offset added to `rs1`: a sign-extended 12-bit immediate, in `-2048..=2047`.
+        imm: i64,
+    },
+    /// `LH`: load the 16-bit value at `rs1 + imm`, sign-extend it to 64 bits, and write it to `rd`.
+    Lh {
+        /// Destination integer register index.
+        rd: u8,
+        /// Base address integer register index.
+        rs1: u8,
+        /// Byte offset added to `rs1`: a sign-extended 12-bit immediate, in `-2048..=2047`.
+        imm: i64,
+    },
+    /// `LW`: load the 32-bit value at `rs1 + imm`, sign-extend it to 64 bits, and write it to `rd`.
+    Lw {
+        /// Destination integer register index.
+        rd: u8,
+        /// Base address integer register index.
+        rs1: u8,
+        /// Byte offset added to `rs1`: a sign-extended 12-bit immediate, in `-2048..=2047`.
+        imm: i64,
+    },
+    /// `LD`: load the 64-bit value at `rs1 + imm` and write it to `rd`.
+    Ld {
+        /// Destination integer register index.
+        rd: u8,
+        /// Base address integer register index.
+        rs1: u8,
+        /// Byte offset added to `rs1`: a sign-extended 12-bit immediate, in `-2048..=2047`.
+        imm: i64,
+    },
+    /// `LBU`: load the byte at `rs1 + imm`, zero-extend it to 64 bits, and write it to `rd`.
+    Lbu {
+        /// Destination integer register index.
+        rd: u8,
+        /// Base address integer register index.
+        rs1: u8,
+        /// Byte offset added to `rs1`: a sign-extended 12-bit immediate, in `-2048..=2047`.
+        imm: i64,
+    },
+    /// `LHU`: load the 16-bit value at `rs1 + imm`, zero-extend it to 64 bits, and write it to
+    /// `rd`.
+    Lhu {
+        /// Destination integer register index.
+        rd: u8,
+        /// Base address integer register index.
+        rs1: u8,
+        /// Byte offset added to `rs1`: a sign-extended 12-bit immediate, in `-2048..=2047`.
+        imm: i64,
+    },
+    /// `LWU`: load the 32-bit value at `rs1 + imm`, zero-extend it to 64 bits, and write it to
+    /// `rd`.
+    Lwu {
+        /// Destination integer register index.
+        rd: u8,
+        /// Base address integer register index.
+        rs1: u8,
+        /// Byte offset added to `rs1`: a sign-extended 12-bit immediate, in `-2048..=2047`.
+        imm: i64,
+    },
 
     // ---- B-type
-    Beq { rs1: u8, rs2: u8, imm: i64 },
-    Bne { rs1: u8, rs2: u8, imm: i64 },
-    Blt { rs1: u8, rs2: u8, imm: i64 },
-    Bge { rs1: u8, rs2: u8, imm: i64 },
-    Bltu { rs1: u8, rs2: u8, imm: i64 },
-    Bgeu { rs1: u8, rs2: u8, imm: i64 },
+    /// `BEQ`: branch to `pc + imm` if `rs1 == rs2`.
+    Beq {
+        /// First compared integer register index.
+        rs1: u8,
+        /// Second compared integer register index.
+        rs2: u8,
+        /// Byte offset from `pc`: sign-extended and even, in `-4096..=4094`.
+        imm: i64,
+    },
+    /// `BNE`: branch to `pc + imm` if `rs1 != rs2`.
+    Bne {
+        /// First compared integer register index.
+        rs1: u8,
+        /// Second compared integer register index.
+        rs2: u8,
+        /// Byte offset from `pc`: sign-extended and even, in `-4096..=4094`.
+        imm: i64,
+    },
+    /// `BLT`: branch to `pc + imm` if `rs1 < rs2` as signed integers.
+    Blt {
+        /// First compared integer register index.
+        rs1: u8,
+        /// Second compared integer register index.
+        rs2: u8,
+        /// Byte offset from `pc`: sign-extended and even, in `-4096..=4094`.
+        imm: i64,
+    },
+    /// `BGE`: branch to `pc + imm` if `rs1 >= rs2` as signed integers.
+    Bge {
+        /// First compared integer register index.
+        rs1: u8,
+        /// Second compared integer register index.
+        rs2: u8,
+        /// Byte offset from `pc`: sign-extended and even, in `-4096..=4094`.
+        imm: i64,
+    },
+    /// `BLTU`: branch to `pc + imm` if `rs1 < rs2` as unsigned integers.
+    Bltu {
+        /// First compared integer register index.
+        rs1: u8,
+        /// Second compared integer register index.
+        rs2: u8,
+        /// Byte offset from `pc`: sign-extended and even, in `-4096..=4094`.
+        imm: i64,
+    },
+    /// `BGEU`: branch to `pc + imm` if `rs1 >= rs2` as unsigned integers.
+    Bgeu {
+        /// First compared integer register index.
+        rs1: u8,
+        /// Second compared integer register index.
+        rs2: u8,
+        /// Byte offset from `pc`: sign-extended and even, in `-4096..=4094`.
+        imm: i64,
+    },
 
     // ---- S-type stores
-    Sb { rs1: u8, rs2: u8, imm: i64 },
-    Sh { rs1: u8, rs2: u8, imm: i64 },
-    Sw { rs1: u8, rs2: u8, imm: i64 },
-    Sd { rs1: u8, rs2: u8, imm: i64 },
+    /// `SB`: store the low 8 bits of `rs2` at `rs1 + imm`.
+    Sb {
+        /// Base address integer register index.
+        rs1: u8,
+        /// Integer register index of the value to store.
+        rs2: u8,
+        /// Byte offset added to `rs1`: a sign-extended 12-bit immediate, in `-2048..=2047`.
+        imm: i64,
+    },
+    /// `SH`: store the low 16 bits of `rs2` at `rs1 + imm`.
+    Sh {
+        /// Base address integer register index.
+        rs1: u8,
+        /// Integer register index of the value to store.
+        rs2: u8,
+        /// Byte offset added to `rs1`: a sign-extended 12-bit immediate, in `-2048..=2047`.
+        imm: i64,
+    },
+    /// `SW`: store the low 32 bits of `rs2` at `rs1 + imm`.
+    Sw {
+        /// Base address integer register index.
+        rs1: u8,
+        /// Integer register index of the value to store.
+        rs2: u8,
+        /// Byte offset added to `rs1`: a sign-extended 12-bit immediate, in `-2048..=2047`.
+        imm: i64,
+    },
+    /// `SD`: store `rs2` at `rs1 + imm`.
+    Sd {
+        /// Base address integer register index.
+        rs1: u8,
+        /// Integer register index of the value to store.
+        rs2: u8,
+        /// Byte offset added to `rs1`: a sign-extended 12-bit immediate, in `-2048..=2047`.
+        imm: i64,
+    },
 
     // ---- I-type ALU (imm)
-    Addi { rd: u8, rs1: u8, imm: i64 },
-    Slti { rd: u8, rs1: u8, imm: i64 },
-    Sltiu { rd: u8, rs1: u8, imm: i64 },
-    Xori { rd: u8, rs1: u8, imm: i64 },
-    Ori { rd: u8, rs1: u8, imm: i64 },
-    Andi { rd: u8, rs1: u8, imm: i64 },
-    Slli { rd: u8, rs1: u8, shamt: u8 }, // shamt 6 bits for RV64I
-    Srli { rd: u8, rs1: u8, shamt: u8 },
-    Srai { rd: u8, rs1: u8, shamt: u8 },
+    /// `ADDI`: write `rs1 + imm` to `rd`.
+    Addi {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Sign-extended 12-bit immediate, in `-2048..=2047`.
+        imm: i64,
+    },
+    /// `SLTI`: write 1 to `rd` if `rs1 < imm` as signed integers, otherwise 0.
+    Slti {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Sign-extended 12-bit immediate, in `-2048..=2047`.
+        imm: i64,
+    },
+    /// `SLTIU`: write 1 to `rd` if `rs1 < imm` as unsigned integers, otherwise 0. `imm` is
+    /// sign-extended before the unsigned comparison.
+    Sltiu {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Sign-extended 12-bit immediate, in `-2048..=2047`.
+        imm: i64,
+    },
+    /// `XORI`: write `rs1 ^ imm` to `rd`.
+    Xori {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Sign-extended 12-bit immediate, in `-2048..=2047`.
+        imm: i64,
+    },
+    /// `ORI`: write `rs1 | imm` to `rd`.
+    Ori {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Sign-extended 12-bit immediate, in `-2048..=2047`.
+        imm: i64,
+    },
+    /// `ANDI`: write `rs1 & imm` to `rd`.
+    Andi {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Sign-extended 12-bit immediate, in `-2048..=2047`.
+        imm: i64,
+    },
+    /// `SLLI`: write `rs1 << shamt` to `rd`.
+    Slli {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Shift amount, in `0..=63`.
+        shamt: u8,
+    },
+    /// `SRLI`: write `rs1 >> shamt` to `rd`, filling with zeros.
+    Srli {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Shift amount, in `0..=63`.
+        shamt: u8,
+    },
+    /// `SRAI`: write `rs1 >> shamt` to `rd`, filling with copies of bit 63.
+    Srai {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Shift amount, in `0..=63`.
+        shamt: u8,
+    },
 
     // ---- I-type ALU (imm) RV64-only word
-    Addiw { rd: u8, rs1: u8, imm: i64 },
-    Slliw { rd: u8, rs1: u8, shamt: u8 }, // shamt 5 bits
-    Srliw { rd: u8, rs1: u8, shamt: u8 },
-    Sraiw { rd: u8, rs1: u8, shamt: u8 },
+    /// `ADDIW`: add `imm` to the low 32 bits of `rs1` and write the 32-bit result, sign-extended to
+    /// 64 bits, to `rd`.
+    Addiw {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Sign-extended 12-bit immediate, in `-2048..=2047`.
+        imm: i64,
+    },
+    /// `SLLIW`: shift the low 32 bits of `rs1` left by `shamt` and write the 32-bit result,
+    /// sign-extended to 64 bits, to `rd`.
+    Slliw {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Shift amount, in `0..=31`.
+        shamt: u8,
+    },
+    /// `SRLIW`: shift the low 32 bits of `rs1` right by `shamt`, filling with zeros, and write the
+    /// 32-bit result, sign-extended to 64 bits, to `rd`.
+    Srliw {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Shift amount, in `0..=31`.
+        shamt: u8,
+    },
+    /// `SRAIW`: shift the low 32 bits of `rs1` right by `shamt`, filling with copies of bit 31, and
+    /// write the 32-bit result, sign-extended to 64 bits, to `rd`.
+    Sraiw {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Shift amount, in `0..=31`.
+        shamt: u8,
+    },
 
     // ---- R-type ALU
-    Add { rd: u8, rs1: u8, rs2: u8 },
-    Sub { rd: u8, rs1: u8, rs2: u8 },
-    Sll { rd: u8, rs1: u8, rs2: u8 },
-    Slt { rd: u8, rs1: u8, rs2: u8 },
-    Sltu { rd: u8, rs1: u8, rs2: u8 },
-    Xor { rd: u8, rs1: u8, rs2: u8 },
-    Srl { rd: u8, rs1: u8, rs2: u8 },
-    Sra { rd: u8, rs1: u8, rs2: u8 },
-    Or { rd: u8, rs1: u8, rs2: u8 },
-    And { rd: u8, rs1: u8, rs2: u8 },
+    /// `ADD`: write `rs1 + rs2` to `rd`.
+    Add {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
+    /// `SUB`: write `rs1 - rs2` to `rd`.
+    Sub {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
+    /// `SLL`: write `rs1 << (rs2 & 63)` to `rd`.
+    Sll {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
+    /// `SLT`: write 1 to `rd` if `rs1 < rs2` as signed integers, otherwise 0.
+    Slt {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
+    /// `SLTU`: write 1 to `rd` if `rs1 < rs2` as unsigned integers, otherwise 0.
+    Sltu {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
+    /// `XOR`: write `rs1 ^ rs2` to `rd`.
+    Xor {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
+    /// `SRL`: write `rs1 >> (rs2 & 63)` to `rd`, filling with zeros.
+    Srl {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
+    /// `SRA`: write `rs1 >> (rs2 & 63)` to `rd`, filling with copies of bit 63.
+    Sra {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
+    /// `OR`: write `rs1 | rs2` to `rd`.
+    Or {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
+    /// `AND`: write `rs1 & rs2` to `rd`.
+    And {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
 
     // ---- R-type ALU RV64-only word
-    Addw { rd: u8, rs1: u8, rs2: u8 },
-    Subw { rd: u8, rs1: u8, rs2: u8 },
-    Sllw { rd: u8, rs1: u8, rs2: u8 },
-    Srlw { rd: u8, rs1: u8, rs2: u8 },
-    Sraw { rd: u8, rs1: u8, rs2: u8 },
+    /// `ADDW`: add the low 32 bits of `rs1` and `rs2` and write the 32-bit result, sign-extended to
+    /// 64 bits, to `rd`.
+    Addw {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
+    /// `SUBW`: subtract the low 32 bits of `rs2` from the low 32 bits of `rs1` and write the 32-bit
+    /// result, sign-extended to 64 bits, to `rd`.
+    Subw {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
+    /// `SLLW`: shift the low 32 bits of `rs1` left by `rs2 & 31` and write the 32-bit result,
+    /// sign-extended to 64 bits, to `rd`.
+    Sllw {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
+    /// `SRLW`: shift the low 32 bits of `rs1` right by `rs2 & 31`, filling with zeros, and write
+    /// the 32-bit result, sign-extended to 64 bits, to `rd`.
+    Srlw {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
+    /// `SRAW`: shift the low 32 bits of `rs1` right by `rs2 & 31`, filling with copies of bit 31,
+    /// and write the 32-bit result, sign-extended to 64 bits, to `rd`.
+    Sraw {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
 
     // ---- M extension
-    Mul { rd: u8, rs1: u8, rs2: u8 },
-    Mulh { rd: u8, rs1: u8, rs2: u8 },
-    Mulhsu { rd: u8, rs1: u8, rs2: u8 },
-    Mulhu { rd: u8, rs1: u8, rs2: u8 },
-    Div { rd: u8, rs1: u8, rs2: u8 },
-    Divu { rd: u8, rs1: u8, rs2: u8 },
-    Rem { rd: u8, rs1: u8, rs2: u8 },
-    Remu { rd: u8, rs1: u8, rs2: u8 },
+    /// `MUL`: write the low 64 bits of `rs1 * rs2` to `rd`.
+    Mul {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
+    /// `MULH`: write the high 64 bits of the 128-bit product of `rs1` and `rs2`, both signed, to
+    /// `rd`.
+    Mulh {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
+    /// `MULHSU`: write the high 64 bits of the 128-bit product of signed `rs1` and unsigned `rs2`
+    /// to `rd`.
+    Mulhsu {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
+    /// `MULHU`: write the high 64 bits of the 128-bit product of `rs1` and `rs2`, both unsigned, to
+    /// `rd`.
+    Mulhu {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
+    /// `DIV`: write `rs1 / rs2` (signed, rounded toward zero) to `rd`. A zero divisor gives -1 and
+    /// `i64::MIN / -1` gives `i64::MIN`; neither traps.
+    Div {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
+    /// `DIVU`: write `rs1 / rs2` (unsigned) to `rd`. A zero divisor gives `u64::MAX`.
+    Divu {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
+    /// `REM`: write the signed remainder of `rs1 / rs2`, which has the sign of `rs1`, to `rd`. A
+    /// zero divisor gives `rs1`; `i64::MIN % -1` gives 0.
+    Rem {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
+    /// `REMU`: write `rs1 % rs2` (unsigned) to `rd`. A zero divisor gives `rs1`.
+    Remu {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
 
     // ---- M extension RV64-only word
-    Mulw { rd: u8, rs1: u8, rs2: u8 },
-    Divw { rd: u8, rs1: u8, rs2: u8 },
-    Divuw { rd: u8, rs1: u8, rs2: u8 },
-    Remw { rd: u8, rs1: u8, rs2: u8 },
-    Remuw { rd: u8, rs1: u8, rs2: u8 },
+    /// `MULW`: multiply the low 32 bits of `rs1` and `rs2` and write the low 32 bits of the
+    /// product, sign-extended to 64 bits, to `rd`.
+    Mulw {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
+    /// `DIVW`: divide the low 32 bits of `rs1` by the low 32 bits of `rs2` as signed integers and
+    /// write the quotient, sign-extended to 64 bits, to `rd`. A zero divisor gives -1; `i32::MIN /
+    /// -1` gives `i32::MIN`.
+    Divw {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
+    /// `DIVUW`: divide the low 32 bits of `rs1` by the low 32 bits of `rs2` as unsigned integers
+    /// and write the 32-bit quotient, sign-extended to 64 bits, to `rd`. A zero divisor gives
+    /// `u64::MAX`.
+    Divuw {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
+    /// `REMW`: write the signed remainder of the low 32 bits of `rs1` divided by the low 32 bits of
+    /// `rs2`, sign-extended to 64 bits, to `rd`. A zero divisor gives the low 32 bits of `rs1`,
+    /// sign-extended; `i32::MIN % -1` gives 0.
+    Remw {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
+    /// `REMUW`: write the unsigned remainder of the low 32 bits of `rs1` divided by the low 32 bits
+    /// of `rs2`, sign-extended to 64 bits, to `rd`. A zero divisor gives the low 32 bits of `rs1`,
+    /// sign-extended.
+    Remuw {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source integer register index.
+        rs1: u8,
+        /// Second source integer register index.
+        rs2: u8,
+    },
 
-    // ---- A extension (aq/rl are accepted but currently behave as barriers
-    // in single-hart mode; they are not retained in `Instr`).
-    LrW { rd: u8, rs1: u8 },
-    LrD { rd: u8, rs1: u8 },
-    ScW { rd: u8, rs1: u8, rs2: u8 },
-    ScD { rd: u8, rs1: u8, rs2: u8 },
-    AmoSwapW { rd: u8, rs1: u8, rs2: u8 },
-    AmoSwapD { rd: u8, rs1: u8, rs2: u8 },
-    AmoAddW { rd: u8, rs1: u8, rs2: u8 },
-    AmoAddD { rd: u8, rs1: u8, rs2: u8 },
-    AmoXorW { rd: u8, rs1: u8, rs2: u8 },
-    AmoXorD { rd: u8, rs1: u8, rs2: u8 },
-    AmoAndW { rd: u8, rs1: u8, rs2: u8 },
-    AmoAndD { rd: u8, rs1: u8, rs2: u8 },
-    AmoOrW { rd: u8, rs1: u8, rs2: u8 },
-    AmoOrD { rd: u8, rs1: u8, rs2: u8 },
-    AmoMinW { rd: u8, rs1: u8, rs2: u8 },
-    AmoMinD { rd: u8, rs1: u8, rs2: u8 },
-    AmoMaxW { rd: u8, rs1: u8, rs2: u8 },
-    AmoMaxD { rd: u8, rs1: u8, rs2: u8 },
-    AmoMinuW { rd: u8, rs1: u8, rs2: u8 },
-    AmoMinuD { rd: u8, rs1: u8, rs2: u8 },
-    AmoMaxuW { rd: u8, rs1: u8, rs2: u8 },
-    AmoMaxuD { rd: u8, rs1: u8, rs2: u8 },
+    // ---- A extension. The `aq` and `rl` bits are ignored and not retained.
+    /// `LR.W`: load the 32-bit value at `rs1`, write it sign-extended to `rd`, and set
+    /// [`Cpu64::reservation`](crate::Cpu64::reservation) to that 4-byte range. Traps with
+    /// [`Trap::MisalignedLoad`] if `rs1` is not a multiple of 4.
+    LrW {
+        /// Destination integer register index.
+        rd: u8,
+        /// Integer register index holding the address.
+        rs1: u8,
+    },
+    /// `LR.D`: load the 64-bit value at `rs1`, write it to `rd`, and set
+    /// [`Cpu64::reservation`](crate::Cpu64::reservation) to that 8-byte range. Traps with
+    /// [`Trap::MisalignedLoad`] if `rs1` is not a multiple of 8.
+    LrD {
+        /// Destination integer register index.
+        rd: u8,
+        /// Integer register index holding the address.
+        rs1: u8,
+    },
+    /// `SC.W`: if the reservation covers exactly the 4 bytes at `rs1`, store the low 32 bits of
+    /// `rs2` there and write 0 to `rd`; otherwise write 1 to `rd` without accessing memory. The
+    /// reservation is cleared unless the store faults. Traps with [`Trap::MisalignedStore`] if
+    /// `rs1` is not a multiple of 4.
+    ScW {
+        /// Destination integer register index.
+        rd: u8,
+        /// Integer register index holding the address.
+        rs1: u8,
+        /// Integer register index of the value to store.
+        rs2: u8,
+    },
+    /// `SC.D`: if the reservation covers exactly the 8 bytes at `rs1`, store `rs2` there and write
+    /// 0 to `rd`; otherwise write 1 to `rd` without accessing memory. The reservation is cleared
+    /// unless the store faults. Traps with [`Trap::MisalignedStore`] if `rs1` is not a multiple of
+    /// 8.
+    ScD {
+        /// Destination integer register index.
+        rd: u8,
+        /// Integer register index holding the address.
+        rs1: u8,
+        /// Integer register index of the value to store.
+        rs2: u8,
+    },
+    /// `AMOSWAP.W`: replace the 32-bit value at `rs1` with the low 32 bits of `rs2`, and write the
+    /// old value, sign-extended to 64 bits, to `rd`.
+    AmoSwapW {
+        /// Destination integer register index.
+        rd: u8,
+        /// Integer register index holding the address.
+        rs1: u8,
+        /// Integer register index of the second operand.
+        rs2: u8,
+    },
+    /// `AMOSWAP.D`: replace the 64-bit value at `rs1` with `rs2`, and write the old value to `rd`.
+    AmoSwapD {
+        /// Destination integer register index.
+        rd: u8,
+        /// Integer register index holding the address.
+        rs1: u8,
+        /// Integer register index of the second operand.
+        rs2: u8,
+    },
+    /// `AMOADD.W`: replace the 32-bit value at `rs1` with its sum with the low 32 bits of `rs2`,
+    /// and write the old value, sign-extended to 64 bits, to `rd`.
+    AmoAddW {
+        /// Destination integer register index.
+        rd: u8,
+        /// Integer register index holding the address.
+        rs1: u8,
+        /// Integer register index of the second operand.
+        rs2: u8,
+    },
+    /// `AMOADD.D`: replace the 64-bit value at `rs1` with its sum with `rs2`, and write the old
+    /// value to `rd`.
+    AmoAddD {
+        /// Destination integer register index.
+        rd: u8,
+        /// Integer register index holding the address.
+        rs1: u8,
+        /// Integer register index of the second operand.
+        rs2: u8,
+    },
+    /// `AMOXOR.W`: replace the 32-bit value at `rs1` with its bitwise XOR with the low 32 bits of
+    /// `rs2`, and write the old value, sign-extended to 64 bits, to `rd`.
+    AmoXorW {
+        /// Destination integer register index.
+        rd: u8,
+        /// Integer register index holding the address.
+        rs1: u8,
+        /// Integer register index of the second operand.
+        rs2: u8,
+    },
+    /// `AMOXOR.D`: replace the 64-bit value at `rs1` with its bitwise XOR with `rs2`, and write the
+    /// old value to `rd`.
+    AmoXorD {
+        /// Destination integer register index.
+        rd: u8,
+        /// Integer register index holding the address.
+        rs1: u8,
+        /// Integer register index of the second operand.
+        rs2: u8,
+    },
+    /// `AMOAND.W`: replace the 32-bit value at `rs1` with its bitwise AND with the low 32 bits of
+    /// `rs2`, and write the old value, sign-extended to 64 bits, to `rd`.
+    AmoAndW {
+        /// Destination integer register index.
+        rd: u8,
+        /// Integer register index holding the address.
+        rs1: u8,
+        /// Integer register index of the second operand.
+        rs2: u8,
+    },
+    /// `AMOAND.D`: replace the 64-bit value at `rs1` with its bitwise AND with `rs2`, and write the
+    /// old value to `rd`.
+    AmoAndD {
+        /// Destination integer register index.
+        rd: u8,
+        /// Integer register index holding the address.
+        rs1: u8,
+        /// Integer register index of the second operand.
+        rs2: u8,
+    },
+    /// `AMOOR.W`: replace the 32-bit value at `rs1` with its bitwise OR with the low 32 bits of
+    /// `rs2`, and write the old value, sign-extended to 64 bits, to `rd`.
+    AmoOrW {
+        /// Destination integer register index.
+        rd: u8,
+        /// Integer register index holding the address.
+        rs1: u8,
+        /// Integer register index of the second operand.
+        rs2: u8,
+    },
+    /// `AMOOR.D`: replace the 64-bit value at `rs1` with its bitwise OR with `rs2`, and write the
+    /// old value to `rd`.
+    AmoOrD {
+        /// Destination integer register index.
+        rd: u8,
+        /// Integer register index holding the address.
+        rs1: u8,
+        /// Integer register index of the second operand.
+        rs2: u8,
+    },
+    /// `AMOMIN.W`: replace the 32-bit value at `rs1` with the signed minimum of it and the low 32
+    /// bits of `rs2`, and write the old value, sign-extended to 64 bits, to `rd`.
+    AmoMinW {
+        /// Destination integer register index.
+        rd: u8,
+        /// Integer register index holding the address.
+        rs1: u8,
+        /// Integer register index of the second operand.
+        rs2: u8,
+    },
+    /// `AMOMIN.D`: replace the 64-bit value at `rs1` with the signed minimum of it and `rs2`, and
+    /// write the old value to `rd`.
+    AmoMinD {
+        /// Destination integer register index.
+        rd: u8,
+        /// Integer register index holding the address.
+        rs1: u8,
+        /// Integer register index of the second operand.
+        rs2: u8,
+    },
+    /// `AMOMAX.W`: replace the 32-bit value at `rs1` with the signed maximum of it and the low 32
+    /// bits of `rs2`, and write the old value, sign-extended to 64 bits, to `rd`.
+    AmoMaxW {
+        /// Destination integer register index.
+        rd: u8,
+        /// Integer register index holding the address.
+        rs1: u8,
+        /// Integer register index of the second operand.
+        rs2: u8,
+    },
+    /// `AMOMAX.D`: replace the 64-bit value at `rs1` with the signed maximum of it and `rs2`, and
+    /// write the old value to `rd`.
+    AmoMaxD {
+        /// Destination integer register index.
+        rd: u8,
+        /// Integer register index holding the address.
+        rs1: u8,
+        /// Integer register index of the second operand.
+        rs2: u8,
+    },
+    /// `AMOMINU.W`: replace the 32-bit value at `rs1` with the unsigned minimum of it and the low
+    /// 32 bits of `rs2`, and write the old value, sign-extended to 64 bits, to `rd`.
+    AmoMinuW {
+        /// Destination integer register index.
+        rd: u8,
+        /// Integer register index holding the address.
+        rs1: u8,
+        /// Integer register index of the second operand.
+        rs2: u8,
+    },
+    /// `AMOMINU.D`: replace the 64-bit value at `rs1` with the unsigned minimum of it and `rs2`,
+    /// and write the old value to `rd`.
+    AmoMinuD {
+        /// Destination integer register index.
+        rd: u8,
+        /// Integer register index holding the address.
+        rs1: u8,
+        /// Integer register index of the second operand.
+        rs2: u8,
+    },
+    /// `AMOMAXU.W`: replace the 32-bit value at `rs1` with the unsigned maximum of it and the low
+    /// 32 bits of `rs2`, and write the old value, sign-extended to 64 bits, to `rd`.
+    AmoMaxuW {
+        /// Destination integer register index.
+        rd: u8,
+        /// Integer register index holding the address.
+        rs1: u8,
+        /// Integer register index of the second operand.
+        rs2: u8,
+    },
+    /// `AMOMAXU.D`: replace the 64-bit value at `rs1` with the unsigned maximum of it and `rs2`,
+    /// and write the old value to `rd`.
+    AmoMaxuD {
+        /// Destination integer register index.
+        rd: u8,
+        /// Integer register index holding the address.
+        rs1: u8,
+        /// Integer register index of the second operand.
+        rs2: u8,
+    },
 
     // ---- Fence / system
+    /// `FENCE`: no-op. The `fm`, `pred`, `succ`, `rs1`, and `rd` fields are ignored.
     Fence,
+    /// `FENCE.I`: no-op. It does not refresh [`Predecoded`](crate::Predecoded) slots.
     FenceI,
+    /// `ECALL`: trap with [`Trap::EnvCall`], leaving `pc` and `instret` unchanged. The caller
+    /// services the call and advances `pc`.
     Ecall,
+    /// `EBREAK` (also produced by `C.EBREAK`): trap with [`Trap::Breakpoint`].
     Ebreak,
+    /// `MRET`: jump to the value of the `mepc` CSR (`0x341`). No privilege mode, `mstatus` update,
+    /// or alignment check is applied.
     Mret,
+    /// `SRET`: jump to the value of the `sepc` CSR (`0x141`). No privilege mode, `sstatus` update,
+    /// or alignment check is applied.
     Sret,
+    /// `WFI`: no-op.
     Wfi,
 
     // ---- Zicsr
-    Csrrw  { rd: u8, rs1: u8, csr: u16 },
-    Csrrs  { rd: u8, rs1: u8, csr: u16 },
-    Csrrc  { rd: u8, rs1: u8, csr: u16 },
-    Csrrwi { rd: u8, uimm: u8, csr: u16 },
-    Csrrsi { rd: u8, uimm: u8, csr: u16 },
-    Csrrci { rd: u8, uimm: u8, csr: u16 },
+    /// `CSRRW`: write `rs1` to the CSR and the CSR's previous value to `rd`. The CSR is not read
+    /// when `rd` is `x0`.
+    Csrrw {
+        /// Destination integer register index; receives the previous CSR value.
+        rd: u8,
+        /// Source integer register index; its value is the write operand.
+        rs1: u8,
+        /// 12-bit CSR address.
+        csr: u16,
+    },
+    /// `CSRRS`: write the CSR's value to `rd`, then, if `rs1` is not `x0`, set the CSR bits that
+    /// are set in `rs1`.
+    Csrrs {
+        /// Destination integer register index; receives the previous CSR value.
+        rd: u8,
+        /// Source integer register index; its value is the write operand.
+        rs1: u8,
+        /// 12-bit CSR address.
+        csr: u16,
+    },
+    /// `CSRRC`: write the CSR's value to `rd`, then, if `rs1` is not `x0`, clear the CSR bits that
+    /// are set in `rs1`.
+    Csrrc {
+        /// Destination integer register index; receives the previous CSR value.
+        rd: u8,
+        /// Source integer register index; its value is the write operand.
+        rs1: u8,
+        /// 12-bit CSR address.
+        csr: u16,
+    },
+    /// `CSRRWI`: write `uimm` to the CSR and the CSR's previous value to `rd`. The CSR is not read
+    /// when `rd` is `x0`.
+    Csrrwi {
+        /// Destination integer register index; receives the previous CSR value.
+        rd: u8,
+        /// Zero-extended 5-bit immediate from the encoding's `rs1` field, in `0..=31`.
+        uimm: u8,
+        /// 12-bit CSR address.
+        csr: u16,
+    },
+    /// `CSRRSI`: write the CSR's value to `rd`, then, if `uimm` is not 0, set the CSR bits that are
+    /// set in `uimm`.
+    Csrrsi {
+        /// Destination integer register index; receives the previous CSR value.
+        rd: u8,
+        /// Zero-extended 5-bit immediate from the encoding's `rs1` field, in `0..=31`.
+        uimm: u8,
+        /// 12-bit CSR address.
+        csr: u16,
+    },
+    /// `CSRRCI`: write the CSR's value to `rd`, then, if `uimm` is not 0, clear the CSR bits that
+    /// are set in `uimm`.
+    Csrrci {
+        /// Destination integer register index; receives the previous CSR value.
+        rd: u8,
+        /// Zero-extended 5-bit immediate from the encoding's `rs1` field, in `0..=31`.
+        uimm: u8,
+        /// 12-bit CSR address.
+        csr: u16,
+    },
 
     // ---- F/D load/store
-    Flw { rd: u8, rs1: u8, imm: i64 },
-    Fld { rd: u8, rs1: u8, imm: i64 },
-    Fsw { rs1: u8, rs2: u8, imm: i64 },
-    Fsd { rs1: u8, rs2: u8, imm: i64 },
+    /// `FLW`: load the 32-bit value at `rs1 + imm` and write it, NaN-boxed, to `rd`.
+    Flw {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// Base address integer register index.
+        rs1: u8,
+        /// Byte offset added to `rs1`: a sign-extended 12-bit immediate, in `-2048..=2047`.
+        imm: i64,
+    },
+    /// `FLD`: load the 64-bit value at `rs1 + imm` and write it to `rd`.
+    Fld {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// Base address integer register index.
+        rs1: u8,
+        /// Byte offset added to `rs1`: a sign-extended 12-bit immediate, in `-2048..=2047`.
+        imm: i64,
+    },
+    /// `FSW`: store the low 32 bits of `rs2` at `rs1 + imm`. The NaN box is not checked.
+    Fsw {
+        /// Base address integer register index.
+        rs1: u8,
+        /// Floating-point register index of the value to store.
+        rs2: u8,
+        /// Byte offset added to `rs1`: a sign-extended 12-bit immediate, in `-2048..=2047`.
+        imm: i64,
+    },
+    /// `FSD`: store the 64 bits of `rs2` at `rs1 + imm`.
+    Fsd {
+        /// Base address integer register index.
+        rs1: u8,
+        /// Floating-point register index of the value to store.
+        rs2: u8,
+        /// Byte offset added to `rs1`: a sign-extended 12-bit immediate, in `-2048..=2047`.
+        imm: i64,
+    },
 
-    // ---- F: arithmetic (rounding-mode handling is delegated to the interpreter).
-    FaddS { rd: u8, rs1: u8, rs2: u8 },
-    FsubS { rd: u8, rs1: u8, rs2: u8 },
-    FmulS { rd: u8, rs1: u8, rs2: u8 },
-    FdivS { rd: u8, rs1: u8, rs2: u8 },
-    FsqrtS { rd: u8, rs1: u8 },
-    FminS { rd: u8, rs1: u8, rs2: u8 },
-    FmaxS { rd: u8, rs1: u8, rs2: u8 },
+    // ---- F: arithmetic. The `rm` field is not retained.
+    /// `FADD.S`: write `rs1 + rs2` to `rd`.
+    FaddS {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+    },
+    /// `FSUB.S`: write `rs1 - rs2` to `rd`.
+    FsubS {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+    },
+    /// `FMUL.S`: write `rs1 * rs2` to `rd`.
+    FmulS {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+    },
+    /// `FDIV.S`: write `rs1 / rs2` to `rd`. A finite non-zero `rs1` divided by zero gives a
+    /// correctly signed infinity and sets DZ only.
+    FdivS {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+    },
+    /// `FSQRT.S`: write the square root of `rs1` to `rd`. Inputs less than zero give the canonical
+    /// NaN and set NV; `-0.0` gives `-0.0`.
+    FsqrtS {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// Source floating-point register index.
+        rs1: u8,
+    },
+    /// `FMIN.S`: write the smaller of `rs1` and `rs2` to `rd`, treating `-0.0` as less than `+0.0`.
+    /// If one operand is NaN the other is returned; if both are, the canonical NaN. Signaling NaN
+    /// operands set NV.
+    FminS {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+    },
+    /// `FMAX.S`: write the larger of `rs1` and `rs2` to `rd`, treating `+0.0` as greater than
+    /// `-0.0`. If one operand is NaN the other is returned; if both are, the canonical NaN.
+    /// Signaling NaN operands set NV.
+    FmaxS {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+    },
 
     // ---- F: FMA
-    FmaddS { rd: u8, rs1: u8, rs2: u8, rs3: u8 },
-    FmsubS { rd: u8, rs1: u8, rs2: u8, rs3: u8 },
-    FnmsubS { rd: u8, rs1: u8, rs2: u8, rs3: u8 },
-    FnmaddS { rd: u8, rs1: u8, rs2: u8, rs3: u8 },
+    /// `FMADD.S`: write `rs1 * rs2 + rs3`, rounded once, to `rd`. Sets NV for 0 × ∞ (even when the
+    /// addend is a quiet NaN) and for ∞ − ∞ in the addition.
+    FmaddS {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+        /// Third source (addend) floating-point register index.
+        rs3: u8,
+    },
+    /// `FMSUB.S`: write `rs1 * rs2 - rs3`, rounded once, to `rd`. Sets NV for 0 × ∞ (even when the
+    /// addend is a quiet NaN) and for ∞ − ∞ in the addition.
+    FmsubS {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+        /// Third source (addend) floating-point register index.
+        rs3: u8,
+    },
+    /// `FNMSUB.S`: write `-(rs1 * rs2) + rs3`, rounded once, to `rd`. Sets NV for 0 × ∞ (even when
+    /// the addend is a quiet NaN) and for ∞ − ∞ in the addition.
+    FnmsubS {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+        /// Third source (addend) floating-point register index.
+        rs3: u8,
+    },
+    /// `FNMADD.S`: write `-(rs1 * rs2) - rs3`, rounded once, to `rd`. Sets NV for 0 × ∞ (even when
+    /// the addend is a quiet NaN) and for ∞ − ∞ in the addition.
+    FnmaddS {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+        /// Third source (addend) floating-point register index.
+        rs3: u8,
+    },
 
     // ---- F: conversions
-    FcvtWS { rd: u8, rs1: u8 },
-    FcvtWuS { rd: u8, rs1: u8 },
-    FcvtLS { rd: u8, rs1: u8 },
-    FcvtLuS { rd: u8, rs1: u8 },
-    FcvtSW { rd: u8, rs1: u8 },
-    FcvtSWu { rd: u8, rs1: u8 },
-    FcvtSL { rd: u8, rs1: u8 },
-    FcvtSLu { rd: u8, rs1: u8 },
+    /// `FCVT.W.S`: convert `rs1` to a signed 32-bit integer, rounding toward zero, and write it
+    /// sign-extended to `rd`. NaN and values at or above 2^31 give `i32::MAX`; values below -2^31
+    /// give `i32::MIN`. NaN, infinities, and inputs whose truncation is out of range set NV;
+    /// otherwise a discarded fraction sets NX.
+    FcvtWS {
+        /// Destination integer register index.
+        rd: u8,
+        /// Source floating-point register index.
+        rs1: u8,
+    },
+    /// `FCVT.WU.S`: convert `rs1` to an unsigned 32-bit integer, rounding toward zero, and write it
+    /// sign-extended to `rd`. NaN and values at or above 2^32 give `u32::MAX`; values at or below
+    /// zero give 0. NaN, infinities, and inputs whose truncation is out of range set NV; otherwise
+    /// a discarded fraction sets NX.
+    FcvtWuS {
+        /// Destination integer register index.
+        rd: u8,
+        /// Source floating-point register index.
+        rs1: u8,
+    },
+    /// `FCVT.L.S`: convert `rs1` to a signed 64-bit integer, rounding toward zero, and write it to
+    /// `rd`. NaN and values at or above 2^63 give `i64::MAX`; values below -2^63 give `i64::MIN`.
+    /// NaN, infinities, and inputs whose truncation is out of range set NV; otherwise a discarded
+    /// fraction sets NX.
+    FcvtLS {
+        /// Destination integer register index.
+        rd: u8,
+        /// Source floating-point register index.
+        rs1: u8,
+    },
+    /// `FCVT.LU.S`: convert `rs1` to an unsigned 64-bit integer, rounding toward zero, and write it
+    /// to `rd`. NaN and values at or above 2^64 give `u64::MAX`; values at or below zero give 0.
+    /// NaN, infinities, and inputs whose truncation is out of range set NV; otherwise a discarded
+    /// fraction sets NX.
+    FcvtLuS {
+        /// Destination integer register index.
+        rd: u8,
+        /// Source floating-point register index.
+        rs1: u8,
+    },
+    /// `FCVT.S.W`: convert the low 32 bits of `rs1`, as a signed integer, to single precision and
+    /// write the result to `rd`. Rounds to nearest, ties to even; sets NX if the result is inexact.
+    FcvtSW {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// Source integer register index.
+        rs1: u8,
+    },
+    /// `FCVT.S.WU`: convert the low 32 bits of `rs1`, as an unsigned integer, to single precision
+    /// and write the result to `rd`. Rounds to nearest, ties to even; sets NX if the result is
+    /// inexact.
+    FcvtSWu {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// Source integer register index.
+        rs1: u8,
+    },
+    /// `FCVT.S.L`: convert `rs1`, as a signed 64-bit integer, to single precision and write the
+    /// result to `rd`. Rounds to nearest, ties to even; sets NX if the result is inexact.
+    FcvtSL {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// Source integer register index.
+        rs1: u8,
+    },
+    /// `FCVT.S.LU`: convert `rs1`, as an unsigned 64-bit integer, to single precision and write the
+    /// result to `rd`. Rounds to nearest, ties to even; sets NX if the result is inexact.
+    FcvtSLu {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// Source integer register index.
+        rs1: u8,
+    },
 
     // ---- F: sign-injection / move / compare / classify
-    FsgnjS { rd: u8, rs1: u8, rs2: u8 },
-    FsgnjnS { rd: u8, rs1: u8, rs2: u8 },
-    FsgnjxS { rd: u8, rs1: u8, rs2: u8 },
-    FmvXW { rd: u8, rs1: u8 },
-    FmvWX { rd: u8, rs1: u8 },
-    FeqS { rd: u8, rs1: u8, rs2: u8 },
-    FltS { rd: u8, rs1: u8, rs2: u8 },
-    FleS { rd: u8, rs1: u8, rs2: u8 },
-    FclassS { rd: u8, rs1: u8 },
+    /// `FSGNJ.S`: write `rs1` with its sign bit replaced by the sign bit of `rs2` to `rd`.
+    FsgnjS {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+    },
+    /// `FSGNJN.S`: write `rs1` with its sign bit replaced by the inverted sign bit of `rs2` to
+    /// `rd`.
+    FsgnjnS {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+    },
+    /// `FSGNJX.S`: write `rs1` with its sign bit replaced by the XOR of the sign bits of `rs1` and
+    /// `rs2` to `rd`.
+    FsgnjxS {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+    },
+    /// `FMV.X.W`: write the low 32 bits of `rs1`, sign-extended to 64 bits, to `rd`. The NaN box is
+    /// not checked.
+    FmvXW {
+        /// Destination integer register index.
+        rd: u8,
+        /// Source floating-point register index.
+        rs1: u8,
+    },
+    /// `FMV.W.X`: write the low 32 bits of `rs1`, NaN-boxed, to `rd`.
+    FmvWX {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// Source integer register index.
+        rs1: u8,
+    },
+    /// `FEQ.S`: write 1 to `rd` if `rs1 == rs2`, otherwise 0. NaN operands compare unequal; only
+    /// signaling NaNs set NV.
+    FeqS {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+    },
+    /// `FLT.S`: write 1 to `rd` if `rs1 < rs2`, otherwise 0. Any NaN operand gives 0 and sets NV.
+    FltS {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+    },
+    /// `FLE.S`: write 1 to `rd` if `rs1 <= rs2`, otherwise 0. Any NaN operand gives 0 and sets NV.
+    FleS {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+    },
+    /// `FCLASS.S`: write a mask with one of bits 0-9 set to `rd`, classifying `rs1` as, in bit
+    /// order: -infinity, negative normal, negative subnormal, -0, +0, positive subnormal, positive
+    /// normal, +infinity, signaling NaN, quiet NaN.
+    FclassS {
+        /// Destination integer register index.
+        rd: u8,
+        /// Source floating-point register index.
+        rs1: u8,
+    },
 
     // ---- D: arithmetic
-    FaddD { rd: u8, rs1: u8, rs2: u8 },
-    FsubD { rd: u8, rs1: u8, rs2: u8 },
-    FmulD { rd: u8, rs1: u8, rs2: u8 },
-    FdivD { rd: u8, rs1: u8, rs2: u8 },
-    FsqrtD { rd: u8, rs1: u8 },
-    FminD { rd: u8, rs1: u8, rs2: u8 },
-    FmaxD { rd: u8, rs1: u8, rs2: u8 },
-    FmaddD { rd: u8, rs1: u8, rs2: u8, rs3: u8 },
-    FmsubD { rd: u8, rs1: u8, rs2: u8, rs3: u8 },
-    FnmsubD { rd: u8, rs1: u8, rs2: u8, rs3: u8 },
-    FnmaddD { rd: u8, rs1: u8, rs2: u8, rs3: u8 },
+    /// `FADD.D`: write `rs1 + rs2` to `rd`.
+    FaddD {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+    },
+    /// `FSUB.D`: write `rs1 - rs2` to `rd`.
+    FsubD {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+    },
+    /// `FMUL.D`: write `rs1 * rs2` to `rd`.
+    FmulD {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+    },
+    /// `FDIV.D`: write `rs1 / rs2` to `rd`. A finite non-zero `rs1` divided by zero gives a
+    /// correctly signed infinity and sets DZ only.
+    FdivD {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+    },
+    /// `FSQRT.D`: write the square root of `rs1` to `rd`. Inputs less than zero give the canonical
+    /// NaN and set NV; `-0.0` gives `-0.0`.
+    FsqrtD {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// Source floating-point register index.
+        rs1: u8,
+    },
+    /// `FMIN.D`: write the smaller of `rs1` and `rs2` to `rd`, treating `-0.0` as less than `+0.0`.
+    /// If one operand is NaN the other is returned; if both are, the canonical NaN. Signaling NaN
+    /// operands set NV.
+    FminD {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+    },
+    /// `FMAX.D`: write the larger of `rs1` and `rs2` to `rd`, treating `+0.0` as greater than
+    /// `-0.0`. If one operand is NaN the other is returned; if both are, the canonical NaN.
+    /// Signaling NaN operands set NV.
+    FmaxD {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+    },
+    /// `FMADD.D`: write `rs1 * rs2 + rs3`, rounded once, to `rd`. Sets NV for 0 × ∞ (even when the
+    /// addend is a quiet NaN) and for ∞ − ∞ in the addition.
+    FmaddD {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+        /// Third source (addend) floating-point register index.
+        rs3: u8,
+    },
+    /// `FMSUB.D`: write `rs1 * rs2 - rs3`, rounded once, to `rd`. Sets NV for 0 × ∞ (even when the
+    /// addend is a quiet NaN) and for ∞ − ∞ in the addition.
+    FmsubD {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+        /// Third source (addend) floating-point register index.
+        rs3: u8,
+    },
+    /// `FNMSUB.D`: write `-(rs1 * rs2) + rs3`, rounded once, to `rd`. Sets NV for 0 × ∞ (even when
+    /// the addend is a quiet NaN) and for ∞ − ∞ in the addition.
+    FnmsubD {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+        /// Third source (addend) floating-point register index.
+        rs3: u8,
+    },
+    /// `FNMADD.D`: write `-(rs1 * rs2) - rs3`, rounded once, to `rd`. Sets NV for 0 × ∞ (even when
+    /// the addend is a quiet NaN) and for ∞ − ∞ in the addition.
+    FnmaddD {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+        /// Third source (addend) floating-point register index.
+        rs3: u8,
+    },
 
     // ---- D: conversions
-    FcvtWD { rd: u8, rs1: u8 },
-    FcvtWuD { rd: u8, rs1: u8 },
-    FcvtLD { rd: u8, rs1: u8 },
-    FcvtLuD { rd: u8, rs1: u8 },
-    FcvtDW { rd: u8, rs1: u8 },
-    FcvtDWu { rd: u8, rs1: u8 },
-    FcvtDL { rd: u8, rs1: u8 },
-    FcvtDLu { rd: u8, rs1: u8 },
-    FcvtSD { rd: u8, rs1: u8 },
-    FcvtDS { rd: u8, rs1: u8 },
+    /// `FCVT.W.D`: convert `rs1` to a signed 32-bit integer, rounding toward zero, and write it
+    /// sign-extended to `rd`. NaN and values at or above 2^31 give `i32::MAX`; values below -2^31
+    /// give `i32::MIN`. NaN, infinities, and inputs whose truncation is out of range set NV;
+    /// otherwise a discarded fraction sets NX.
+    FcvtWD {
+        /// Destination integer register index.
+        rd: u8,
+        /// Source floating-point register index.
+        rs1: u8,
+    },
+    /// `FCVT.WU.D`: convert `rs1` to an unsigned 32-bit integer, rounding toward zero, and write it
+    /// sign-extended to `rd`. NaN and values at or above 2^32 give `u32::MAX`; values at or below
+    /// zero give 0. NaN, infinities, and inputs whose truncation is out of range set NV; otherwise
+    /// a discarded fraction sets NX.
+    FcvtWuD {
+        /// Destination integer register index.
+        rd: u8,
+        /// Source floating-point register index.
+        rs1: u8,
+    },
+    /// `FCVT.L.D`: convert `rs1` to a signed 64-bit integer, rounding toward zero, and write it to
+    /// `rd`. NaN and values at or above 2^63 give `i64::MAX`; values below -2^63 give `i64::MIN`.
+    /// NaN, infinities, and inputs whose truncation is out of range set NV; otherwise a discarded
+    /// fraction sets NX.
+    FcvtLD {
+        /// Destination integer register index.
+        rd: u8,
+        /// Source floating-point register index.
+        rs1: u8,
+    },
+    /// `FCVT.LU.D`: convert `rs1` to an unsigned 64-bit integer, rounding toward zero, and write it
+    /// to `rd`. NaN and values at or above 2^64 give `u64::MAX`; values at or below zero give 0.
+    /// NaN, infinities, and inputs whose truncation is out of range set NV; otherwise a discarded
+    /// fraction sets NX.
+    FcvtLuD {
+        /// Destination integer register index.
+        rd: u8,
+        /// Source floating-point register index.
+        rs1: u8,
+    },
+    /// `FCVT.D.W`: convert the low 32 bits of `rs1`, as a signed integer, to double precision and
+    /// write the result to `rd`. The conversion is always exact.
+    FcvtDW {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// Source integer register index.
+        rs1: u8,
+    },
+    /// `FCVT.D.WU`: convert the low 32 bits of `rs1`, as an unsigned integer, to double precision
+    /// and write the result to `rd`. The conversion is always exact.
+    FcvtDWu {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// Source integer register index.
+        rs1: u8,
+    },
+    /// `FCVT.D.L`: convert `rs1`, as a signed 64-bit integer, to double precision and write the
+    /// result to `rd`. Rounds to nearest, ties to even; sets NX if the result is inexact.
+    FcvtDL {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// Source integer register index.
+        rs1: u8,
+    },
+    /// `FCVT.D.LU`: convert `rs1`, as an unsigned 64-bit integer, to double precision and write the
+    /// result to `rd`. Rounds to nearest, ties to even; sets NX if the result is inexact.
+    FcvtDLu {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// Source integer register index.
+        rs1: u8,
+    },
+    /// `FCVT.S.D`: convert `rs1` to single precision, rounding to nearest, ties to even, and write
+    /// it to `rd`. NaN inputs give the canonical single-precision NaN and set NV only if signaling.
+    /// Otherwise an inexact result sets NX; a finite input that rounds to infinity also sets OF;
+    /// and a tiny inexact result, with tininess detected after rounding, also sets UF.
+    FcvtSD {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// Source floating-point register index.
+        rs1: u8,
+    },
+    /// `FCVT.D.S`: convert `rs1` to double precision (exact) and write it to `rd`. NaN inputs give
+    /// the canonical double-precision NaN; signaling NaNs set NV.
+    FcvtDS {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// Source floating-point register index.
+        rs1: u8,
+    },
 
     // ---- D: sign-injection / move / compare / classify
-    FsgnjD { rd: u8, rs1: u8, rs2: u8 },
-    FsgnjnD { rd: u8, rs1: u8, rs2: u8 },
-    FsgnjxD { rd: u8, rs1: u8, rs2: u8 },
-    FmvXD { rd: u8, rs1: u8 },
-    FmvDX { rd: u8, rs1: u8 },
-    FeqD { rd: u8, rs1: u8, rs2: u8 },
-    FltD { rd: u8, rs1: u8, rs2: u8 },
-    FleD { rd: u8, rs1: u8, rs2: u8 },
-    FclassD { rd: u8, rs1: u8 },
+    /// `FSGNJ.D`: write `rs1` with its sign bit replaced by the sign bit of `rs2` to `rd`.
+    FsgnjD {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+    },
+    /// `FSGNJN.D`: write `rs1` with its sign bit replaced by the inverted sign bit of `rs2` to
+    /// `rd`.
+    FsgnjnD {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+    },
+    /// `FSGNJX.D`: write `rs1` with its sign bit replaced by the XOR of the sign bits of `rs1` and
+    /// `rs2` to `rd`.
+    FsgnjxD {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+    },
+    /// `FMV.X.D`: copy the 64 bits of `rs1` to `rd`.
+    FmvXD {
+        /// Destination integer register index.
+        rd: u8,
+        /// Source floating-point register index.
+        rs1: u8,
+    },
+    /// `FMV.D.X`: copy the 64 bits of `rs1` to `rd`.
+    FmvDX {
+        /// Destination floating-point register index.
+        rd: u8,
+        /// Source integer register index.
+        rs1: u8,
+    },
+    /// `FEQ.D`: write 1 to `rd` if `rs1 == rs2`, otherwise 0. NaN operands compare unequal; only
+    /// signaling NaNs set NV.
+    FeqD {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+    },
+    /// `FLT.D`: write 1 to `rd` if `rs1 < rs2`, otherwise 0. Any NaN operand gives 0 and sets NV.
+    FltD {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+    },
+    /// `FLE.D`: write 1 to `rd` if `rs1 <= rs2`, otherwise 0. Any NaN operand gives 0 and sets NV.
+    FleD {
+        /// Destination integer register index.
+        rd: u8,
+        /// First source floating-point register index.
+        rs1: u8,
+        /// Second source floating-point register index.
+        rs2: u8,
+    },
+    /// `FCLASS.D`: write a mask with one of bits 0-9 set to `rd`, classifying `rs1` as, in bit
+    /// order: -infinity, negative normal, negative subnormal, -0, +0, positive subnormal, positive
+    /// normal, +infinity, signaling NaN, quiet NaN.
+    FclassD {
+        /// Destination integer register index.
+        rd: u8,
+        /// Source floating-point register index.
+        rs1: u8,
+    },
 
-    // ---- macro-op fusion. Each variant covers a fixed-length pair of
-    // original instructions; the predecoder marks the slot with `length`
-    // equal to the sum of the original lengths (typically 8). If a branch
-    // targets the second of the pair directly, that slot still holds the
-    // original Instr so semantics stay correct.
-    //
-    // FusedAuipcAddi: rd = pc + imm  (`auipc rd, immA; addi rd, rd, immB`)
-    FusedAuipcAddi { rd: u8, imm: i64 },
-    // FusedLuiAddi:   rd = imm       (`lui rd, immA; addi rd, rd, immB`)
-    FusedLuiAddi { rd: u8, imm: i64 },
-    // FusedAuipcJalr: jump to (pc + imm), link next-after-pair into rd
-    FusedAuipcJalr { rd: u8, imm: i64 },
-    // FusedZext32:    rd = rs1 & 0xffffffff (`slli rd, rs1, 32; srli rd, rd, 32`)
-    FusedZext32 { rd: u8, rs1: u8 },
-    // FusedSext32:    rd = sext32(rs1 as u32)  (`slli rd, rs1, 32; srai rd, rd, 32`)
-    FusedSext32 { rd: u8, rs1: u8 },
+    // ---- Macro-op fusion. Produced only by the predecoder.
+    /// Fused `AUIPC rd, hi` + `ADDI rd, rd, lo`: write `pc + imm` to `rd`.
+    FusedAuipcAddi {
+        /// Destination integer register index (the `rd` of both original instructions).
+        rd: u8,
+        /// Sum of the `AUIPC` immediate and the `ADDI` immediate.
+        imm: i64,
+    },
+    /// Fused `LUI rd, hi` + `ADDI rd, rd, lo`: write `imm` to `rd`.
+    FusedLuiAddi {
+        /// Destination integer register index (the `rd` of both original instructions).
+        rd: u8,
+        /// Sum of the `LUI` immediate and the `ADDI` immediate.
+        imm: i64,
+    },
+    /// Fused `AUIPC rd, hi` + `JALR rd, rd, lo` (the `call` form): write `pc + length` to `rd`
+    /// and jump to `pc + imm` with bit 0 cleared. The predecoder fuses the pair only when the
+    /// `AUIPC` destination, the `JALR` base, and the `JALR` link register are the same register,
+    /// so the `AUIPC` result is always overwritten by the link value.
+    FusedAuipcJalr {
+        /// Link (destination) integer register index (the `rd` of both original instructions).
+        rd: u8,
+        /// Sum of the `AUIPC` immediate and the `JALR` offset.
+        imm: i64,
+    },
+    /// Fused `SLLI rd, rs1, 32` + `SRLI rd, rd, 32`: write the low 32 bits of `rs1`, zero-extended,
+    /// to `rd`.
+    FusedZext32 {
+        /// Destination integer register index (the `rd` of both original instructions).
+        rd: u8,
+        /// Source integer register index of the `SLLI`.
+        rs1: u8,
+    },
+    /// Fused `SLLI rd, rs1, 32` + `SRAI rd, rd, 32`: write the low 32 bits of `rs1`, sign-extended,
+    /// to `rd`.
+    FusedSext32 {
+        /// Destination integer register index (the `rd` of both original instructions).
+        rd: u8,
+        /// Source integer register index of the `SLLI`.
+        rs1: u8,
+    },
 
+    /// An encoding the decoder does not recognize, including reserved encodings and compressed
+    /// halfwords that [`decompress`](crate::rvc::decompress) maps to 0. Executing it traps with
+    /// [`Trap::IllegalInstruction`].
     Illegal,
 }
 
-/// Decode one 32-bit RV64I word. Returns [`Instr::Illegal`] for anything
-/// outside the supported instruction set.
+/// Decode one 32-bit instruction word.
+///
+/// `raw` is the instruction as read from little-endian memory. Expand 16-bit
+/// compressed instructions with [`decompress`](crate::rvc::decompress) first.
+/// Any word outside the supported set decodes as [`Instr::Illegal`], including
+/// every word whose low two bits are not `0b11`. Never returns a `Fused*`
+/// variant.
+///
+/// Some fields are ignored rather than validated: the `rm` field of
+/// floating-point instructions (including the reserved values 5 and 6), the
+/// `aq`/`rl` bits of atomics, and every `FENCE`/`FENCE.I` field other than
+/// the opcode and `funct3`.
+///
+/// # Examples
+///
+/// ```
+/// use risky_core::{Instr, decode};
+///
+/// // addi x1, x0, 42
+/// assert_eq!(decode(0x02a0_0093), Instr::Addi { rd: 1, rs1: 0, imm: 42 });
+/// // sd x5, -8(x2): the split S-type immediate is reassembled and sign-extended.
+/// assert_eq!(decode(0xfe51_3c23), Instr::Sd { rs1: 2, rs2: 5, imm: -8 });
+/// assert_eq!(decode(0), Instr::Illegal);
+/// ```
 #[inline]
 pub fn decode(raw: u32) -> Instr {
     let opcode = raw & 0x7f;

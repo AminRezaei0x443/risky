@@ -1,16 +1,33 @@
-//! The authoring bridge: a friendly JSON manifest (emitted by the Python
-//! SDK's `@tool` decorator) parsed into a [`ManifestSpec`].
+//! JSON tool manifests for authoring capsules.
 //!
-//! The signed wire format is `postcard`; this module is the *authoring*
-//! surface, so tool authors never hand-write postcard or serde's
-//! externally-tagged enums. A `@tool(...)` decorator emits `ToolManifest` JSON;
-//! `capsule build` parses it here and produces the signed capsule.
+//! [`ToolManifest`] is the JSON format read by the `capsule build`,
+//! `build-python`, and `build-js` commands and emitted by the Python helper
+//! in `sdk/python`. [`ToolManifest::to_manifest`] converts it to a
+//! [`ManifestSpec`]. The format covers a subset of the grammar: no `Mem` or
+//! `Spawn` caps, no listen ports, and file paths only as prefixes.
+//!
+//! ```
+//! use risky_capsule::authoring::ToolManifest;
+//!
+//! let tool = ToolManifest::from_json(r#"{
+//!     "name": "word-count",
+//!     "fuel": 5000000,
+//!     "caps": [
+//!         {"kind": "cycles", "max": 5000000},
+//!         {"kind": "file", "paths": ["/input/"], "read": true},
+//!         {"kind": "rng", "seed": 7}
+//!     ]
+//! }"#)?;
+//! let manifest = tool.to_manifest().map_err(|e| e.to_string())?;
+//! assert_eq!(manifest.required.len(), 3);
+//! # Ok::<(), String>(())
+//! ```
 
 use serde::Deserialize;
 
 use crate::{CapSpec, FileOpsSpec, ManifestSpec, NetSpec, PathSpec, RngSpec};
 
-/// One dialable endpoint in the authoring JSON.
+/// A dial target in the authoring JSON, converted to a [`NetSpec`].
 #[derive(Deserialize, Clone, Debug)]
 pub struct NetEntry {
     /// Host name (or `"*"`).
@@ -19,16 +36,19 @@ pub struct NetEntry {
     pub port: u16,
 }
 
-/// One capability in the friendly authoring JSON (internally tagged by `kind`).
+/// One capability in the authoring JSON, tagged by a lowercase `"kind"`
+/// field.
 #[derive(Deserialize, Clone, Debug)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ToolCap {
-    /// Instruction budget.
+    /// `{"kind": "cycles", "max": N}`: [`CapSpec::Cycles`].
     Cycles {
         /// Max retired instructions (`0` = unlimited).
         max: u64,
     },
-    /// File access under `paths` (mapped to prefix matchers).
+    /// `{"kind": "file", "paths": [...], "read": bool, "write": bool,
+    /// "stat": bool}`: [`CapSpec::File`] with every path as a
+    /// [`PathSpec::Prefix`]. Omitted flags are `false`.
     File {
         /// Path prefixes.
         paths: Vec<String>,
@@ -42,17 +62,20 @@ pub enum ToolCap {
         #[serde(default)]
         stat: bool,
     },
-    /// Network dial allowlist.
+    /// `{"kind": "net", "dial": [{"host": ..., "port": ...}]}`:
+    /// [`CapSpec::Net`] with no listen ports.
     Net {
         /// Endpoints.
         dial: Vec<NetEntry>,
     },
-    /// Clock resolution.
+    /// `{"kind": "time", "resolution_ns": N}`: [`CapSpec::Time`].
     Time {
         /// Nanoseconds.
         resolution_ns: u64,
     },
-    /// Randomness. `seed = null` → host entropy; a number → deterministic seed.
+    /// `{"kind": "rng", "seed": N}`: [`CapSpec::Rng`] with
+    /// [`RngSpec::Seed`], or [`RngSpec::HostEntropy`] if `seed` is `null`
+    /// or omitted.
     Rng {
         /// Optional deterministic seed.
         #[serde(default)]
@@ -80,15 +103,17 @@ impl ToolCap {
     }
 }
 
-/// The friendly authoring manifest the Python SDK emits.
+/// A tool's authoring manifest. Unknown JSON fields are ignored.
 #[derive(Deserialize, Clone, Debug)]
 pub struct ToolManifest {
-    /// Tool / capsule name.
+    /// Capsule name.
     pub name: String,
-    /// Fuel budget for the envelope.
+    /// [`Envelope::fuel`](crate::Envelope::fuel) for the `capsule build`
+    /// commands (default 0). Independent of any `cycles` cap.
     #[serde(default)]
     pub fuel: u64,
-    /// Guest memory bytes for the envelope (`0` → a default is chosen).
+    /// [`Envelope::mem_bytes`](crate::Envelope::mem_bytes) for the `capsule
+    /// build` commands; 0 (the default) lets the command choose.
     #[serde(default)]
     pub mem_bytes: u64,
     /// Declared capabilities.
@@ -96,12 +121,20 @@ pub struct ToolManifest {
 }
 
 impl ToolManifest {
-    /// Parse authoring JSON.
+    /// Parse a manifest from JSON.
+    ///
+    /// # Errors
+    ///
+    /// The `serde_json` error message.
     pub fn from_json(s: &str) -> Result<Self, String> {
         serde_json::from_str(s).map_err(|e| e.to_string())
     }
 
-    /// The declared caps as a [`ManifestSpec`] (validated + canonicalized).
+    /// The caps as a validated, canonicalized [`ManifestSpec`].
+    ///
+    /// # Errors
+    ///
+    /// As for [`ManifestSpec::validate`].
     pub fn to_manifest(&self) -> Result<ManifestSpec, crate::CapsuleError> {
         let m = ManifestSpec::new(self.caps.iter().cloned().map(ToolCap::into_cap).collect());
         m.validate()?;

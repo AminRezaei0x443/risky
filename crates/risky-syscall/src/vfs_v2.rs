@@ -1,17 +1,54 @@
-//! VFS v2: mount table, confined host-directory backend, and
-//! per-fd rights.
+//! Mount table and host-directory backend.
 //!
-//! This layer sits behind the [`crate::vfs::VirtualFs`] trait (whose
-//! surface includes default-`Unsupported` methods, so the
-//! `Empty`/`InMemory` backends keep compiling). Three pieces:
+//! - [`MountTable`] normalizes guest paths with [`normalize_guest_path`],
+//!   routes them to child [`VirtualFs`] backends by the longest matching
+//!   path prefix, and gives the guest one fd namespace across them.
+//! - [`HostDirFs`] exposes one host directory to the guest. It is read-only
+//!   unless built with [`HostDirFs::writable`]. Every path is checked
+//!   against the directory before it is used; [`HostDirFs`] describes the
+//!   checks and the cases they do not cover.
+//! - [`FileRights`] records at open time whether a [`HostDirFs`] fd may be
+//!   read or written. `read` and `write` check only these flags.
 //!
-//! - [`MountTable`] routes guest paths to child backends by longest
-//!   matching prefix, owning a single global fd namespace.
-//! - [`HostDirFs`] exposes a *real* host directory to the guest,
-//!   **confined** so no guest path can escape the mount root (see
-//!   [`HostDirFs::resolve`] for the exact rules and their limits).
-//! - Per-fd [`FileRights`] freeze read/write at open time; a write to a
-//!   read-only fd is refused without re-consulting any policy.
+//! # Example
+//!
+//! ```
+//! use risky_syscall::vfs::{AT_FDCWD, O_RDONLY, O_WRONLY, VfsError, VirtualFs};
+//! use risky_syscall::vfs_v2::{HostDirFs, MountTable};
+//!
+//! let dir = std::env::temp_dir().join(format!("risky-vfs-doc-{}", std::process::id()));
+//! std::fs::create_dir_all(&dir)?;
+//! std::fs::write(dir.join("hello.txt"), "hello")?;
+//!
+//! let mut fs = MountTable::new().mount("/data", HostDirFs::new(&dir).unwrap());
+//!
+//! let fd = fs.openat(AT_FDCWD, b"/data/hello.txt", O_RDONLY, 0).unwrap();
+//! let mut buf = [0u8; 16];
+//! let n = fs.read(fd, &mut buf).unwrap();
+//! assert_eq!(&buf[..n], b"hello");
+//!
+//! // Read-only by default: write intent is refused before the path is used.
+//! assert!(matches!(
+//!     fs.openat(AT_FDCWD, b"/data/hello.txt", O_WRONLY, 0),
+//!     Err(VfsError::Denied)
+//! ));
+//! // Paths are normalized before routing: this is `/etc/passwd`, which no
+//! // mount owns.
+//! assert!(matches!(
+//!     fs.openat(AT_FDCWD, b"/data/../../etc/passwd", O_RDONLY, 0),
+//!     Err(VfsError::NotFound)
+//! ));
+//!
+//! // Used directly, `HostDirFs` refuses `..` above its root.
+//! let mut host = HostDirFs::new(&dir).unwrap();
+//! assert!(matches!(
+//!     host.openat(AT_FDCWD, b"/../etc/passwd", O_RDONLY, 0),
+//!     Err(VfsError::Denied)
+//! ));
+//!
+//! std::fs::remove_dir_all(&dir)?;
+//! # Ok::<(), std::io::Error>(())
+//! ```
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -19,19 +56,33 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
-use crate::vfs::{mode, VfsError, VfsStat, VirtualFs, O_RDWR, O_WRONLY};
+use crate::vfs::{mode, VfsError, VfsStat, VirtualFs, AT_FDCWD, AT_REMOVEDIR, O_RDWR, O_WRONLY};
 
-/// Linux open-flag bits supported beyond the access mode.
+/// Linux `O_CREAT`: create the file if it does not exist. Requires a
+/// writable [`HostDirFs`].
 pub const O_CREAT: i32 = 0o100;
+/// Linux `O_TRUNC`: truncate the file to zero length. Requires a writable
+/// [`HostDirFs`].
 pub const O_TRUNC: i32 = 0o1000;
+/// Linux `O_APPEND`: every write goes to the end of the file.
 pub const O_APPEND: i32 = 0o2000;
+/// Linux `O_DIRECTORY`: fail unless the path is a directory.
 pub const O_DIRECTORY: i32 = 0o200000;
+/// Linux `O_EXCL`: with [`O_CREAT`], fail if the path already exists.
+pub const O_EXCL: i32 = 0o200;
 
-/// Rights frozen onto an fd at open time (Capsicum-style model).
-/// Hot-path ops check these bits; they never re-walk a path pattern.
+/// Read and write permission recorded on a [`HostDirFs`] fd when it is
+/// opened.
+///
+/// Derived from the access mode (`flags & 3`): [`O_RDONLY`](crate::vfs::O_RDONLY)
+/// and the invalid value 3 give read only, [`O_WRONLY`] gives write only,
+/// and [`O_RDWR`] gives both. `read` and `write` on the fd check these flags
+/// and nothing else.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct FileRights {
+    /// The fd may be read.
     pub read: bool,
+    /// The fd may be written.
     pub write: bool,
 }
 
@@ -45,16 +96,23 @@ impl FileRights {
     }
 }
 
-/// A directory entry yielded by [`VirtualFs::readdir`].
+/// A directory entry returned by [`VirtualFs::readdir`].
 #[derive(Clone, Debug)]
 pub struct DirEntry {
+    /// File name within the directory, not a path. [`HostDirFs`] converts
+    /// non-UTF-8 host names lossily (invalid sequences become U+FFFD), so
+    /// such entries cannot be opened by the reported name.
     pub name: String,
-    /// Linux `d_type`: `DT_REG` (8), `DT_DIR` (4), `DT_LNK` (10), …
+    /// Linux `d_type`, such as [`DT_REG`], [`DT_DIR`], or [`DT_LNK`].
     pub d_type: u8,
 }
 
+/// `d_type` for a directory.
 pub const DT_DIR: u8 = 4;
+/// `d_type` for a regular file. [`HostDirFs`] also reports FIFOs, sockets,
+/// and devices with this value.
 pub const DT_REG: u8 = 8;
+/// `d_type` for a symbolic link.
 pub const DT_LNK: u8 = 10;
 
 // ---------------------------------------------------------------------
@@ -75,11 +133,100 @@ struct HostOpen {
     dents_done: bool,
 }
 
-/// Read/write access to a host directory, confined to that directory.
+/// Backend that exposes one host directory, the mount root, to the guest.
 ///
-/// The default posture is read-only (`writable = false`); opt into
-/// writes with [`HostDirFs::writable`]. Even writable, every path is
-/// confined to the root — see [`resolve`](Self::resolve).
+/// Guest paths name files under the root, and `/` is the root itself.
+/// Absolute paths ignore `dirfd`; a relative path is resolved from the root
+/// when `dirfd` is [`AT_FDCWD`] and returns
+/// [`VfsError::Unsupported`] otherwise. The empty path returns
+/// [`VfsError::NotFound`]. Host operations run with the host process's own
+/// permissions.
+///
+/// # Read-only and writable mode
+///
+/// The backend is read-only unless built with
+/// [`writable(true)`](Self::writable). A read-only backend returns
+/// [`VfsError::Denied`] from `openat` with `O_WRONLY`, `O_RDWR`, [`O_CREAT`],
+/// or [`O_TRUNC`], before the path is resolved, and from `unlinkat`. A
+/// writable backend lets the guest create, truncate, overwrite, and delete
+/// any regular file, symbolic link, or empty directory under the root, but
+/// not the root itself.
+///
+/// # Path checks
+///
+/// `openat`, `statat`, and `unlinkat` check the guest path as follows:
+///
+/// 1. The path must be UTF-8, or [`VfsError::Invalid`] is returned.
+/// 2. `.` and empty components are dropped and each `..` removes the
+///    previous component. A `..` above the root returns
+///    [`VfsError::Denied`]. A leading `/` is ignored. (Under a
+///    [`MountTable`], paths arrive already normalized and contain no `..`.)
+/// 3. The parent directory of the final component is canonicalized, which
+///    resolves every symbolic link in it, and must equal the root or lie
+///    beneath it, or [`VfsError::Denied`] is returned.
+/// 4. The final component is looked up in that parent without following a
+///    symbolic link:
+///    - `unlinkat` removes the entry itself. A symbolic link is removed,
+///      never its target.
+///    - `openat` with [`O_CREAT`] on a missing entry creates it with
+///      exclusive-create semantics (`O_CREAT | O_EXCL`), so the kernel
+///      refuses to follow anything that appears at that name. `openat` with
+///      [`O_CREAT`] on a symbolic link, dangling or not, returns
+///      [`VfsError::Denied`].
+///    - Otherwise (`openat` without [`O_CREAT`], and `statat`), a symbolic
+///      link is canonicalized and its target must exist under the root
+///      ([`VfsError::NotFound`] if it does not exist, [`VfsError::Denied`] if
+///      it is outside).
+///
+/// # What the checks do not cover
+///
+/// - **Race with other host processes.** The checks and the later open,
+///   stat, or unlink are separate system calls on host paths. If another
+///   process replaces a directory under the root with a symbolic link
+///   between them, the operation can follow the new link outside the root.
+///   Newly created files are not affected, because exclusive create does
+///   not follow a link at the final component. The guest cannot cause the
+///   race itself, because no syscall handled by [`crate::LinuxLike`] creates
+///   links or renames files. The kernel-enforced alternative, `openat2` with
+///   `RESOLVE_BENEATH`, is not used.
+/// - **Hard links.** A hard link under the root to a file elsewhere is
+///   indistinguishable from a regular file and is opened like one.
+/// - **Special files.** FIFOs, sockets, and device nodes under the root are
+///   opened like regular files. Opening a FIFO blocks the guest's thread
+///   until a writer opens it.
+/// - **Resource limits.** There is no limit on open fds; each one holds a
+///   host file descriptor until the guest closes it or the backend is
+///   dropped.
+///
+/// # Other behavior
+///
+/// - Directories can be opened only without write intent, for `readdir`;
+///   write intent returns [`VfsError::IsDir`]. [`O_DIRECTORY`] on a
+///   non-directory returns [`VfsError::NotDir`].
+/// - [`O_EXCL`] with [`O_CREAT`] returns [`VfsError::Exists`] for an
+///   existing entry. [`O_APPEND`] is honored for writable fds. `O_NOFOLLOW`
+///   and other flags are ignored. `mode` is ignored, so new files get the
+///   host process's default permissions.
+/// - `unlinkat` without [`AT_REMOVEDIR`] returns
+///   [`VfsError::IsDir`] for a directory. With it, a non-directory returns
+///   [`VfsError::NotDir`], a non-empty directory [`VfsError::NotEmpty`], and
+///   the root [`VfsError::Busy`]. Other flag bits return
+///   [`VfsError::Invalid`].
+/// - `read` on a directory or a write-only fd, and `write` on a read-only fd,
+///   return [`VfsError::Denied`]. Reads and writes are single host calls and
+///   can be short.
+/// - `lseek` with `SEEK_SET` clamps a negative offset to 0. On a directory
+///   fd, only `lseek(fd, 0, SEEK_SET)` is accepted; it rewinds `readdir`.
+/// - `readdir` returns every entry except `.` and `..` on the first call for
+///   an fd (or after a rewind) and an empty list afterwards. Entries are
+///   listed by host path at that time.
+/// - `fstat` and `statat` report `S_IFDIR | 0o755` for directories and
+///   `S_IFREG | 0o644` for everything else, with the host size and inode
+///   number. Host permission bits are not reported. `statat` reports the
+///   target of a symbolic link, never the link.
+/// - Host errors map to the [`VfsError`] variant of the same kind
+///   (not found, permission denied, exists, not a directory, is a
+///   directory, not empty, busy) and to [`VfsError::Invalid`] otherwise.
 #[derive(Debug)]
 pub struct HostDirFs {
     /// Canonicalized mount root. All resolution is confined beneath it.
@@ -90,8 +237,16 @@ pub struct HostDirFs {
 }
 
 impl HostDirFs {
-    /// Mount `host_dir` read-only. Returns `Err` if the directory does
-    /// not exist / cannot be canonicalized (a mount root must be real).
+    /// Create a read-only backend rooted at `host_dir`.
+    ///
+    /// `host_dir` is canonicalized once, resolving symbolic links, and the
+    /// result is the root for the backend's lifetime.
+    ///
+    /// # Errors
+    ///
+    /// [`VfsError::NotFound`] if `host_dir` cannot be canonicalized (for
+    /// example, it does not exist or a component is not searchable), and
+    /// [`VfsError::Invalid`] if it is not a directory.
     pub fn new(host_dir: impl AsRef<Path>) -> Result<Self, VfsError> {
         let root = std::fs::canonicalize(host_dir.as_ref()).map_err(|_| VfsError::NotFound)?;
         if !root.is_dir() {
@@ -100,63 +255,116 @@ impl HostDirFs {
         Ok(Self { root, writable: false, open: HashMap::new(), next_fd: 3 })
     }
 
-    /// Allow writes/creates/truncation under the mount root.
+    /// Set whether the guest may create, write, truncate, and delete files
+    /// under the root (`true`), or only read (`false`, the default).
     #[must_use]
     pub fn writable(mut self, on: bool) -> Self {
         self.writable = on;
         self
     }
 
-    /// Resolve a guest path to a confined host path, or `Err(Denied)` if
-    /// it would escape the mount root.
+    /// Map a guest path to a host path under the root.
     ///
-    /// Two layers, both required:
+    /// Applies the checks listed under "Path checks" on [`HostDirFs`] and
+    /// returns:
     ///
-    /// 1. **Lexical**: normalize `.`/`..`/`//` against the root; a `..`
-    ///    that would climb above the root is rejected outright. So the
-    ///    *textual* path can never point outside.
-    /// 2. **Symlink**: the resolved path (or, for a not-yet-existing
-    ///    target, its parent) is `canonicalize`d and required to still
-    ///    start with the canonical root — so a symlink inside the mount
-    ///    pointing outside it is rejected too.
+    /// - for an existing entry that is not a symbolic link, its canonical
+    ///   path;
+    /// - for a symbolic link, its canonical target if that exists and is
+    ///   under the root ([`VfsError::Denied`] if it is outside,
+    ///   [`VfsError::NotFound`] if it does not exist). With `for_create`, a
+    ///   symbolic link returns [`VfsError::Denied`] instead;
+    /// - for a missing entry, its path below the canonical parent if
+    ///   `for_create` is set, otherwise [`VfsError::NotFound`].
     ///
-    /// **Known limit vs `openat2(RESOLVE_BENEATH)`**: this is
-    /// resolve-then-open, so it is not perfectly TOCTOU-safe against a
-    /// concurrent rename of a directory component between the
-    /// `canonicalize` and the `open`. Under risky the host directory is
-    /// controlled by the (trusted) embedder, not the guest, so the race
-    /// window is not guest-reachable; the kernel-enforced upgrade
-    /// (openat2) is a documented follow-up needing a libc/nix dep.
+    /// The returned path is valid only at the time of the call; see "What
+    /// the checks do not cover".
+    ///
+    /// # Errors
+    ///
+    /// [`VfsError::Invalid`] for a non-UTF-8 path, [`VfsError::Denied`] if
+    /// the path, its parent, or a followed link is outside the root,
+    /// [`VfsError::NotFound`] if the path or its parent does not exist, and
+    /// [`VfsError::NotDir`] if a parent component is not a directory.
     pub fn resolve(&self, guest_path: &[u8], for_create: bool) -> Result<PathBuf, VfsError> {
-        let p = std::str::from_utf8(guest_path).map_err(|_| VfsError::Invalid)?;
-        let rel = lexical_confine(p)?; // relative, guaranteed no leading `..`
-        let candidate = self.root.join(&rel);
-
-        // Symlink layer: canonicalize the deepest existing prefix.
-        let check = if candidate.exists() {
-            std::fs::canonicalize(&candidate).map_err(|_| VfsError::NotFound)?
-        } else if for_create {
-            // Canonicalize the parent (must exist), re-join the leaf.
-            let parent = candidate.parent().ok_or(VfsError::Invalid)?;
-            let leaf = candidate.file_name().ok_or(VfsError::Invalid)?;
-            let cparent = std::fs::canonicalize(parent).map_err(|_| VfsError::NotFound)?;
-            cparent.join(leaf)
-        } else {
-            return Err(VfsError::NotFound);
-        };
-
-        if check == self.root || check.starts_with(&self.root) {
-            Ok(check)
-        } else {
-            Err(VfsError::Denied)
+        let (entry, md) = self.locate(guest_path)?;
+        match md {
+            None if for_create => Ok(entry),
+            None => Err(VfsError::NotFound),
+            Some(md) if md.file_type().is_symlink() => {
+                if for_create {
+                    return Err(VfsError::Denied);
+                }
+                self.follow_link(&entry)
+            }
+            Some(_) => Ok(entry),
         }
     }
 
-    fn alloc_fd(&mut self) -> i32 {
-        let fd = self.next_fd;
-        self.next_fd += 1;
-        fd
+    /// Locate the directory entry a guest path names, without following a
+    /// symbolic link at the final component.
+    ///
+    /// Returns the entry's host path (the canonical parent joined with the
+    /// final name, or the root for `/`) and its `symlink_metadata`, or
+    /// `None` if the entry does not exist.
+    fn locate(&self, guest_path: &[u8]) -> Result<(PathBuf, Option<std::fs::Metadata>), VfsError> {
+        let p = std::str::from_utf8(guest_path).map_err(|_| VfsError::Invalid)?;
+        let rel = lexical_confine(p)?; // relative, guaranteed no `..`
+        let entry = match (rel.parent(), rel.file_name()) {
+            (Some(parent), Some(leaf)) => {
+                // Every symbolic link in the parent is resolved here, and the
+                // result must still be under the root.
+                let cparent = std::fs::canonicalize(self.root.join(parent)).map_err(map_io)?;
+                if !self.contains(&cparent) {
+                    return Err(VfsError::Denied);
+                }
+                cparent.join(leaf)
+            }
+            _ => self.root.clone(),
+        };
+        match std::fs::symlink_metadata(&entry) {
+            Ok(md) => Ok((entry, Some(md))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((entry, None)),
+            Err(e) => Err(map_io(e)),
+        }
     }
+
+    /// Canonicalize the symbolic link at `link` and require the target to
+    /// exist under the root.
+    fn follow_link(&self, link: &Path) -> Result<PathBuf, VfsError> {
+        let target = std::fs::canonicalize(link).map_err(map_io)?;
+        if self.contains(&target) { Ok(target) } else { Err(VfsError::Denied) }
+    }
+
+    fn contains(&self, p: &Path) -> bool {
+        p == self.root || p.starts_with(&self.root)
+    }
+
+    fn alloc_fd(&mut self) -> Result<i32, VfsError> {
+        let fd = self.next_fd;
+        self.next_fd = fd.checked_add(1).ok_or(VfsError::TooManyFiles)?;
+        Ok(fd)
+    }
+
+    fn insert_open(&mut self, open: HostOpen) -> Result<i32, VfsError> {
+        let fd = self.alloc_fd()?;
+        self.open.insert(fd, open);
+        Ok(fd)
+    }
+}
+
+/// Reject a relative path with a `dirfd` other than [`AT_FDCWD`]: the
+/// backends here do not track which directory an fd names, so resolving it
+/// from `/` would reach a different file than Linux would. Also rejects the
+/// empty path, which Linux reports as `ENOENT`.
+fn check_path_arg(dirfd: i32, path: &[u8]) -> Result<(), VfsError> {
+    if path.is_empty() {
+        return Err(VfsError::NotFound);
+    }
+    if path[0] != b'/' && dirfd != AT_FDCWD {
+        return Err(VfsError::Unsupported);
+    }
+    Ok(())
 }
 
 /// Lexically normalize a guest path into a root-relative `PathBuf`,
@@ -187,43 +395,75 @@ fn lexical_confine(path: &str) -> Result<PathBuf, VfsError> {
 }
 
 impl VirtualFs for HostDirFs {
-    fn openat(&mut self, _dirfd: i32, path: &[u8], flags: i32, _mode: u32) -> Result<i32, VfsError> {
+    fn openat(&mut self, dirfd: i32, path: &[u8], flags: i32, _mode: u32) -> Result<i32, VfsError> {
+        check_path_arg(dirfd, path)?;
         let rights = FileRights::from_flags(flags);
+        let create = (flags & O_CREAT) != 0;
         let wants_write = rights.write || (flags & (O_CREAT | O_TRUNC)) != 0;
         if wants_write && !self.writable {
             return Err(VfsError::Denied);
         }
-        let real = self.resolve(path, (flags & O_CREAT) != 0)?;
+        let (entry, md) = self.locate(path)?;
 
-        // Directory open (readdir target).
-        if real.is_dir() {
+        let real = match md {
+            None => {
+                if !create {
+                    return Err(VfsError::NotFound);
+                }
+                if (flags & O_DIRECTORY) != 0 {
+                    return Err(VfsError::Invalid);
+                }
+                // `create_new` is O_CREAT|O_EXCL: the kernel creates the leaf
+                // in the already-checked parent and fails with EEXIST rather
+                // than follow anything (including a symbolic link) that
+                // appeared there since `locate`. The host handle is opened
+                // for writing because `create_new` requires it; the guest's
+                // access is still limited by `rights`.
+                let mut opts = OpenOptions::new();
+                opts.read(rights.read).write(true).create_new(true);
+                if (flags & O_APPEND) != 0 {
+                    opts.append(true);
+                }
+                let file = opts.open(&entry).map_err(map_io)?;
+                return self.insert_open(HostOpen { file, rights, is_dir: false, real: entry, dents_done: false });
+            }
+            Some(md) if md.file_type().is_symlink() => {
+                // Never create, truncate, or exclusively open through a link.
+                if create {
+                    return Err(VfsError::Denied);
+                }
+                self.follow_link(&entry)?
+            }
+            Some(_) => {
+                if create && (flags & O_EXCL) != 0 {
+                    return Err(VfsError::Exists);
+                }
+                entry
+            }
+        };
+
+        // Existing file or directory at a canonical path under the root.
+        let md = std::fs::metadata(&real).map_err(map_io)?;
+        if md.is_dir() {
             if wants_write {
-                return Err(VfsError::Denied);
+                return Err(VfsError::IsDir);
             }
             let file = File::open(&real).map_err(map_io)?;
-            let fd = self.alloc_fd();
-            self.open.insert(fd, HostOpen { file, rights, is_dir: true, real, dents_done: false });
-            return Ok(fd);
+            return self.insert_open(HostOpen { file, rights, is_dir: true, real, dents_done: false });
         }
         if (flags & O_DIRECTORY) != 0 {
-            return Err(VfsError::Invalid);
+            return Err(VfsError::NotDir);
         }
-
         let mut opts = OpenOptions::new();
         opts.read(rights.read).write(rights.write);
-        if (flags & O_CREAT) != 0 {
-            opts.create(true);
-        }
         if (flags & O_TRUNC) != 0 {
             opts.truncate(true);
         }
-        if (flags & O_APPEND) != 0 {
+        if rights.write && (flags & O_APPEND) != 0 {
             opts.append(true);
         }
         let file = opts.open(&real).map_err(map_io)?;
-        let fd = self.alloc_fd();
-        self.open.insert(fd, HostOpen { file, rights, is_dir: false, real, dents_done: false });
-        Ok(fd)
+        self.insert_open(HostOpen { file, rights, is_dir: false, real, dents_done: false })
     }
 
     fn close(&mut self, fd: i32) -> Result<(), VfsError> {
@@ -249,6 +489,14 @@ impl VirtualFs for HostDirFs {
     fn lseek(&mut self, fd: i32, offset: i64, whence: i32) -> Result<i64, VfsError> {
         use crate::vfs::{SEEK_CUR, SEEK_END, SEEK_SET};
         let f = self.open.get_mut(&fd).ok_or(VfsError::BadFd)?;
+        if f.is_dir {
+            // Only rewinding (`rewinddir`) is supported on a directory.
+            if whence == SEEK_SET && offset == 0 {
+                f.dents_done = false;
+                return Ok(0);
+            }
+            return Err(VfsError::Invalid);
+        }
         let pos = match whence {
             SEEK_SET => SeekFrom::Start(offset.max(0) as u64),
             SEEK_CUR => SeekFrom::Current(offset),
@@ -268,11 +516,11 @@ impl VirtualFs for HostDirFs {
         })
     }
 
-    fn statat(&mut self, _dirfd: i32, path: &[u8]) -> Result<VfsStat, VfsError> {
+    fn statat(&mut self, dirfd: i32, path: &[u8]) -> Result<VfsStat, VfsError> {
+        check_path_arg(dirfd, path)?;
         let real = self.resolve(path, false)?;
-        let md = std::fs::symlink_metadata(&real).map_err(map_io)?;
-        let ft = md.file_type();
-        let mode_bits = if ft.is_dir() {
+        let md = std::fs::metadata(&real).map_err(map_io)?;
+        let mode_bits = if md.is_dir() {
             mode::S_IFDIR | 0o755
         } else {
             mode::S_IFREG | 0o644
@@ -307,15 +555,31 @@ impl VirtualFs for HostDirFs {
         Ok(out)
     }
 
-    fn unlinkat(&mut self, _dirfd: i32, path: &[u8]) -> Result<(), VfsError> {
+    fn unlinkat(&mut self, dirfd: i32, path: &[u8], flags: i32) -> Result<(), VfsError> {
+        if (flags & !AT_REMOVEDIR) != 0 {
+            return Err(VfsError::Invalid);
+        }
+        check_path_arg(dirfd, path)?;
         if !self.writable {
             return Err(VfsError::Denied);
         }
-        let real = self.resolve(path, false)?;
-        if real.is_dir() {
-            std::fs::remove_dir(&real).map_err(map_io)
+        // The final component is not followed: a symbolic link is removed
+        // itself, and its target is never touched.
+        let (entry, md) = self.locate(path)?;
+        let md = md.ok_or(VfsError::NotFound)?;
+        if (flags & AT_REMOVEDIR) != 0 {
+            if !md.is_dir() {
+                return Err(VfsError::NotDir);
+            }
+            if entry == self.root {
+                return Err(VfsError::Busy);
+            }
+            std::fs::remove_dir(&entry).map_err(map_io)
         } else {
-            std::fs::remove_file(&real).map_err(map_io)
+            if md.is_dir() {
+                return Err(VfsError::IsDir);
+            }
+            std::fs::remove_file(&entry).map_err(map_io)
         }
     }
 }
@@ -325,8 +589,77 @@ fn map_io(e: std::io::Error) -> VfsError {
     match e.kind() {
         ErrorKind::NotFound => VfsError::NotFound,
         ErrorKind::PermissionDenied => VfsError::Denied,
+        ErrorKind::AlreadyExists => VfsError::Exists,
+        ErrorKind::NotADirectory => VfsError::NotDir,
+        ErrorKind::IsADirectory => VfsError::IsDir,
+        ErrorKind::DirectoryNotEmpty => VfsError::NotEmpty,
+        ErrorKind::ResourceBusy => VfsError::Busy,
         _ => VfsError::Invalid,
     }
+}
+
+// ---------------------------------------------------------------------
+// Guest path normalization
+// ---------------------------------------------------------------------
+
+/// Lexically normalize a guest path to the absolute form [`MountTable`]
+/// routes on.
+///
+/// The result always starts with `/`, has no empty, `.`, or `..`
+/// components, and has no trailing `/` (except for `/` itself). Applying
+/// the function to its own output returns the same string. The rules
+/// follow Linux path resolution as seen by a guest whose current directory
+/// is `/`:
+///
+/// - A relative path is resolved from `/`.
+/// - Repeated `/` and `.` components are dropped.
+/// - `..` removes the previous component; `..` at `/` stays at `/`.
+///
+/// Normalization is purely textual. It does not look at any filesystem, so
+/// `a/link/..` becomes `a` even if `link` is a symbolic link, and a trailing
+/// `/` that Linux would use to require a directory is dropped.
+///
+/// Callers must handle two cases before calling this, as [`MountTable`]
+/// does: the empty path (Linux returns `ENOENT`; this function returns
+/// `/`), and a relative path whose `dirfd` is not
+/// [`AT_FDCWD`] ([`MountTable`] returns
+/// [`VfsError::Unsupported`]). Non-UTF-8 paths cannot be passed;
+/// [`MountTable`] returns [`VfsError::Invalid`] for them.
+///
+/// A permission check that compares a guest path against allowed prefixes
+/// should call this function on the same bytes that it passes to
+/// [`MountTable`], so the check and the routing see the same target.
+///
+/// ```
+/// use risky_syscall::vfs_v2::normalize_guest_path;
+///
+/// assert_eq!(normalize_guest_path("/data/x/../secret"), "/data/secret");
+/// assert_eq!(normalize_guest_path("/other/../data/./x//ok.txt"), "/data/x/ok.txt");
+/// assert_eq!(normalize_guest_path("../../etc/passwd"), "/etc/passwd");
+/// assert_eq!(normalize_guest_path("/data/"), "/data");
+/// assert_eq!(normalize_guest_path(""), "/");
+/// ```
+#[must_use]
+pub fn normalize_guest_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in path.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            name => parts.push(name),
+        }
+    }
+    if parts.is_empty() {
+        return "/".to_string();
+    }
+    let mut out = String::with_capacity(path.len() + 1);
+    for part in parts {
+        out.push('/');
+        out.push_str(part);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------
@@ -334,14 +667,37 @@ fn map_io(e: std::io::Error) -> VfsError {
 // ---------------------------------------------------------------------
 
 struct Mount {
+    /// Normalized with [`normalize_guest_path`].
     prefix: String,
     fs: Box<dyn VirtualFs + Send>,
 }
 
-/// Routes guest paths to child [`VirtualFs`] backends by longest
-/// matching path prefix, owning a single global fd namespace so child
-/// backends never collide.
-#[derive(Default)]
+/// Backend that routes guest paths to child [`VirtualFs`] backends by path
+/// prefix.
+///
+/// # Routing
+///
+/// Every path-taking method (`openat`, `statat`, `unlinkat`, `readlinkat`)
+/// first rejects the empty path ([`VfsError::NotFound`]), a non-UTF-8 path
+/// ([`VfsError::Invalid`]), and a relative path whose `dirfd` is not
+/// [`AT_FDCWD`] ([`VfsError::Unsupported`]). It then
+/// normalizes the path with [`normalize_guest_path`] and routes the result.
+/// `/data/x/../secret` is therefore routed as `/data/secret`, and
+/// `/other/../data/f` as `/data/f`.
+///
+/// A mount at normalized prefix `P` owns normalized path `S` if `S == P` or
+/// `S` starts with `P` followed by `/`. A mount at `/` owns every path. The
+/// longest matching prefix wins; among equal prefixes, the mount added last
+/// wins. A path no mount owns returns [`VfsError::NotFound`]. The child
+/// receives `S` with `P` removed (`/` if nothing remains), always absolute
+/// and with no `..`, and `dirfd` set to [`AT_FDCWD`].
+///
+/// # File descriptors
+///
+/// `openat` returns a table-wide fd, starting at 3 and never reused, mapped
+/// to the child's own fd. Calls on that fd are forwarded to the child that
+/// opened it. `close` removes the mapping even if the child's `close` fails.
+/// [`Default`] is the same as [`MountTable::new`].
 pub struct MountTable {
     mounts: Vec<Mount>,
     /// global fd -> (mount index, child fd)
@@ -358,53 +714,70 @@ impl std::fmt::Debug for MountTable {
     }
 }
 
+impl Default for MountTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MountTable {
+    /// Create a table with no mounts that hands out fds from 3.
     #[must_use]
     pub fn new() -> Self {
         Self { mounts: Vec::new(), open: HashMap::new(), next_fd: 3 }
     }
 
-    /// Mount `fs` at guest path prefix `at` (e.g. `"/data"`). Later
-    /// mounts with longer prefixes win for overlapping paths.
+    /// Add `fs` at guest path prefix `at`, such as `"/data"`, and return the
+    /// table. `at` is normalized with [`normalize_guest_path`], so `"data/"`
+    /// and `"/data"` are the same prefix. See "Routing" above for how
+    /// overlapping prefixes are chosen.
     #[must_use]
     pub fn mount(mut self, at: impl Into<String>, fs: impl VirtualFs + Send + 'static) -> Self {
-        self.mounts.push(Mount { prefix: at.into(), fs: Box::new(fs) });
+        let prefix = normalize_guest_path(&at.into());
+        self.mounts.push(Mount { prefix, fs: Box::new(fs) });
         self
     }
 
-    /// Pick the mount owning `path` (longest prefix), return its index
-    /// and the path with the prefix stripped (kept absolute-in-mount).
-    fn route(&self, path: &str) -> Option<(usize, String)> {
+    /// Normalize a guest path and pick the mount that owns it (longest
+    /// prefix, last added on ties). Returns the mount index and the
+    /// normalized path with the prefix removed (always absolute).
+    fn route(&self, dirfd: i32, path: &[u8]) -> Result<(usize, String), VfsError> {
+        check_path_arg(dirfd, path)?;
+        let s = std::str::from_utf8(path).map_err(|_| VfsError::Invalid)?;
+        let norm = normalize_guest_path(s);
         let mut best: Option<(usize, usize)> = None; // (mount idx, prefix len)
         for (i, m) in self.mounts.iter().enumerate() {
-            let pfx = m.prefix.trim_end_matches('/');
-            let matches = path == pfx
-                || (path.starts_with(pfx)
-                    && (pfx.is_empty() || path.as_bytes().get(pfx.len()) == Some(&b'/')));
+            let pfx = m.prefix.as_str();
+            let matches = pfx == "/"
+                || norm == pfx
+                || (norm.starts_with(pfx) && norm.as_bytes().get(pfx.len()) == Some(&b'/'));
             if matches && best.is_none_or(|(_, l)| pfx.len() >= l) {
                 best = Some((i, pfx.len()));
             }
         }
-        best.map(|(i, l)| {
-            let stripped = &path[l..];
-            let stripped = if stripped.is_empty() { "/" } else { stripped };
-            (i, stripped.to_string())
-        })
-    }
-
-    fn alloc_fd(&mut self) -> i32 {
-        let fd = self.next_fd;
-        self.next_fd += 1;
-        fd
+        let (i, len) = best.ok_or(VfsError::NotFound)?;
+        let sub = if self.mounts[i].prefix == "/" {
+            norm
+        } else if norm.len() == len {
+            "/".to_string()
+        } else {
+            norm[len..].to_string()
+        };
+        Ok((i, sub))
     }
 }
 
 impl VirtualFs for MountTable {
     fn openat(&mut self, dirfd: i32, path: &[u8], flags: i32, mode: u32) -> Result<i32, VfsError> {
-        let s = std::str::from_utf8(path).map_err(|_| VfsError::Invalid)?;
-        let (idx, sub) = self.route(s).ok_or(VfsError::NotFound)?;
-        let child_fd = self.mounts[idx].fs.openat(dirfd, sub.as_bytes(), flags, mode)?;
-        let g = self.alloc_fd();
+        let (idx, sub) = self.route(dirfd, path)?;
+        // The child sees an absolute path, so `dirfd` no longer matters.
+        let child_fd = self.mounts[idx].fs.openat(AT_FDCWD, sub.as_bytes(), flags, mode)?;
+        let g = self.next_fd;
+        let Some(next) = g.checked_add(1) else {
+            let _ = self.mounts[idx].fs.close(child_fd);
+            return Err(VfsError::TooManyFiles);
+        };
+        self.next_fd = next;
         self.open.insert(g, (idx, child_fd));
         Ok(g)
     }
@@ -435,9 +808,8 @@ impl VirtualFs for MountTable {
     }
 
     fn statat(&mut self, dirfd: i32, path: &[u8]) -> Result<VfsStat, VfsError> {
-        let s = std::str::from_utf8(path).map_err(|_| VfsError::Invalid)?;
-        let (idx, sub) = self.route(s).ok_or(VfsError::NotFound)?;
-        self.mounts[idx].fs.statat(dirfd, sub.as_bytes())
+        let (idx, sub) = self.route(dirfd, path)?;
+        self.mounts[idx].fs.statat(AT_FDCWD, sub.as_bytes())
     }
 
     fn readdir(&mut self, fd: i32) -> Result<Vec<DirEntry>, VfsError> {
@@ -445,16 +817,14 @@ impl VirtualFs for MountTable {
         self.mounts[idx].fs.readdir(cfd)
     }
 
-    fn unlinkat(&mut self, dirfd: i32, path: &[u8]) -> Result<(), VfsError> {
-        let s = std::str::from_utf8(path).map_err(|_| VfsError::Invalid)?;
-        let (idx, sub) = self.route(s).ok_or(VfsError::NotFound)?;
-        self.mounts[idx].fs.unlinkat(dirfd, sub.as_bytes())
+    fn unlinkat(&mut self, dirfd: i32, path: &[u8], flags: i32) -> Result<(), VfsError> {
+        let (idx, sub) = self.route(dirfd, path)?;
+        self.mounts[idx].fs.unlinkat(AT_FDCWD, sub.as_bytes(), flags)
     }
 
     fn readlinkat(&mut self, dirfd: i32, path: &[u8], buf: &mut [u8]) -> Result<usize, VfsError> {
-        let s = std::str::from_utf8(path).map_err(|_| VfsError::Invalid)?;
-        let (idx, sub) = self.route(s).ok_or(VfsError::NotFound)?;
-        self.mounts[idx].fs.readlinkat(dirfd, sub.as_bytes(), buf)
+        let (idx, sub) = self.route(dirfd, path)?;
+        self.mounts[idx].fs.readlinkat(AT_FDCWD, sub.as_bytes(), buf)
     }
 }
 
@@ -465,7 +835,7 @@ impl VirtualFs for MountTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vfs::{O_RDONLY, AT_FDCWD};
+    use crate::vfs::{O_RDONLY, SEEK_SET};
 
     // Build a unique temp dir tree under the system temp dir. No external
     // dep — uses pid + a per-call counter for uniqueness.
@@ -584,7 +954,7 @@ mod tests {
         fs.write(fd, b"created").unwrap();
         fs.close(fd).unwrap();
         assert!(root.join("new.txt").exists());
-        fs.unlinkat(AT_FDCWD, b"/new.txt").unwrap();
+        fs.unlinkat(AT_FDCWD, b"/new.txt", 0).unwrap();
         assert!(!root.join("new.txt").exists());
         // create outside the mount is refused at resolve time.
         assert!(matches!(
@@ -633,6 +1003,255 @@ mod tests {
         assert_ne!(fda, fdb);
         std::fs::remove_dir_all(&root_a).ok();
         std::fs::remove_dir_all(&root_b).ok();
+    }
+
+    /// A scratch dir with `root/` (the mount) and a sibling `outside/`.
+    fn root_and_outside(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let base = scratch(tag);
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        (base, root, outside)
+    }
+
+    #[test]
+    fn create_through_dangling_symlink_is_denied() {
+        let (base, root, outside) = root_and_outside("dangling");
+        let target = outside.join("created.txt");
+        std::os::unix::fs::symlink(&target, root.join("link")).unwrap();
+        let mut fs = HostDirFs::new(&root).unwrap().writable(true);
+        for flags in [O_WRONLY | O_CREAT, O_RDWR | O_CREAT | O_TRUNC, O_WRONLY | O_CREAT | O_EXCL] {
+            assert!(matches!(fs.openat(AT_FDCWD, b"/link", flags, 0o644), Err(VfsError::Denied)));
+        }
+        assert!(!target.exists(), "create followed a dangling symlink out of the root");
+        // Without O_CREAT, a dangling link is simply not found.
+        assert!(matches!(fs.openat(AT_FDCWD, b"/link", O_RDONLY, 0), Err(VfsError::NotFound)));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn create_never_follows_a_symlink_leaf_even_inside_the_root() {
+        let (base, root, _) = root_and_outside("inner-link");
+        writefile(&root, "real.txt", "keep");
+        std::os::unix::fs::symlink(root.join("real.txt"), root.join("alias")).unwrap();
+        let mut fs = HostDirFs::new(&root).unwrap().writable(true);
+        assert!(matches!(
+            fs.openat(AT_FDCWD, b"/alias", O_WRONLY | O_CREAT | O_TRUNC, 0o644),
+            Err(VfsError::Denied)
+        ));
+        assert_eq!(std::fs::read_to_string(root.join("real.txt")).unwrap(), "keep");
+        // Plain opens may still follow a link whose target is inside the root.
+        let fd = fs.openat(AT_FDCWD, b"/alias", O_RDONLY, 0).unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(fs.read(fd, &mut buf).unwrap(), 4);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn create_under_a_parent_symlinked_outside_is_denied() {
+        let (base, root, outside) = root_and_outside("parent-link");
+        std::os::unix::fs::symlink(&outside, root.join("out")).unwrap();
+        let mut fs = HostDirFs::new(&root).unwrap().writable(true);
+        assert!(matches!(
+            fs.openat(AT_FDCWD, b"/out/new.txt", O_WRONLY | O_CREAT, 0o644),
+            Err(VfsError::Denied)
+        ));
+        assert!(!outside.join("new.txt").exists());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn create_excl_reports_existing_files() {
+        let (base, root, _) = root_and_outside("excl");
+        writefile(&root, "a.txt", "x");
+        let mut fs = HostDirFs::new(&root).unwrap().writable(true);
+        assert!(matches!(
+            fs.openat(AT_FDCWD, b"/a.txt", O_WRONLY | O_CREAT | O_EXCL, 0o644),
+            Err(VfsError::Exists)
+        ));
+        assert!(fs.openat(AT_FDCWD, b"/b.txt", O_WRONLY | O_CREAT | O_EXCL, 0o644).is_ok());
+        assert!(root.join("b.txt").exists());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn unlink_removes_the_link_not_its_target() {
+        let (base, root, outside) = root_and_outside("unlink-link");
+        writefile(&root, "target.txt", "keep");
+        writefile(&outside, "secret.txt", "keep");
+        std::os::unix::fs::symlink(root.join("target.txt"), root.join("in-link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("out-link")).unwrap();
+        let mut fs = HostDirFs::new(&root).unwrap().writable(true);
+        fs.unlinkat(AT_FDCWD, b"/in-link", 0).unwrap();
+        fs.unlinkat(AT_FDCWD, b"/out-link", 0).unwrap();
+        assert!(root.join("in-link").symlink_metadata().is_err());
+        assert!(root.join("out-link").symlink_metadata().is_err());
+        assert!(root.join("target.txt").exists(), "unlink removed the link's target");
+        assert!(outside.join("secret.txt").exists(), "unlink removed a file outside the root");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn unlink_through_a_parent_symlinked_outside_is_denied() {
+        let (base, root, outside) = root_and_outside("unlink-parent");
+        writefile(&outside, "secret.txt", "keep");
+        std::os::unix::fs::symlink(&outside, root.join("out")).unwrap();
+        let mut fs = HostDirFs::new(&root).unwrap().writable(true);
+        assert!(matches!(fs.unlinkat(AT_FDCWD, b"/out/secret.txt", 0), Err(VfsError::Denied)));
+        assert!(outside.join("secret.txt").exists());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn unlink_refuses_the_root_and_honors_at_removedir() {
+        use crate::vfs::AT_REMOVEDIR;
+        let (base, root, _) = root_and_outside("removedir");
+        writefile(&root, "f.txt", "x");
+        writefile(&root, "full/inner.txt", "x");
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+        std::fs::create_dir_all(root.join("empty2")).unwrap();
+        std::os::unix::fs::symlink(root.join("empty2"), root.join("dirlink")).unwrap();
+        let mut fs = HostDirFs::new(&root).unwrap().writable(true);
+
+        assert!(matches!(fs.unlinkat(AT_FDCWD, b"/", 0), Err(VfsError::IsDir)));
+        assert!(matches!(fs.unlinkat(AT_FDCWD, b"/", AT_REMOVEDIR), Err(VfsError::Busy)));
+        // `..` is resolved lexically, so these name the root too.
+        assert!(matches!(fs.unlinkat(AT_FDCWD, b"/missing/..", AT_REMOVEDIR), Err(VfsError::Busy)));
+        assert!(matches!(fs.unlinkat(AT_FDCWD, b"/empty/..", AT_REMOVEDIR), Err(VfsError::Busy)));
+        assert!(root.exists(), "the mount root was removed");
+
+        assert!(matches!(fs.unlinkat(AT_FDCWD, b"/empty", 0), Err(VfsError::IsDir)));
+        assert!(matches!(fs.unlinkat(AT_FDCWD, b"/f.txt", AT_REMOVEDIR), Err(VfsError::NotDir)));
+        assert!(matches!(fs.unlinkat(AT_FDCWD, b"/dirlink", AT_REMOVEDIR), Err(VfsError::NotDir)));
+        assert!(matches!(fs.unlinkat(AT_FDCWD, b"/full", AT_REMOVEDIR), Err(VfsError::NotEmpty)));
+        assert!(matches!(fs.unlinkat(AT_FDCWD, b"/f.txt", 0x1), Err(VfsError::Invalid)));
+
+        fs.unlinkat(AT_FDCWD, b"/empty", AT_REMOVEDIR).unwrap();
+        fs.unlinkat(AT_FDCWD, b"/f.txt", 0).unwrap();
+        assert!(!root.join("empty").exists() && !root.join("f.txt").exists());
+        assert!(root.join("empty2").exists(), "rmdir followed a symlink");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn relative_paths_need_at_fdcwd_and_empty_paths_are_not_found() {
+        let (base, root, _) = root_and_outside("relative");
+        writefile(&root, "a.txt", "x");
+        let mut fs = HostDirFs::new(&root).unwrap();
+        assert!(fs.openat(AT_FDCWD, b"a.txt", O_RDONLY, 0).is_ok());
+        assert!(fs.openat(7, b"/a.txt", O_RDONLY, 0).is_ok());
+        assert!(matches!(fs.openat(7, b"a.txt", O_RDONLY, 0), Err(VfsError::Unsupported)));
+        assert!(matches!(fs.statat(7, b"a.txt"), Err(VfsError::Unsupported)));
+        assert!(matches!(fs.openat(AT_FDCWD, b"", O_RDONLY, 0), Err(VfsError::NotFound)));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn directory_rewind_lists_entries_again() {
+        let (base, root, _) = root_and_outside("rewind");
+        writefile(&root, "a", "");
+        let mut fs = HostDirFs::new(&root).unwrap();
+        let fd = fs.openat(AT_FDCWD, b"/", O_RDONLY, 0).unwrap();
+        assert_eq!(fs.readdir(fd).unwrap().len(), 1);
+        assert!(fs.readdir(fd).unwrap().is_empty());
+        assert_eq!(fs.lseek(fd, 0, SEEK_SET).unwrap(), 0);
+        assert_eq!(fs.readdir(fd).unwrap().len(), 1);
+        assert!(matches!(fs.lseek(fd, 5, SEEK_SET), Err(VfsError::Invalid)));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn normalize_guest_path_rules() {
+        let cases = [
+            ("/", "/"),
+            ("", "/"),
+            ("//", "/"),
+            ("/..", "/"),
+            ("/../../a", "/a"),
+            ("a/b", "/a/b"),
+            ("./a/./b/", "/a/b"),
+            ("/a//b///c", "/a/b/c"),
+            ("/data/x/../secret", "/data/secret"),
+            ("/other/../data/x/ok.txt", "/data/x/ok.txt"),
+            ("/a/b/../../..", "/"),
+            ("/a/.../b", "/a/.../b"),
+            ("/a/..b", "/a/..b"),
+        ];
+        for (input, want) in cases {
+            let got = normalize_guest_path(input);
+            assert_eq!(got, want, "normalize_guest_path({input:?})");
+            assert_eq!(normalize_guest_path(&got), got, "not idempotent for {input:?}");
+        }
+    }
+
+    /// A [`VirtualFs`] that records the paths it is asked to open.
+    #[derive(Default)]
+    struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl VirtualFs for Recorder {
+        fn openat(&mut self, dirfd: i32, path: &[u8], _: i32, _: u32) -> Result<i32, VfsError> {
+            assert_eq!(dirfd, AT_FDCWD, "children always see AT_FDCWD");
+            self.0.lock().unwrap().push(String::from_utf8(path.to_vec()).unwrap());
+            Ok(3)
+        }
+        fn close(&mut self, _: i32) -> Result<(), VfsError> { Ok(()) }
+        fn read(&mut self, _: i32, _: &mut [u8]) -> Result<usize, VfsError> { Ok(0) }
+        fn lseek(&mut self, _: i32, _: i64, _: i32) -> Result<i64, VfsError> { Ok(0) }
+        fn fstat(&mut self, _: i32) -> Result<VfsStat, VfsError> { Ok(VfsStat::default()) }
+    }
+
+    #[test]
+    fn mount_table_routes_the_normalized_path() {
+        let (root_log, data_log, x_log) = (Recorder::default(), Recorder::default(), Recorder::default());
+        let (r, d, x) = (root_log.0.clone(), data_log.0.clone(), x_log.0.clone());
+        let mut mt = MountTable::new()
+            .mount("/", root_log)
+            .mount("data/", data_log) // prefixes are normalized too
+            .mount("/data/x", x_log);
+        for path in [
+            &b"/data/x/../secret"[..],
+            b"/other/../data/x/ok.txt",
+            b"/data/../etc/passwd",
+            b"/../../data/x",
+            b"data//x/./y",
+            b"/datax",
+        ] {
+            mt.openat(AT_FDCWD, path, O_RDONLY, 0).unwrap();
+        }
+        assert_eq!(*d.lock().unwrap(), ["/secret"]);
+        assert_eq!(*x.lock().unwrap(), ["/ok.txt", "/", "/y"]);
+        assert_eq!(*r.lock().unwrap(), ["/etc/passwd", "/datax"]);
+
+        assert!(matches!(mt.openat(AT_FDCWD, b"", O_RDONLY, 0), Err(VfsError::NotFound)));
+        assert!(matches!(mt.openat(5, b"data/x", O_RDONLY, 0), Err(VfsError::Unsupported)));
+        assert!(matches!(mt.openat(AT_FDCWD, b"/\xff", O_RDONLY, 0), Err(VfsError::Invalid)));
+    }
+
+    #[test]
+    fn mount_table_parent_segments_cannot_reach_a_sibling_file_through_the_wrong_mount() {
+        let a = scratch("mt-norm-a");
+        writefile(&a, "x/ok.txt", "ok");
+        writefile(&a, "secret.txt", "secret");
+        let mut mt = MountTable::new().mount("/data", HostDirFs::new(&a).unwrap());
+        // `/data/x/../secret.txt` is `/data/secret.txt`, and is resolved as such.
+        let fd = mt.openat(AT_FDCWD, b"/data/x/../secret.txt", O_RDONLY, 0).unwrap();
+        let mut buf = [0u8; 16];
+        let n = mt.read(fd, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"secret");
+        // Leaving the mount by `..` lands outside every mount.
+        assert!(matches!(
+            mt.openat(AT_FDCWD, b"/data/../data/../secret.txt", O_RDONLY, 0),
+            Err(VfsError::NotFound)
+        ));
+        assert!(mt.statat(AT_FDCWD, b"/nowhere/../data/x/ok.txt").is_ok());
+        std::fs::remove_dir_all(&a).ok();
+    }
+
+    #[test]
+    fn mount_table_default_starts_fds_at_3() {
+        let mut mt = MountTable::default().mount("/", Recorder::default());
+        assert_eq!(mt.openat(AT_FDCWD, b"/f", O_RDONLY, 0).unwrap(), 3);
     }
 
     #[test]

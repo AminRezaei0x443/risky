@@ -1,13 +1,45 @@
-//! Host policy engine + capability drift.
+//! Host policy over capsule manifests.
 //!
-//! A capsule *declares* a [`ManifestSpec`]; the host *decides* a [`Policy`]
-//! (its grant ceiling). The effective grant is `manifest ∩ policy`: the host
-//! can only ever **narrow**, never widen. [`Policy::restrict`] computes it, and
-//! the whole thing rests on [`subsumes`], the capability-subsumption relation
-//! (the capsule-grammar analogue of the runtime's scope checks).
+//! A capsule declares a [`ManifestSpec`]; the host holds a [`Policy`], a list
+//! of the most it is willing to grant. [`Policy::admits`] reports the first
+//! declared cap that no policy cap [`subsumes`]. [`Policy::restrict`] computes
+//! an effective grant that narrows each declared cap to what the policy
+//! allows. [`manifest_diff`] lists caps added or removed between two
+//! manifests, for reviewing an upgrade.
 //!
-//! [`manifest_diff`] reports capability drift between two capsule versions — the
-//! review artifact that gates an upgrade.
+//! The coverage rules are conservative: when coverage cannot be established
+//! cheaply, the answer is "not covered".
+//!
+//! ```
+//! use risky_capsule::policy::Policy;
+//! use risky_capsule::{CapSpec, FileOpsSpec, ManifestSpec, PathSpec};
+//!
+//! let policy = Policy::new(vec![
+//!     CapSpec::File {
+//!         paths: vec![PathSpec::Prefix("/data/".into())],
+//!         ops: FileOpsSpec { read: true, write: false, stat: true },
+//!     },
+//!     CapSpec::Cycles { max: 1_000_000 },
+//! ]);
+//! let manifest = ManifestSpec::new(vec![
+//!     CapSpec::File {
+//!         paths: vec![PathSpec::Exact("/data/in.txt".into())],
+//!         ops: FileOpsSpec { read: true, write: true, stat: false },
+//!     },
+//!     CapSpec::Cycles { max: 0 }, // unlimited
+//! ]);
+//!
+//! // Write access and an unlimited budget exceed the policy.
+//! assert!(policy.admits(&manifest).is_some());
+//!
+//! // `restrict` narrows instead: read-only, and the policy's budget.
+//! let effective = policy.restrict(&manifest);
+//! assert!(effective.required.contains(&CapSpec::Cycles { max: 1_000_000 }));
+//! assert!(effective.required.contains(&CapSpec::File {
+//!     paths: vec![PathSpec::Exact("/data/in.txt".into())],
+//!     ops: FileOpsSpec { read: true, write: false, stat: false },
+//! }));
+//! ```
 
 use crate::{CapSpec, FileOpsSpec, ManifestSpec, NetSpec, PathSpec, RangeSpec, RngSpec};
 
@@ -16,20 +48,41 @@ use crate::{CapSpec, FileOpsSpec, ManifestSpec, NetSpec, PathSpec, RangeSpec, Rn
 // can't be proven we DON'T grant).
 // -------------------------------------------------------------------------
 
-/// Does policy path `sup` cover requested path `sub`?
+/// Whether pattern `sup` matches every path that `sub` can match.
+///
+/// `Exact` covers an equal `Exact`; `Prefix(a)` covers `Exact(b)` and
+/// `Prefix(b)` when the string `b` starts with `a`, and covers `Glob(b)`
+/// when the literal text of `b` before its first `*` or `?` starts with `a`
+/// (every path the glob matches begins with that text); `Glob` covers only
+/// an identical `Glob`. Everything else is not covered.
+///
+/// ```
+/// use risky_capsule::PathSpec::{Glob, Prefix};
+/// use risky_capsule::policy::path_covers;
+///
+/// assert!(path_covers(&Prefix("/data/".into()), &Glob("/data/*.csv".into())));
+/// // `*` in a prefix is a literal character: "/data*" does not cover a glob
+/// // that matches "/database".
+/// assert!(!path_covers(&Prefix("/data*".into()), &Glob("/data*".into())));
+/// ```
 #[must_use]
 pub fn path_covers(sup: &PathSpec, sub: &PathSpec) -> bool {
     match (sup, sub) {
         (PathSpec::Exact(a), PathSpec::Exact(b)) => a == b,
         (PathSpec::Prefix(a), PathSpec::Exact(b)) => b.starts_with(a),
         (PathSpec::Prefix(a), PathSpec::Prefix(b)) => b.starts_with(a),
-        (PathSpec::Prefix(a), PathSpec::Glob(b)) => b.starts_with(a),
+        (PathSpec::Prefix(a), PathSpec::Glob(b)) => glob_literal_prefix(b).starts_with(a.as_str()),
         (PathSpec::Glob(a), PathSpec::Glob(b)) => a == b,
         _ => false,
     }
 }
 
-/// Are file ops `sub` a subset of `sup`?
+/// The text of `glob` before its first `*` or `?`.
+fn glob_literal_prefix(glob: &str) -> &str {
+    glob.find(['*', '?']).map_or(glob, |end| &glob[..end])
+}
+
+/// Whether every flag set in `sub` is also set in `sup`.
 #[must_use]
 pub fn ops_subset(sup: FileOpsSpec, sub: FileOpsSpec) -> bool {
     (!sub.read || sup.read) && (!sub.write || sup.write) && (!sub.stat || sup.stat)
@@ -43,7 +96,8 @@ fn ops_any(o: FileOpsSpec) -> bool {
     o.read || o.write || o.stat
 }
 
-/// Does range `sup` contain range `sub`? An empty `sub` is trivially contained.
+/// Whether `sup` contains `sub`. An empty `sub` (`start >= end`) is
+/// contained in anything.
 #[must_use]
 pub fn range_contains(sup: &RangeSpec, sub: &RangeSpec) -> bool {
     sub.start >= sub.end || (sub.start >= sup.start && sub.end <= sup.end)
@@ -79,8 +133,18 @@ fn cycles_le(sub: u64, sup: u64) -> bool {
     }
 }
 
-/// Does `sup` grant everything `sub` grants (same cap kind)? Returns `false`
-/// for mismatched kinds.
+/// Whether `sup` grants everything `sub` does. `false` for different kinds.
+///
+/// - `Mem`: both ranges contained ([`range_contains`]).
+/// - `File`: `sub`'s ops are a subset of `sup`'s and each `sub` path is
+///   covered by some `sup` path ([`path_covers`]).
+/// - `Net`: each `sub` dial target is matched by some `sup` target (`"*"`
+///   host and port 0 are wildcards in `sup`), and each `sub` listen port is
+///   in `sup`.
+/// - `Spawn`: each `sub` hash is in `sup`.
+/// - `Time`: `sub`'s resolution is at least as coarse as `sup`'s.
+/// - `Rng`: `HostEntropy` covers any source; `Seed(x)` covers only `Seed(x)`.
+/// - `Cycles`: `sup` is unlimited (0), or both are finite and `sub <= sup`.
 #[must_use]
 pub fn subsumes(sup: &CapSpec, sub: &CapSpec) -> bool {
     match (sup, sub) {
@@ -189,23 +253,25 @@ fn intersect(req: &CapSpec, pol: &CapSpec) -> Option<CapSpec> {
     }
 }
 
-/// A host grant ceiling — same grammar as a manifest.
+/// The caps a host is willing to grant. An empty policy admits only an
+/// empty manifest.
 #[derive(Clone, Debug, Default)]
 pub struct Policy {
-    /// The caps the host is willing to grant (upper bounds).
+    /// Upper bounds, in the manifest grammar.
     pub allowed: Vec<CapSpec>,
 }
 
 impl Policy {
-    /// A policy allowing `allowed`.
+    /// A policy with these upper bounds.
     #[must_use]
     pub fn new(allowed: Vec<CapSpec>) -> Self {
         Self { allowed }
     }
 
-    /// The first manifest cap **not** fully within this policy (some allowed
-    /// cap must `subsumes` it), or `None` if the whole manifest is admitted.
-    /// Used by the registry's pull-time gate to refuse over-privileged capsules.
+    /// The first cap of `manifest` that no allowed cap [`subsumes`], or
+    /// `None` if every cap is covered. Used by
+    /// [`Registry::pull`](crate::registry::Registry::pull). The manifest's
+    /// grammar version is not checked.
     #[must_use]
     pub fn admits(&self, manifest: &ManifestSpec) -> Option<CapSpec> {
         manifest
@@ -215,10 +281,27 @@ impl Policy {
             .cloned()
     }
 
-    /// Compute the effective grant `manifest ∩ policy`. Each manifest cap is
-    /// intersected with the best-covering same-kind policy cap; caps with no
-    /// policy coverage are dropped. The result is canonicalized and is a subset
-    /// of both inputs (see [`subsumes`]).
+    /// The effective grant for `manifest` under this policy.
+    ///
+    /// Each manifest cap is intersected with **every** policy cap of the
+    /// same kind, and each non-empty intersection is kept, so one declared cap
+    /// can yield several effective caps. Declared caps with no same-kind
+    /// policy cap, or only empty intersections, are dropped. Per kind:
+    ///
+    /// - `Mem`: range intersections; kept unless both are empty.
+    /// - `File`: the declared paths covered by some policy path, with the
+    ///   intersection of the ops; kept if a path remains and an op is set.
+    /// - `Net`: the declared dial targets and listen ports the policy covers.
+    /// - `Spawn`: the declared hashes in the policy's allowlist.
+    /// - `Time`: the coarser of the two resolutions.
+    /// - `Rng`: a policy `Seed` replaces the declared source; a policy
+    ///   `HostEntropy` keeps it.
+    /// - `Cycles`: the smaller budget, with 0 as unlimited.
+    ///
+    /// Every effective cap is subsumed by the policy cap it came from. It is
+    /// also subsumed by the declared cap, except for `Rng` when a policy
+    /// seed replaces a different declared seed. The result is canonicalized
+    /// and tagged with the current grammar version.
     #[must_use]
     pub fn restrict(&self, manifest: &ManifestSpec) -> ManifestSpec {
         let mut out = Vec::new();
@@ -234,24 +317,28 @@ impl Policy {
     }
 }
 
-/// The difference between two manifests, for capability-drift review.
+/// Caps added and removed between two manifests ([`manifest_diff`]).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct ManifestDiff {
-    /// Caps present in the new manifest but not the old (new permissions).
+    /// Caps in the new manifest that are not identical to a cap in the old
+    /// one.
     pub added: Vec<CapSpec>,
-    /// Caps present in the old manifest but not the new.
+    /// Caps in the old manifest that are not identical to a cap in the new
+    /// one.
     pub removed: Vec<CapSpec>,
 }
 
 impl ManifestDiff {
-    /// Whether the new manifest asks for anything the old did not.
+    /// Whether `added` is non-empty. A changed cap (for example a larger
+    /// `Cycles` budget) counts as added even if it is narrower; use
+    /// [`subsumes`] to compare individual caps.
     #[must_use]
     pub fn widened(&self) -> bool {
         !self.added.is_empty()
     }
 }
 
-/// Diff two manifests by exact cap identity (after canonicalization).
+/// Diff two manifests by exact equality of caps, after canonicalizing both.
 #[must_use]
 pub fn manifest_diff(old: &ManifestSpec, new: &ManifestSpec) -> ManifestDiff {
     let o = old.clone().canonicalized().required;
@@ -318,6 +405,23 @@ mod tests {
         });
         assert_eq!(dials.map(|d| d.len()), Some(1));
         assert!(eff.required.contains(&CapSpec::Cycles { max: 1_000_000 }));
+    }
+
+    #[test]
+    fn prefix_with_metacharacters_does_not_cover_glob() {
+        // Prefix is literal, so "/a*" only covers strings starting with the
+        // three characters `/a*`. The glob "/a*" also matches "/abc".
+        let pre = PathSpec::Prefix("/a*".into());
+        assert!(!path_covers(&pre, &PathSpec::Glob("/a*".into())));
+        assert!(!path_covers(&PathSpec::Prefix("/a?".into()), &PathSpec::Glob("/a?/x".into())));
+        // Coverage still holds when the glob's literal head is inside the prefix.
+        assert!(path_covers(&PathSpec::Prefix("/data/".into()), &PathSpec::Glob("/data/x/*.csv".into())));
+        assert!(!path_covers(&PathSpec::Prefix("/data/x".into()), &PathSpec::Glob("/data/*".into())));
+        // A file cap whose glob is not provably inside the policy is not admitted.
+        let policy = Policy::new(vec![file(vec![pre], true, false)]);
+        let manifest = ManifestSpec::new(vec![file(vec![PathSpec::Glob("/a*".into())], true, false)]);
+        assert!(policy.admits(&manifest).is_some());
+        assert!(policy.restrict(&manifest).required.is_empty());
     }
 
     #[test]

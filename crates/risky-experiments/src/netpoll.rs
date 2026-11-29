@@ -1,18 +1,17 @@
-//! Nonblocking I/O, polling, and mediated networking.
+//! Model of nonblocking I/O primitives, readiness polling, and
+//! capability-checked outbound connections.
 //!
-//! Two independent pieces, both testable without a guest:
+//! Not connected to the runtime: `LinuxLike` implements none of `pipe2`,
+//! `eventfd`, `epoll`, or sockets, and nothing here is called from a run.
 //!
-//! - **Internal readiness** ([`Pipe`], [`EventFd`], [`Poller`]) —
-//!   primitives that need no capability (a guest
-//!   talking to itself). The poller is the core an `epoll`/`ppoll`
-//!   syscall maps onto, and its "nobody ready" result is the
-//!   [`PollResult::WouldBlock`] shape the
-//!   experimental async layer parks on.
-//! - **Mediated networking** ([`Dialer`], [`Resolver`], [`connect`]) —
-//!   Every outbound connection is checked against [`Cap::Net`](risky_runtime::Cap::Net)
-//!   scope at *connect* time (the name, pre-resolution, so a resolver
-//!   can't smuggle a name-scoped grant past), then routed through an
-//!   embedder-supplied `Dialer`. The default `DenyDialer` denies all.
+//! - In-memory readiness: [`Pipe`], [`EventFd`], and [`Poller`], which
+//!   models the `epoll` interest/readiness contract over caller-supplied
+//!   state.
+//! - Networking: [`connect`] checks
+//!   [`Caps::allows_dial`](risky_runtime::Caps::allows_dial) on the
+//!   requested name and then calls an embedder-supplied [`Dialer`].
+//!   [`DenyDialer`] refuses everything. [`Resolver`] is a separate hook that
+//!   `connect` does not call.
 
 use risky_runtime::Caps;
 
@@ -23,37 +22,36 @@ use risky_runtime::Caps;
 /// Why a network operation was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NetError {
-    /// No `Cap::Net` grant covers this target (the capability layer).
+    /// [`connect`]: no granted `Cap::Net` dial target matches.
     Denied,
-    /// The `Dialer` refused or failed to establish the connection.
+    /// The [`Dialer`] refused or failed the operation.
     Refused,
-    /// Name resolution failed.
+    /// A [`Resolver`] could not resolve the name.
     Unresolved,
 }
 
-/// An established connection handle from a [`Dialer`].
+/// A connection identifier chosen by a [`Dialer`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ConnId(pub u32);
 
-/// Embedder-supplied outbound-connection mediator. risky never opens a
-/// host socket itself; it asks the `Dialer`, so "network" can be a mock,
-/// a proxy, or real sockets behind a feature.
+/// Embedder-supplied network transport used by [`connect`]. This module
+/// opens no host sockets itself; a `Dialer` can be a mock, a proxy, or
+/// real sockets.
 pub trait Dialer {
-    /// Establish a connection to `host:port` (already capability-checked
-    /// and, if a [`Resolver`] was used, name-checked). Return a handle
-    /// or an error.
+    /// Connect to `host:port`. When called by [`connect`], the name has
+    /// already passed the capability check.
     fn dial(&mut self, host: &str, port: u16) -> Result<ConnId, NetError>;
-    /// Send bytes on a connection. Returns bytes accepted.
+    /// Send bytes on `conn` and return how many were accepted. Not
+    /// capability-checked.
     fn send(&mut self, conn: ConnId, buf: &[u8]) -> Result<usize, NetError>;
-    /// Receive up to `buf.len()` bytes. Returns bytes read (0 = EOF).
+    /// Receive up to `buf.len()` bytes and return how many were read
+    /// (0 = end of stream). Not capability-checked.
     fn recv(&mut self, conn: ConnId, buf: &mut [u8]) -> Result<usize, NetError>;
-    /// Close a connection.
+    /// Close `conn`.
     fn close(&mut self, conn: ConnId);
 }
 
-/// The default `Dialer`: denies every connection. Secure by default —
-/// even with `Cap::Net` granted, no traffic flows until the embedder
-/// installs a real `Dialer`.
+/// A [`Dialer`] whose every operation fails with [`NetError::Refused`].
 #[derive(Default, Debug)]
 pub struct DenyDialer;
 
@@ -70,18 +68,23 @@ impl Dialer for DenyDialer {
     fn close(&mut self, _: ConnId) {}
 }
 
-/// Name resolution hook. A guest's `getaddrinfo`/musl UDP:53 path routes
-/// here so name lookups are explicit and can't bypass name-scoped caps.
+/// Name-resolution hook. Not called by [`connect`]; an embedder that
+/// resolves names should check capabilities on the original name first.
 pub trait Resolver {
-    /// Resolve `host` to a canonical address string. The returned string
-    /// is what the `Dialer` dials; the *capability check happens on the
-    /// original name*, before this runs.
+    /// Resolve `host` to an address string.
     fn resolve(&mut self, host: &str) -> Result<String, NetError>;
 }
 
-/// Capability-gated `connect`: checks `caps.allows_dial(host, port)`
-/// **on the name**, then dials through `dialer`. Returns the connection
-/// or `NetError::Denied` when out of scope — the single mediation point.
+/// Dial `host:port` through `dialer` if
+/// [`caps.allows_dial(host, port)`](risky_runtime::Caps::allows_dial).
+///
+/// The check is a string comparison on the name as given (see
+/// `allows_dial` for how `Cidr` targets are compared).
+///
+/// # Errors
+///
+/// [`NetError::Denied`] if no grant matches; otherwise whatever
+/// [`Dialer::dial`] returns.
 pub fn connect(
     caps: &Caps,
     dialer: &mut dyn Dialer,
@@ -98,8 +101,8 @@ pub fn connect(
 // In-sandbox readiness primitives
 // ---------------------------------------------------------------------
 
-/// A unidirectional in-memory byte pipe (`pipe2`). Guest-internal — no
-/// capability required.
+/// A one-directional in-memory byte buffer modeling a pipe. Unbounded: a
+/// write always accepts every byte.
 #[derive(Default, Debug)]
 pub struct Pipe {
     buf: std::collections::VecDeque<u8>,
@@ -113,7 +116,8 @@ impl Pipe {
     pub fn new() -> Self {
         Self::default()
     }
-    /// Write bytes into the pipe. Returns bytes buffered.
+    /// Append `data` and return `data.len()`. Writing after
+    /// [`close_write`](Self::close_write) still succeeds.
     pub fn write(&mut self, data: &[u8]) -> usize {
         self.buf.extend(data.iter().copied());
         data.len()
@@ -144,7 +148,7 @@ impl Pipe {
     }
 }
 
-/// A counting `eventfd` (semaphore-ish). Guest-internal.
+/// A counter modeling a non-semaphore `eventfd`.
 #[derive(Default, Debug)]
 pub struct EventFd {
     count: u64,
@@ -156,11 +160,11 @@ impl EventFd {
     pub fn new(initial: u64) -> Self {
         Self { count: initial }
     }
-    /// Add to the counter (`write`).
+    /// Add `n` to the counter, saturating at `u64::MAX`.
     pub fn signal(&mut self, n: u64) {
         self.count = self.count.saturating_add(n);
     }
-    /// Read: returns and clears the counter (0 if empty).
+    /// Return the counter and reset it to 0 (0 if nothing was signaled).
     pub fn read(&mut self) -> u64 {
         std::mem::take(&mut self.count)
     }
@@ -183,17 +187,16 @@ pub struct Interest {
 /// The result of [`Poller::poll`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PollResult {
-    /// One or more fds are ready; carries `(fd, readable, writable)`.
+    /// The ready descriptors as `(fd, readable, writable)`, with each flag
+    /// already masked by the registered interest.
     Ready(Vec<(i32, bool, bool)>),
-    /// No fd is ready. In the async runtime this is the
-    /// `Slice::IoWait` signal — the host parks the Runtime and resumes
-    /// it on readiness rather than spinning.
+    /// No registered descriptor is ready.
     WouldBlock,
 }
 
-/// An `epoll`-shaped readiness poller over guest fds. The caller reports
-/// each fd's current readable/writable state (from its `Pipe`/`EventFd`/
-/// connection), and `poll` returns those matching their interest.
+/// A model of `epoll` registration and readiness. The caller supplies each
+/// descriptor's current state to [`poll`](Self::poll); the poller tracks
+/// only interests.
 #[derive(Default, Debug)]
 pub struct Poller {
     registered: std::collections::BTreeMap<i32, Interest>,
@@ -205,18 +208,18 @@ impl Poller {
     pub fn new() -> Self {
         Self::default()
     }
-    /// `epoll_ctl(ADD/MOD)`.
+    /// Set the interest for `fd`, replacing any previous one.
     pub fn register(&mut self, fd: i32, interest: Interest) {
         self.registered.insert(fd, interest);
     }
-    /// `epoll_ctl(DEL)`.
+    /// Stop reporting `fd`.
     pub fn unregister(&mut self, fd: i32) {
         self.registered.remove(&fd);
     }
-    /// `epoll_wait`: given the current `(fd, readable, writable)` state
-    /// of the world, return the registered fds whose ready state
-    /// intersects their interest. `WouldBlock` when none — the park
-    /// signal.
+    /// For each `(fd, readable, writable)` in `state` whose `fd` is
+    /// registered and whose state intersects its interest, report it, in
+    /// `state` order. Returns [`PollResult::WouldBlock`] if none is ready.
+    /// Never blocks.
     #[must_use]
     pub fn poll(&self, state: &[(i32, bool, bool)]) -> PollResult {
         let mut ready = Vec::new();

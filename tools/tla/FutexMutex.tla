@@ -87,7 +87,7 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 MutualExclusion == Cardinality({t \in Threads : pc[t] = "cs"}) <= 1
 LockConsistency == (futex = 1) <=> (\E t \in Threads : pc[t] \in {"cs", "release"})
 
-\* ---- Liveness (holds under Fairness) ----
+\* ---- Liveness candidate (TLC finds starvation under Fairness) ----
 NoStarvation == \A t \in Threads : (pc[t] = "acquire") ~> (pc[t] = "cs")
 
 =============================================================================

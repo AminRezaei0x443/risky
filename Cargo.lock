@@ -519,7 +519,7 @@ checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 
 [[package]]
 name = "mcp-plugin-example"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "risky-runtime",
 ]
@@ -639,7 +639,7 @@ checksum = "dc897dd8d9e8bd1ed8cdad82b5966c3e0ecae09fb1907d58efaa013543185d0a"
 
 [[package]]
 name = "risky-capsule"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "ed25519-dalek",
  "postcard",
@@ -651,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "risky-cli"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "risky-core",
  "risky-elf",
@@ -662,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "risky-core"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "libm",
  "risky-memory",
@@ -671,7 +671,7 @@ dependencies = [
 
 [[package]]
 name = "risky-elf"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "risky-core",
  "risky-memory",
@@ -680,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "risky-experiments"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "risky-core",
  "risky-runtime",
@@ -688,7 +688,7 @@ dependencies = [
 
 [[package]]
 name = "risky-gateway"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "risky-capsule",
  "risky-runtime",
@@ -697,7 +697,7 @@ dependencies = [
 
 [[package]]
 name = "risky-jit"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -710,7 +710,7 @@ dependencies = [
 
 [[package]]
 name = "risky-memory"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "risky-core",
  "thiserror",
@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "risky-runtime"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "criterion",
  "libc",
@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "risky-syscall"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "risky-core",
  "risky-memory",

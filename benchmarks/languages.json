@@ -1,13 +1,13 @@
 {
-  "recorded_at_utc": "2026-11-13T17:55:38.073344+00:00",
-  "source_commit": "26257e862f173c5f4f31377f5057d9c87bddf9fe",
-  "source_dirty": true,
-  "source_sha256": "7ee13603c1a898f3872af08a21a0c6c7ad113ac24799110378ae55c27bd05dd3",
+  "recorded_at_utc": "2026-11-24T07:54:26.829792+00:00",
+  "source_commit": "183c70b85c261bc152f78543bb883f0cacd4d423",
+  "source_dirty": false,
+  "source_sha256": "095cccbaed45aaa9fe5bbe670c21f3b532b1643ab042d94b55b08a6fea03c53a",
   "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
   "platform": "Linux-6.8.0-90-generic-x86_64-with-glibc2.39",
   "cpu": "AMD Ryzen 5 3600 6-Core Processor",
   "guest_sha256": {
-    "python": "b7564a8b0df46332019ae133cf71fafc007ccf8e5fb492886cd749a1b8436d29",
+    "python": "9f20ab7f472d99519839a9fe22aea019b85a3444923ccae6fd6252c04f0bc6fe",
     "javascript": "537c3b1ea53b3fee716b8299f0bcaed8003e2c3afe13a6b06c0447b695f53be6"
   },
   "measurement": "fresh-process wall time including ELF read/decode, arena setup, language startup, report, and exit; build excluded",
@@ -20,52 +20,52 @@
       "engine": "fast",
       "features": "linux",
       "samples_ms": [
-        7054.981,
-        7031.544,
-        7023.773,
-        7058.971,
-        7083.727
+        7405.24,
+        7413.811,
+        7465.476,
+        7404.722,
+        7430.403
       ],
-      "median_ms": 7054.981
+      "median_ms": 7413.811
     },
     {
       "language": "javascript",
       "engine": "fast",
       "features": "linux",
       "samples_ms": [
-        59.505,
-        56.965,
-        59.865,
-        59.395,
-        59.544
+        59.726,
+        60.746,
+        61.331,
+        60.499,
+        59.957
       ],
-      "median_ms": 59.505
+      "median_ms": 60.499
     },
     {
       "language": "python",
       "engine": "jit",
       "features": "linux,jit",
       "samples_ms": [
-        3387.706,
-        3378.316,
-        3365.084,
-        3394.681,
-        3366.865
+        3984.625,
+        4027.709,
+        4005.726,
+        3984.372,
+        3978.84
       ],
-      "median_ms": 3378.316
+      "median_ms": 3984.625
     },
     {
       "language": "javascript",
       "engine": "jit",
       "features": "linux,jit",
       "samples_ms": [
-        169.75,
-        166.781,
-        165.927,
-        165.785,
-        168.313
+        233.431,
+        238.021,
+        230.144,
+        234.902,
+        233.308
       ],
-      "median_ms": 166.781
+      "median_ms": 233.431
     }
   ]
 }

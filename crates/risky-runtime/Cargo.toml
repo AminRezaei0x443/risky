@@ -92,6 +92,10 @@ name = "cow_runtime"
 required-features = ["linux", "jit", "sparse", "snapshot"]
 
 [[test]]
+name = "cow_jit_isolation"
+required-features = ["linux", "jit", "sparse", "snapshot"]
+
+[[test]]
 name = "cpython"
 required-features = ["linux"]
 
@@ -176,6 +180,14 @@ name = "send_sync"
 required-features = ["linux"]
 
 [[test]]
+name = "file_cap_scope"
+required-features = ["linux"]
+
+[[test]]
+name = "output_limit"
+required-features = ["linux"]
+
+[[test]]
 name = "snapshot"
 required-features = ["linux", "snapshot"]
 
@@ -217,6 +229,10 @@ required-features = ["linux", "jit", "audit"]
 
 [[example]]
 name = "python"
+required-features = ["linux"]
+
+[[example]]
+name = "permissions"
 required-features = ["linux"]
 
 [[example]]

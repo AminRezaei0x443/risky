@@ -6,39 +6,38 @@
 
 use risky_core::decode::Instr;
 
-/// Broad cost classes. Real gas schedules price by the work an op
-/// implies; risky groups the RV64GC opcodes into these buckets.
+/// Cost class of an instruction ([`classify`]).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum OpClass {
-    /// Cheap integer ALU / moves / compares / branches.
+    /// Integer arithmetic, logic, moves, compares, branches, jumps, and
+    /// `FENCE`; also any instruction not listed in another class.
     Alu,
-    /// Multiply (single-cycle-ish but wider than add).
+    /// Integer multiply.
     Mul,
-    /// Divide / remainder (multi-cycle on real HW).
+    /// Integer divide and remainder.
     Div,
-    /// Memory load (cache/TLB implied).
+    /// Integer and floating-point loads.
     Load,
-    /// Memory store.
+    /// Integer and floating-point stores.
     Store,
-    /// Atomic (LR/SC/AMO) — load + store + ordering.
+    /// `LR`, `SC`, and AMO instructions.
     Atomic,
-    /// Floating point (F/D arithmetic, convert, compare).
+    /// F and D arithmetic, conversion, comparison, and moves.
     Fp,
-    /// System / CSR / fence / ecall boundary.
+    /// `ECALL`, `EBREAK`, `MRET`, `SRET`, `WFI`, `FENCE.I`, and CSR
+    /// instructions.
     System,
 }
 
-/// A gas price table: cost per [`OpClass`]. The reference interpreter is
-/// the pricing oracle; every engine charges from the *same* table, so
-/// gas is engine-independent.
+/// A cost per [`OpClass`]. No engine charges gas from this table; it is
+/// used only by the functions in this module.
 #[derive(Clone, Debug)]
 pub struct CostModel {
     costs: [u64; 8],
 }
 
 impl CostModel {
-    /// A sane default schedule (roughly proportional to real-HW cost):
-    /// ALU 1, Mul 4, Div 32, Load/Store 4, Atomic 8, Fp 4, System 8.
+    /// ALU 1, Mul 4, Div 32, Load 4, Store 4, Atomic 8, Fp 4, System 8.
     #[must_use]
     pub fn standard() -> Self {
         let mut costs = [1u64; 8];
@@ -53,20 +52,19 @@ impl CostModel {
         Self { costs }
     }
 
-    /// Every op costs 1 — gas == raw instruction count. Useful to show
-    /// the fuel machinery reduces to the counting the probe verified.
+    /// Every class costs 1, so gas equals the instruction count.
     #[must_use]
     pub fn uniform() -> Self {
         Self { costs: [1; 8] }
     }
 
-    /// The cost of one op class.
+    /// The cost of `class`.
     #[must_use]
     pub fn cost(&self, class: OpClass) -> u64 {
         self.costs[class as usize]
     }
 
-    /// The gas cost of a single instruction.
+    /// The cost of `instr`'s class.
     #[must_use]
     pub fn cost_of(&self, instr: &Instr) -> u64 {
         self.cost(classify(instr))
@@ -79,25 +77,23 @@ impl Default for CostModel {
     }
 }
 
-/// The gas cost of a whole block — a pure function of its instructions
-/// and the model. The JIT computes this **at compile time** and charges
-/// it as a lump when the block runs, so JIT gas == interpreter gas
-/// regardless of codegen.
+/// The summed cost of `instrs` under `model`. A pure function of its
+/// inputs, so the same block always costs the same.
 #[must_use]
 pub fn block_cost(instrs: &[Instr], model: &CostModel) -> u64 {
     instrs.iter().map(|i| model.cost_of(i)).sum()
 }
 
-/// Reason a [`GasMeter::charge`] failed.
+/// Returned by [`GasMeter::charge`] when a cost does not fit.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct OutOfGas {
-    /// Gas that was available.
+    /// Gas remaining before the attempted charge.
     pub remaining: u64,
-    /// Gas the block needed.
+    /// The attempted charge.
     pub needed: u64,
 }
 
-/// A fuel meter: `used` gas against a `limit` (0 = unlimited).
+/// Gas used against a limit (0 = unlimited).
 #[derive(Clone, Debug)]
 pub struct GasMeter {
     used: u64,
@@ -105,7 +101,7 @@ pub struct GasMeter {
 }
 
 impl GasMeter {
-    /// A meter with `limit` gas (0 = unlimited).
+    /// A meter with nothing used.
     #[must_use]
     pub fn new(limit: u64) -> Self {
         Self { used: 0, limit }
@@ -127,24 +123,30 @@ impl GasMeter {
         }
     }
 
-    /// **Fuel-exact pre-charge.** Charge `cost` for a block *before* it
-    /// runs. If it doesn't fit, the meter is unchanged and the block
-    /// must NOT execute — so the abort point is exactly this block
-    /// boundary, identical in every engine and independent of cache
-    /// warmth (the fix for the probe's cold/warm divergence).
+    /// Charge `cost` before the work it pays for. A caller that charges
+    /// each block before running it, and stops on error, stops at the same
+    /// block in every run.
+    ///
+    /// # Errors
+    ///
+    /// [`OutOfGas`] if `used + cost` would exceed a non-zero limit, or would
+    /// overflow `u64` (even with an unlimited meter); the meter is unchanged.
     pub fn charge(&mut self, cost: u64) -> Result<(), OutOfGas> {
-        if self.limit != 0 && self.used + cost > self.limit {
-            return Err(OutOfGas {
-                remaining: self.remaining(),
-                needed: cost,
-            });
-        }
-        self.used += cost;
+        let next = match self.used.checked_add(cost) {
+            Some(next) if self.limit == 0 || next <= self.limit => next,
+            _ => {
+                return Err(OutOfGas {
+                    remaining: self.remaining(),
+                    needed: cost,
+                });
+            }
+        };
+        self.used = next;
         Ok(())
     }
 }
 
-/// Map an instruction to its cost class.
+/// The [`OpClass`] of `instr`.
 #[must_use]
 #[allow(clippy::enum_glob_use)]
 pub fn classify(instr: &Instr) -> OpClass {
@@ -272,36 +274,43 @@ fn is_fp(instr: &Instr) -> bool {
     )
 }
 
-/// consensus configuration: pins every nondeterminism source so two
-/// hosts running the same guest agree bit-for-bit. Constructing one that
-/// leaves a nondeterministic source open is refused.
+/// Parameters for a deterministic gas-metered run, checked against a
+/// capability set by [`ConsensusConfig::new`].
+///
+/// The check covers only clock and entropy grants and a finite gas limit.
+/// It does not make execution deterministic: other inputs (files, network,
+/// handler behavior) are not checked, and nothing in the runtime applies this
+/// configuration.
 #[derive(Clone, Debug)]
 pub struct ConsensusConfig {
-    /// The gas schedule (a schedule change is a semantics change —
-    /// version it like the JIT cache key).
+    /// The cost table. Changing it changes where a run stops.
     pub cost_model: CostModel,
-    /// Gas budget.
+    /// Gas limit; never 0.
     pub gas_limit: u64,
-    /// Max instructions per block (so a single block can never exceed a
-    /// whole budget — the block boundary is then the exact abort point).
+    /// Intended maximum instructions per block. Stored but not validated
+    /// or used.
     pub max_block_insts: u32,
 }
 
 /// Why a [`ConsensusConfig`] was rejected.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ConsensusError {
-    /// Host clock (`Cap::Time`) was granted — nondeterministic.
+    /// A `Cap::Time` is granted.
     HostClockGranted,
-    /// A non-deterministic RNG source was granted.
+    /// A `Cap::Rng` with `RngSource::HostEntropy` is granted.
     HostEntropyGranted,
-    /// The gas limit was zero (unbounded — not consensus-safe).
+    /// The gas limit is 0 (unlimited).
     UnboundedGas,
 }
 
 impl ConsensusConfig {
-    /// Build a consensus config, validating the granted caps pin every
-    /// nondeterminism source: no `Cap::Time` (host clock), no host-entropy
-    /// `Cap::Rng` (must be `Deterministic`), and a bounded gas limit.
+    /// A configuration, if `gas_limit` is non-zero and `caps` grants no
+    /// `Cap::Time` and no host-entropy `Cap::Rng`.
+    ///
+    /// # Errors
+    ///
+    /// [`ConsensusError::UnboundedGas`] first, then the first offending
+    /// grant in order.
     pub fn new(
         caps: &risky_runtime::Caps,
         cost_model: CostModel,

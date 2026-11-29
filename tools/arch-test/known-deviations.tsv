@@ -1,0 +1,545 @@
+# Known riscv-arch-test deviations, checked exactly by
+# crates/risky-runtime/tests/arch_test.rs: every listed test must still fail
+# on every listed engine, and a listed test that now matches Sail fails the
+# run until its line is removed (or its engine column narrowed).
+#
+# Columns (tab-separated): suite, test, engines (`all` or a comma list of
+# reference,predecoded,jit), category (one or more, comma-separated), reason.
+#
+# Categories:
+#   rounding-mode        the instruction rounding mode is ignored: F/D
+#                        arithmetic always rounds to nearest-even and
+#                        FCVT-to-integer always truncates, whatever frm says.
+#   fflags               a wrong accrued exception flag at the rounding mode
+#                        Risky does implement.
+#   self-modifying-code  FENCE.I does not make stored instructions visible.
+#
+# How F/D entries were classified (not by guesswork): every test sets frm via
+# fcsr_val (0/32/64/96/128 = RNE/RTZ/RDN/RUP/RMM) and uses rm=dyn. Each
+# differing signature word was traced back on Sail to the instruction and
+# fcsr setup that produced it; words from cases whose frm differs from what
+# Risky implements count as rounding-mode. Each failing test was then rebuilt
+# with every case forced to the mode Risky implements (RTZ for FCVT-to-int,
+# RNE otherwise), given a fresh Sail reference, and rerun: tests that then
+# pass are rounding-mode only; the remaining differences give the fflags
+# entries. The reasons below name what those differences are. (A former
+# fma-signed-zero category, the sign of an exact FNMADD/FNMSUB zero, is
+# fixed.)
+F	fadd_b1-01	all	fflags	fadd.s: NX missed on inexact result
+F	fadd_b10-01	all	fflags	fadd.s: NX missed on inexact result
+F	fadd_b11-01	all	fflags	fadd.s: NX missed on inexact result
+F	fadd_b3-01	all	rounding-mode	fadd.s ignores frm=RDN (always rounds to nearest-even)
+F	fadd_b4-01	all	rounding-mode	fadd.s ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even)
+F	fadd_b5-01	all	rounding-mode	fadd.s ignores frm=RDN (always rounds to nearest-even)
+F	fadd_b8-01	all	rounding-mode	fadd.s ignores frm=RDN,RTZ,RUP (always rounds to nearest-even)
+F	fcvt.l.s_b22-01	all	rounding-mode	fcvt.l.s ignores frm=RNE (always truncates)
+F	fcvt.l.s_b24-01	all	rounding-mode	fcvt.l.s ignores frm=RDN,RMM,RNE,RUP (always truncates)
+F	fcvt.l.s_b28-01	all	rounding-mode	fcvt.l.s ignores frm=RNE (always truncates)
+F	fcvt.l.s_b29-01	all	rounding-mode	fcvt.l.s ignores frm=RDN,RUP (always truncates)
+F	fcvt.lu.s_b22-01	all	rounding-mode	fcvt.lu.s ignores frm=RNE (always truncates)
+F	fcvt.lu.s_b24-01	all	rounding-mode	fcvt.lu.s ignores frm=RDN,RMM,RNE,RUP (always truncates)
+F	fcvt.lu.s_b28-01	all	rounding-mode	fcvt.lu.s ignores frm=RNE (always truncates)
+F	fcvt.lu.s_b29-01	all	rounding-mode	fcvt.lu.s ignores frm=RDN,RUP (always truncates)
+F	fcvt.w.s_b22-01	all	rounding-mode	fcvt.w.s ignores frm=RNE (always truncates)
+F	fcvt.w.s_b24-01	all	rounding-mode	fcvt.w.s ignores frm=RDN,RMM,RNE,RUP (always truncates)
+F	fcvt.w.s_b28-01	all	rounding-mode	fcvt.w.s ignores frm=RNE (always truncates)
+F	fcvt.w.s_b29-01	all	rounding-mode	fcvt.w.s ignores frm=RDN,RUP (always truncates)
+F	fcvt.wu.s_b22-01	all	rounding-mode	fcvt.wu.s ignores frm=RNE (always truncates)
+F	fcvt.wu.s_b24-01	all	rounding-mode	fcvt.wu.s ignores frm=RDN,RMM,RNE,RUP (always truncates)
+F	fcvt.wu.s_b28-01	all	rounding-mode	fcvt.wu.s ignores frm=RNE (always truncates)
+F	fcvt.wu.s_b29-01	all	rounding-mode	fcvt.wu.s ignores frm=RDN,RUP (always truncates)
+F	fdiv_b3-01	all	rounding-mode	fdiv.s ignores frm=RDN,RTZ,RUP (always rounds to nearest-even)
+F	fdiv_b4-01	all	rounding-mode	fdiv.s ignores frm=RDN,RTZ,RUP (always rounds to nearest-even)
+F	fdiv_b5-01	all	rounding-mode	fdiv.s ignores frm=RDN,RTZ,RUP (always rounds to nearest-even)
+F	fdiv_b6-01	all	rounding-mode	fdiv.s ignores frm=RDN,RUP (always rounds to nearest-even)
+F	fdiv_b8-01	all	rounding-mode	fdiv.s ignores frm=RDN,RTZ,RUP (always rounds to nearest-even)
+F	fmadd_b1-01	all	fflags	fmadd.s: NX missed on inexact result; fmadd.s: OF not raised on overflow; fmadd.s: UF not raised for tiny results
+F	fmadd_b14-01	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-001	all	fflags	fmadd.s: NX missed on inexact result; fmadd.s: OF not raised on overflow
+F	fmadd_b15-002	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-003	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-005	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-006	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-007	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-008	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-009	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-010	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-011	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-012	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-013	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-014	all	fflags	fmadd.s: NX missed on inexact result; fmadd.s: OF not raised on overflow
+F	fmadd_b15-015	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-016	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-017	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-018	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-019	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-020	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-021	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-022	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-023	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-024	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-025	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-026	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-027	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-028	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-029	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-030	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-032	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-033	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-034	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-035	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-036	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-037	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-038	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-039	all	fflags	fmadd.s: NX missed on inexact result; fmadd.s: OF not raised on overflow
+F	fmadd_b15-040	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-042	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-044	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-045	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-046	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-047	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-048	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b15-050	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b16-01	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b17-01	all	fflags	fmadd.s: OF not raised on overflow
+F	fmadd_b18-01	all	fflags	fmadd.s: NX missed on inexact result; fmadd.s: OF not raised on overflow
+F	fmadd_b2-01	all	fflags	fmadd.s: NX missed on inexact result; fmadd.s: UF not raised for tiny results
+F	fmadd_b3-01	all	rounding-mode,fflags	fmadd.s ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fmadd.s: OF not raised on overflow
+F	fmadd_b4-01	all	rounding-mode,fflags	fmadd.s ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fmadd.s: OF not raised on overflow
+F	fmadd_b5-01	all	rounding-mode,fflags	fmadd.s ignores frm=RDN,RMM,RTZ (always rounds to nearest-even); fmadd.s: OF not raised on overflow
+F	fmadd_b6-01	all	rounding-mode,fflags	fmadd.s ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fmadd.s: NX missed on inexact result; fmadd.s: UF not raised for tiny results
+F	fmadd_b7-01	all	rounding-mode,fflags	fmadd.s ignores frm=RUP (always rounds to nearest-even); fmadd.s: OF not raised on overflow
+F	fmadd_b8-01	all	rounding-mode	fmadd.s ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even)
+F	fmsub_b1-01	all	fflags	fmsub.s: NX missed on inexact result; fmsub.s: OF not raised on overflow; fmsub.s: UF not raised for tiny results
+F	fmsub_b14-01	all	fflags	fmsub.s: OF not raised on overflow
+F	fmsub_b15-001	all	fflags	fmsub.s: OF not raised on overflow
+F	fmsub_b15-005	all	fflags	fmsub.s: NX missed on inexact result
+F	fmsub_b15-025	all	fflags	fmsub.s: NX missed on inexact result
+F	fmsub_b16-01	all	fflags	fmsub.s: OF not raised on overflow
+F	fmsub_b17-01	all	fflags	fmsub.s: OF not raised on overflow
+F	fmsub_b18-01	all	fflags	fmsub.s: NX missed on inexact result; fmsub.s: OF not raised on overflow
+F	fmsub_b2-01	all	fflags	fmsub.s: NX missed on inexact result; fmsub.s: UF not raised for tiny results
+F	fmsub_b3-01	all	rounding-mode,fflags	fmsub.s ignores frm=RDN,RTZ,RUP (always rounds to nearest-even); fmsub.s: OF not raised on overflow
+F	fmsub_b4-01	all	rounding-mode,fflags	fmsub.s ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fmsub.s: OF not raised on overflow
+F	fmsub_b5-01	all	rounding-mode,fflags	fmsub.s ignores frm=RDN,RTZ,RUP (always rounds to nearest-even); fmsub.s: OF not raised on overflow
+F	fmsub_b6-01	all	rounding-mode,fflags	fmsub.s ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fmsub.s: NX missed on inexact result; fmsub.s: UF not raised for tiny results
+F	fmsub_b7-01	all	rounding-mode,fflags	fmsub.s ignores frm=RUP (always rounds to nearest-even); fmsub.s: OF not raised on overflow
+F	fmsub_b8-01	all	rounding-mode	fmsub.s ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even)
+F	fmul_b3-01	all	rounding-mode	fmul.s ignores frm=RDN,RTZ,RUP (always rounds to nearest-even)
+F	fmul_b4-01	all	rounding-mode	fmul.s ignores frm=RDN,RTZ,RUP (always rounds to nearest-even)
+F	fmul_b5-01	all	rounding-mode	fmul.s ignores frm=RDN,RTZ (always rounds to nearest-even)
+F	fmul_b6-01	all	rounding-mode	fmul.s ignores frm=RDN,RUP (always rounds to nearest-even)
+F	fmul_b7-01	all	rounding-mode	fmul.s ignores frm=RUP (always rounds to nearest-even)
+F	fmul_b8-01	all	rounding-mode	fmul.s ignores frm=RDN,RTZ,RUP (always rounds to nearest-even)
+F	fnmadd_b1-01	all	fflags	fnmadd.s: NX missed on inexact result; fnmadd.s: OF not raised on overflow; fnmadd.s: UF not raised for tiny results
+F	fnmadd_b14-01	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-001	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-003	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-004	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-005	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-006	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-007	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-008	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-010	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-011	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-012	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-013	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-015	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-016	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-017	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-018	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-019	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-020	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-021	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-022	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-023	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-024	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-025	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-026	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-027	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-028	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-029	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-030	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-031	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-032	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-033	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-034	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-035	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-036	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-037	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-038	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-039	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-040	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-041	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-042	all	fflags	fnmadd.s: NX missed on inexact result; fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-043	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-044	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-045	all	fflags	fnmadd.s: NX missed on inexact result; fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-046	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-047	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-048	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-049	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b15-050	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b16-01	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b17-01	all	fflags	fnmadd.s: OF not raised on overflow
+F	fnmadd_b18-01	all	fflags	fnmadd.s: NX missed on inexact result; fnmadd.s: OF not raised on overflow
+F	fnmadd_b2-01	all	fflags	fnmadd.s: NX missed on inexact result; fnmadd.s: OF not raised on overflow; fnmadd.s: UF not raised for tiny results
+F	fnmadd_b3-01	all	rounding-mode,fflags	fnmadd.s ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fnmadd.s: OF not raised on overflow
+F	fnmadd_b4-01	all	rounding-mode,fflags	fnmadd.s ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fnmadd.s: OF not raised on overflow
+F	fnmadd_b5-01	all	rounding-mode,fflags	fnmadd.s ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fnmadd.s: OF not raised on overflow
+F	fnmadd_b6-01	all	rounding-mode,fflags	fnmadd.s ignores frm=RDN,RTZ,RUP (always rounds to nearest-even); fnmadd.s: NX missed on inexact result
+F	fnmadd_b7-01	all	rounding-mode,fflags	fnmadd.s ignores frm=RUP (always rounds to nearest-even); fnmadd.s: OF not raised on overflow
+F	fnmadd_b8-01	all	rounding-mode	fnmadd.s ignores frm=RDN,RTZ,RUP (always rounds to nearest-even)
+F	fnmsub_b1-01	all	fflags	fnmsub.s: NX missed on inexact result; fnmsub.s: OF not raised on overflow; fnmsub.s: UF not raised for tiny results
+F	fnmsub_b14-01	all	fflags	fnmsub.s: OF not raised on overflow
+F	fnmsub_b15-001	all	fflags	fnmsub.s: NX missed on inexact result; fnmsub.s: OF not raised on overflow
+F	fnmsub_b15-007	all	fflags	fnmsub.s: NX missed on inexact result
+F	fnmsub_b15-039	all	fflags	fnmsub.s: NX missed on inexact result
+F	fnmsub_b16-01	all	fflags	fnmsub.s: OF not raised on overflow
+F	fnmsub_b17-01	all	fflags	fnmsub.s: OF not raised on overflow
+F	fnmsub_b18-01	all	fflags	fnmsub.s: NX missed on inexact result; fnmsub.s: OF not raised on overflow
+F	fnmsub_b2-01	all	fflags	fnmsub.s: NX missed on inexact result; fnmsub.s: OF not raised on overflow; fnmsub.s: UF not raised for tiny results
+F	fnmsub_b3-01	all	rounding-mode,fflags	fnmsub.s ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fnmsub.s: OF not raised on overflow
+F	fnmsub_b4-01	all	rounding-mode,fflags	fnmsub.s ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fnmsub.s: OF not raised on overflow
+F	fnmsub_b5-01	all	rounding-mode,fflags	fnmsub.s ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fnmsub.s: OF not raised on overflow
+F	fnmsub_b6-01	all	rounding-mode,fflags	fnmsub.s ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fnmsub.s: NX missed on inexact result
+F	fnmsub_b7-01	all	rounding-mode,fflags	fnmsub.s ignores frm=RUP (always rounds to nearest-even); fnmsub.s: OF not raised on overflow
+F	fnmsub_b8-01	all	rounding-mode	fnmsub.s ignores frm=RDN,RTZ,RUP (always rounds to nearest-even)
+F	fsqrt_b4-01	all	rounding-mode	fsqrt.s ignores frm=RUP (always rounds to nearest-even)
+F	fsub_b1-01	all	fflags	fsub.s: NX missed on inexact result
+F	fsub_b10-01	all	fflags	fsub.s: NX missed on inexact result
+F	fsub_b11-01	all	fflags	fsub.s: NX missed on inexact result
+F	fsub_b3-01	all	rounding-mode	fsub.s ignores frm=RDN (always rounds to nearest-even)
+F	fsub_b4-01	all	rounding-mode	fsub.s ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even)
+F	fsub_b5-01	all	rounding-mode	fsub.s ignores frm=RDN (always rounds to nearest-even)
+F	fsub_b8-01	all	rounding-mode	fsub.s ignores frm=RDN,RTZ,RUP (always rounds to nearest-even)
+D	fadd.d_b3-01	all	rounding-mode	fadd.d ignores frm=RDN (always rounds to nearest-even)
+D	fadd.d_b4-01	all	rounding-mode	fadd.d ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even)
+D	fadd.d_b5-01	all	rounding-mode	fadd.d ignores frm=RDN (always rounds to nearest-even)
+D	fadd.d_b8-01	all	rounding-mode	fadd.d ignores frm=RDN (always rounds to nearest-even)
+D	fcvt.l.d_b22-01	all	rounding-mode	fcvt.l.d ignores frm=RNE (always truncates)
+D	fcvt.l.d_b24-01	all	rounding-mode	fcvt.l.d ignores frm=RDN,RMM,RNE,RUP (always truncates)
+D	fcvt.l.d_b28-01	all	rounding-mode	fcvt.l.d ignores frm=RNE (always truncates)
+D	fcvt.l.d_b29-01	all	rounding-mode	fcvt.l.d ignores frm=RDN,RUP (always truncates)
+D	fcvt.lu.d_b22-01	all	rounding-mode	fcvt.lu.d ignores frm=RNE (always truncates)
+D	fcvt.lu.d_b24-01	all	rounding-mode	fcvt.lu.d ignores frm=RDN,RMM,RNE,RUP (always truncates)
+D	fcvt.lu.d_b28-01	all	rounding-mode	fcvt.lu.d ignores frm=RNE (always truncates)
+D	fcvt.lu.d_b29-01	all	rounding-mode	fcvt.lu.d ignores frm=RDN,RUP (always truncates)
+D	fcvt.s.d_b23-01	all	rounding-mode	fcvt.s.d ignores frm=RDN,RTZ,RUP (always rounds to nearest-even)
+D	fcvt.s.d_b24-01	all	rounding-mode	fcvt.s.d ignores frm=RDN,RTZ,RUP (always rounds to nearest-even)
+D	fcvt.s.d_b29-01	all	rounding-mode	fcvt.s.d ignores frm=RDN,RTZ,RUP (always rounds to nearest-even)
+D	fcvt.w.d_b22-01	all	rounding-mode	fcvt.w.d ignores frm=RNE (always truncates)
+D	fcvt.w.d_b24-01	all	rounding-mode	fcvt.w.d ignores frm=RDN,RMM,RNE,RUP (always truncates)
+D	fcvt.w.d_b28-01	all	rounding-mode	fcvt.w.d ignores frm=RNE (always truncates)
+D	fcvt.w.d_b29-01	all	rounding-mode	fcvt.w.d ignores frm=RDN,RUP (always truncates)
+D	fcvt.wu.d_b22-01	all	rounding-mode	fcvt.wu.d ignores frm=RNE (always truncates)
+D	fcvt.wu.d_b24-01	all	rounding-mode	fcvt.wu.d ignores frm=RDN,RMM,RNE,RUP (always truncates)
+D	fcvt.wu.d_b28-01	all	rounding-mode	fcvt.wu.d ignores frm=RNE (always truncates)
+D	fcvt.wu.d_b29-01	all	rounding-mode	fcvt.wu.d ignores frm=RDN,RUP (always truncates)
+D	fdiv.d_b1-01	all	fflags	fdiv.d: NX missed on inexact result; fdiv.d: UF not raised for tiny results; fdiv.d: spurious NX for x/±inf
+D	fdiv.d_b2-01	all	fflags	fdiv.d: NX missed on inexact result; fdiv.d: UF not raised for tiny results
+D	fdiv.d_b20-01	all	fflags	fdiv.d: spurious NX for x/±inf
+D	fdiv.d_b21-01	all	fflags	fdiv.d: NX missed on inexact result; fdiv.d: spurious NX for x/±inf
+D	fdiv.d_b3-01	all	rounding-mode,fflags	fdiv.d ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fdiv.d: spurious NX for x/±inf
+D	fdiv.d_b4-01	all	rounding-mode	fdiv.d ignores frm=RDN,RTZ,RUP (always rounds to nearest-even)
+D	fdiv.d_b5-01	all	rounding-mode,fflags	fdiv.d ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fdiv.d: spurious NX for x/±inf
+D	fdiv.d_b6-01	all	rounding-mode	fdiv.d ignores frm=RDN,RTZ,RUP (always rounds to nearest-even)
+D	fdiv.d_b7-01	all	rounding-mode,fflags	fdiv.d ignores frm=RUP (always rounds to nearest-even); fdiv.d: spurious NX for x/±inf
+D	fdiv.d_b8-01	all	rounding-mode,fflags	fdiv.d ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fdiv.d: UF not raised for tiny results; fdiv.d: spurious NX for x/±inf
+D	fdiv.d_b9-01	all	fflags	fdiv.d: NX missed on inexact result
+D	fmadd.d_b1-01	all	fflags	fmadd.d: NX missed on inexact result; fmadd.d: OF not raised on overflow; fmadd.d: UF not raised for tiny results
+D	fmadd.d_b15-011	all	fflags	fmadd.d: OF not raised on overflow
+D	fmadd.d_b15-035	all	fflags	fmadd.d: OF not raised on overflow
+D	fmadd.d_b15-043	all	fflags	fmadd.d: OF not raised on overflow
+D	fmadd.d_b15-082	all	fflags	fmadd.d: OF not raised on overflow
+D	fmadd.d_b17-01	all	fflags	fmadd.d: spurious NX on exact result
+D	fmadd.d_b18-01	all	fflags	fmadd.d: OF not raised on overflow; fmadd.d: spurious NX on exact result
+D	fmadd.d_b2-01	all	fflags	fmadd.d: NX missed on inexact result; fmadd.d: UF not raised for tiny results
+D	fmadd.d_b3-01	all	rounding-mode,fflags	fmadd.d ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fmadd.d: OF not raised on overflow; fmadd.d: spurious NX on exact result
+D	fmadd.d_b4-01	all	rounding-mode,fflags	fmadd.d ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fmadd.d: OF not raised on overflow
+D	fmadd.d_b5-01	all	rounding-mode,fflags	fmadd.d ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fmadd.d: OF not raised on overflow; fmadd.d: spurious NX on exact result
+D	fmadd.d_b6-01	all	rounding-mode	fmadd.d ignores frm=RDN,RTZ,RUP (always rounds to nearest-even)
+D	fmadd.d_b7-01	all	rounding-mode,fflags	fmadd.d ignores frm=RUP (always rounds to nearest-even); fmadd.d: OF not raised on overflow; fmadd.d: spurious NX on exact result
+D	fmadd.d_b8-01	all	rounding-mode,fflags	fmadd.d ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fmadd.d: spurious NX on exact result
+D	fmsub.d_b1-01	all	fflags	fmsub.d: NX missed on inexact result; fmsub.d: OF not raised on overflow; fmsub.d: UF not raised for tiny results
+D	fmsub.d_b15-001	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-002	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-003	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-004	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-005	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-006	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-008	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-009	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-011	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-012	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-013	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-014	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-015	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-016	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-017	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-018	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-019	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-020	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-021	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-022	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-024	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-025	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-026	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-027	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-028	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-029	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-030	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-031	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-032	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-034	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-035	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-036	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-037	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-038	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-039	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-040	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-041	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-042	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-043	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-045	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-048	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-049	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-050	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-051	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-052	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-053	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-054	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-055	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-056	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-057	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-058	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-061	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-062	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-063	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-064	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-065	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-066	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-067	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-068	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-069	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-070	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-071	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-072	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-073	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-075	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-077	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-078	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-079	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-080	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-081	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-083	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-084	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-085	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-087	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-088	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-089	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-090	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-091	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-092	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-093	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-094	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-095	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-096	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-097	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-098	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-099	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-100	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-101	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-102	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-103	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-104	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-105	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-106	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-107	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-108	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-109	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-110	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-111	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-112	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-113	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-114	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-115	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-116	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-117	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-118	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-119	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-121	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-122	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-123	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-124	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-125	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-126	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-127	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-128	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-129	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-131	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b15-133	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b17-01	all	fflags	fmsub.d: spurious NX on exact result
+D	fmsub.d_b18-01	all	fflags	fmsub.d: OF not raised on overflow; fmsub.d: spurious NX on exact result
+D	fmsub.d_b2-01	all	fflags	fmsub.d: NX missed on inexact result; fmsub.d: UF not raised for tiny results
+D	fmsub.d_b3-01	all	rounding-mode,fflags	fmsub.d ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fmsub.d: OF not raised on overflow; fmsub.d: spurious NX on exact result
+D	fmsub.d_b4-01	all	rounding-mode,fflags	fmsub.d ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fmsub.d: OF not raised on overflow
+D	fmsub.d_b5-01	all	rounding-mode,fflags	fmsub.d ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fmsub.d: OF not raised on overflow; fmsub.d: spurious NX on exact result
+D	fmsub.d_b6-01	all	rounding-mode	fmsub.d ignores frm=RDN,RTZ,RUP (always rounds to nearest-even)
+D	fmsub.d_b7-01	all	rounding-mode,fflags	fmsub.d ignores frm=RUP (always rounds to nearest-even); fmsub.d: OF not raised on overflow; fmsub.d: spurious NX on exact result
+D	fmsub.d_b8-01	all	rounding-mode,fflags	fmsub.d ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fmsub.d: spurious NX on exact result
+D	fmul.d_b1-01	all	fflags	fmul.d: UF not raised for tiny results
+D	fmul.d_b2-01	all	fflags	fmul.d: NX missed on inexact result; fmul.d: UF not raised for tiny results
+D	fmul.d_b3-01	all	rounding-mode	fmul.d ignores frm=RDN (always rounds to nearest-even)
+D	fmul.d_b4-01	all	rounding-mode	fmul.d ignores frm=RDN,RTZ,RUP (always rounds to nearest-even)
+D	fmul.d_b5-01	all	rounding-mode	fmul.d ignores frm=RDN (always rounds to nearest-even)
+D	fmul.d_b6-01	all	rounding-mode	fmul.d ignores frm=RDN,RTZ,RUP (always rounds to nearest-even)
+D	fmul.d_b8-01	all	rounding-mode,fflags	fmul.d ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fmul.d: NX missed on inexact result; fmul.d: UF not raised for tiny results
+D	fmul.d_b9-01	all	fflags	fmul.d: UF not raised for tiny results
+D	fnmadd.d_b1-01	all	fflags	fnmadd.d: NX missed on inexact result; fnmadd.d: OF not raised on overflow; fnmadd.d: UF not raised for tiny results
+D	fnmadd.d_b15-023	all	fflags	fnmadd.d: OF not raised on overflow
+D	fnmadd.d_b15-028	all	fflags	fnmadd.d: OF not raised on overflow
+D	fnmadd.d_b15-032	all	fflags	fnmadd.d: OF not raised on overflow
+D	fnmadd.d_b15-072	all	fflags	fnmadd.d: OF not raised on overflow
+D	fnmadd.d_b17-01	all	fflags	fnmadd.d: spurious NX on exact result
+D	fnmadd.d_b18-01	all	fflags	fnmadd.d: OF not raised on overflow
+D	fnmadd.d_b2-01	all	fflags	fnmadd.d: NX missed on inexact result; fnmadd.d: UF not raised for tiny results; fnmadd.d: spurious NX on exact result
+D	fnmadd.d_b3-01	all	rounding-mode,fflags	fnmadd.d ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fnmadd.d: OF not raised on overflow
+D	fnmadd.d_b4-01	all	rounding-mode,fflags	fnmadd.d ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fnmadd.d: OF not raised on overflow
+D	fnmadd.d_b5-01	all	rounding-mode,fflags	fnmadd.d ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fnmadd.d: OF not raised on overflow
+D	fnmadd.d_b6-01	all	rounding-mode	fnmadd.d ignores frm=RDN,RTZ,RUP (always rounds to nearest-even)
+D	fnmadd.d_b7-01	all	rounding-mode,fflags	fnmadd.d ignores frm=RUP (always rounds to nearest-even); fnmadd.d: OF not raised on overflow
+D	fnmadd.d_b8-01	all	rounding-mode	fnmadd.d ignores frm=RDN,RTZ,RUP (always rounds to nearest-even)
+D	fnmsub.d_b1-01	all	fflags	fnmsub.d: NX missed on inexact result; fnmsub.d: OF not raised on overflow; fnmsub.d: UF not raised for tiny results
+D	fnmsub.d_b15-001	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-003	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-005	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-006	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-008	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-009	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-010	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-011	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-012	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-013	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-014	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-015	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-016	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-019	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-020	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-021	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-022	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-025	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-026	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-028	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-030	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-031	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-032	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-033	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-034	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-036	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-037	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-038	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-039	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-040	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-041	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-042	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-043	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-046	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-047	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-048	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-049	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-050	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-051	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-052	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-053	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-055	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-056	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-057	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-059	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-061	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-062	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-063	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-064	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-065	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-066	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-068	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-069	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-071	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-072	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-074	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-075	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-076	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-077	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-078	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-079	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-080	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-081	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-082	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-083	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-084	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-085	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-086	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-087	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-088	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-089	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-090	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-091	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-092	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-093	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-094	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-095	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-096	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-097	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-098	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-099	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-100	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-101	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-102	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-103	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-104	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-105	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-106	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-107	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-108	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-109	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-110	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-111	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-112	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-113	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-114	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-115	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-116	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-117	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-118	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-119	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-120	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-121	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-122	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-123	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-124	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-126	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-127	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-128	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-129	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-130	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-131	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-132	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b15-133	all	fflags	fnmsub.d: OF not raised on overflow; fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b17-01	all	fflags	fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b18-01	all	fflags	fnmsub.d: OF not raised on overflow; fnmsub.d: spurious NX on exact result
+D	fnmsub.d_b2-01	all	fflags	fnmsub.d: NX missed on inexact result; fnmsub.d: UF not raised for tiny results
+D	fnmsub.d_b3-01	all	rounding-mode,fflags	fnmsub.d ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fnmsub.d: OF not raised on overflow
+D	fnmsub.d_b4-01	all	rounding-mode,fflags	fnmsub.d ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fnmsub.d: OF not raised on overflow
+D	fnmsub.d_b5-01	all	rounding-mode,fflags	fnmsub.d ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fnmsub.d: OF not raised on overflow
+D	fnmsub.d_b6-01	all	rounding-mode	fnmsub.d ignores frm=RDN,RTZ,RUP (always rounds to nearest-even)
+D	fnmsub.d_b7-01	all	rounding-mode,fflags	fnmsub.d ignores frm=RUP (always rounds to nearest-even); fnmsub.d: OF not raised on overflow
+D	fnmsub.d_b8-01	all	rounding-mode	fnmsub.d ignores frm=RDN,RTZ,RUP (always rounds to nearest-even)
+D	fsqrt.d_b1-01	all	fflags	fsqrt.d: NX missed on inexact result; fsqrt.d: spurious NX for sqrt(+inf)
+D	fsqrt.d_b2-01	all	fflags	fsqrt.d: spurious NX for sqrt(+inf)
+D	fsqrt.d_b20-01	all	fflags	fsqrt.d: NX missed on inexact result; fsqrt.d: spurious NX for sqrt(+inf)
+D	fsqrt.d_b4-01	all	rounding-mode,fflags	fsqrt.d ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even); fsqrt.d: spurious NX for sqrt(+inf)
+D	fssub.d_b3-01	all	rounding-mode	fsub.d ignores frm=RDN (always rounds to nearest-even)
+D	fssub.d_b4-01	all	rounding-mode	fsub.d ignores frm=RDN,RMM,RTZ,RUP (always rounds to nearest-even)
+D	fssub.d_b5-01	all	rounding-mode	fsub.d ignores frm=RDN (always rounds to nearest-even)
+D	fssub.d_b8-01	all	rounding-mode	fsub.d ignores frm=RDN (always rounds to nearest-even)
+Zifencei	Fencei	predecoded,jit	self-modifying-code	FENCE.I does not invalidate the predecode/JIT caches, so the instruction stored over instr_A_dst never runs (reference engine passes)

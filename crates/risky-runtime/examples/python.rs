@@ -47,7 +47,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "/py/bin/python3",
         "-S",
         "-c",
-        include_str!("../../../examples/python/report.py"),
+        include_str!("guests/report.py"),
     ]
     .iter()
     .map(|arg| arg.as_bytes().to_vec())
