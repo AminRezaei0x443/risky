@@ -16,8 +16,19 @@ and [assurance plan](SECURITY.md).
 
 ## Releasing a version
 
-Maintainers dispatch the [publish workflow](.github/workflows/publish.yml).
-Run its preflight before tagging. When ready to upload, dispatch it on
-the matching version tag, such as `v0.9.0`, with publishing enabled.
-The `crates-io` GitHub environment supplies a `CRATES_IO_TOKEN` secret
-with permission to publish the workspace packages.
+The [publish workflow](.github/workflows/publish.yml) publishes the workspace
+crates to crates.io whenever a GitHub release is published.
+
+1. Set the workspace version and update the changelog on `main`.
+2. Run the workflow manually on `main` to check the packages. Nothing is
+   uploaded.
+3. Publish a GitHub release whose tag is `v` followed by the workspace
+   version, such as `v0.9.0`. The workflow checks the packages again, checks
+   that the tag matches the version, and publishes the crates in dependency
+   order.
+
+Publishing runs in the `crates-io` GitHub environment, whose
+`CRATES_IO_TOKEN` secret must be allowed to publish every workspace package.
+Add required reviewers to that environment to approve each upload. If a run
+fails partway, rerun it: crates already published at that version are
+skipped.

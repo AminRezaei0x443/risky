@@ -1,10 +1,15 @@
 name: Publish to crates.io
 
+# Publishing a GitHub release publishes its tag's crates. The tag must be
+# `v<version>` for the workspace version. A manual run checks the packages,
+# and with `publish` enabled on a tag it publishes them too.
 on:
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       publish:
-        description: Upload the packages to crates.io
+        description: Upload the packages to crates.io (tag runs only)
         type: boolean
         default: false
 
@@ -12,6 +17,9 @@ permissions:
   contents: read
 
 concurrency: crates-io-release
+
+env:
+  CRATES: risky-core risky-memory risky-elf risky-syscall risky-jit risky-runtime risky-capsule risky-cli risky-gateway
 
 jobs:
   package:
@@ -22,24 +30,38 @@ jobs:
       - run: cargo check --locked --workspace --all-targets
       - name: Check the contents of each release package
         run: |
-          for crate in risky-core risky-memory risky-elf risky-syscall risky-jit risky-runtime risky-capsule risky-cli risky-gateway; do
+          for crate in $CRATES; do
             cargo package --locked --list -p "$crate"
           done
 
   publish:
-    if: inputs.publish && github.ref_type == 'tag'
+    if: github.event_name == 'release' || (inputs.publish && github.ref_type == 'tag')
     needs: package
     runs-on: ubuntu-24.04
     environment: crates-io
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Check that the tag matches the workspace version
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "risky-runtime") | .version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match workspace version v$version"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Publish workspace crates in dependency order
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
         run: |
-          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "risky-runtime") | .version')
-          test "$GITHUB_REF_NAME" = "v$version"
-          for crate in risky-core risky-memory risky-elf risky-syscall risky-jit risky-runtime risky-capsule risky-cli risky-gateway; do
+          for crate in $CRATES; do
+            # Skip versions already on crates.io, so a rerun after a partial
+            # failure publishes only the remaining crates.
+            status=$(curl -s -o /dev/null -w '%{http_code}' -A 'risky-release-workflow' \
+              "https://crates.io/api/v1/crates/$crate/$VERSION")
+            if [ "$status" = 200 ]; then
+              echo "$crate $VERSION is already published"
+              continue
+            fi
             cargo publish --locked -p "$crate"
           done
