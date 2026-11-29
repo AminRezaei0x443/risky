@@ -10,15 +10,17 @@ The build script requires git, CMake, make, and a RISC-V musl cross-compiler.
 Set `CROSS` to the compiler prefix (including its trailing hyphen):
 
 ```sh
-CROSS=/path/to/riscv64-linux-musl-cross/bin/riscv64-linux-musl- \
+CROSS=/path/to/riscv64-unknown-linux-musl/bin/riscv64-unknown-linux-musl- \
   bash elfs/runtimes/build-quickjs.sh
 cargo run --release -p risky-runtime --features linux --example javascript
 ```
 
-The script pins QuickJS-NG v0.11.0 to an exact source commit. A toolchain archive
-is available from [musl.cc](https://musl.cc/); choose the RISC-V Linux cross-toolchain
-appropriate for your build host. This recipe is validated with musl; other libc configurations need separate
-compatibility checks.
+The script pins QuickJS-NG v0.11.0 to an exact source commit. CI uses the
+`riscv64-unknown-linux-musl` toolchain from the
+[cross-tools/musl-cross](https://github.com/cross-tools/musl-cross/releases) 20261001
+release for x86-64 hosts; the [musl.cc](https://musl.cc/) toolchains also work.
+Build with musl: a glibc build uses threads, which the guest futex support does
+not handle.
 
 Expected output:
 

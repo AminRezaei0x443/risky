@@ -79,11 +79,13 @@ jobs:
       - name: Build guests
         run: |
           bash elfs/cpython/build.sh
+          # musl cross-toolchain from a GitHub release: musl.cc does not
+          # accept connections from GitHub-hosted runners.
           mkdir -p .local/toolchains
-          curl --fail --location --retry 3 https://musl.cc/riscv64-linux-musl-cross.tgz -o .local/toolchains/riscv64-linux-musl-cross.tgz
-          echo 'db0bc413bd4a93f2012cc74b9ba0c4af29d8bc18b88e9c61998738ccb918604b  .local/toolchains/riscv64-linux-musl-cross.tgz' | sha256sum --check
-          tar -xzf .local/toolchains/riscv64-linux-musl-cross.tgz -C .local/toolchains
-          CROSS="$PWD/.local/toolchains/riscv64-linux-musl-cross/bin/riscv64-linux-musl-" bash elfs/runtimes/build-quickjs.sh
+          curl --fail --location --retry 3 https://github.com/cross-tools/musl-cross/releases/download/20261001/riscv64-unknown-linux-musl.tar.xz -o .local/toolchains/riscv64-unknown-linux-musl.tar.xz
+          echo '054acc4b5baa886363ce5acaa6a015fd90d2f715b2e4324813fd4d49d717362f  .local/toolchains/riscv64-unknown-linux-musl.tar.xz' | sha256sum --check
+          tar -xJf .local/toolchains/riscv64-unknown-linux-musl.tar.xz -C .local/toolchains
+          CROSS="$PWD/.local/toolchains/riscv64-unknown-linux-musl/bin/riscv64-unknown-linux-musl-" bash elfs/runtimes/build-quickjs.sh
       - name: Execute guest with both profiles
         env:
           RISKY_REQUIRE_GUESTS: "1"
