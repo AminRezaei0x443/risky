@@ -15,7 +15,10 @@ thiserror.workspace = true
 libm.workspace = true
 
 [dev-dependencies]
-risky-memory.workspace = true
+# Path only, without a version: risky-memory depends on risky-core, and
+# Cargo drops version-less dev-dependencies when packaging, which keeps the
+# published crates free of a dependency cycle.
+risky-memory = { path = "../risky-memory" }
 
 [features]
 default = []
