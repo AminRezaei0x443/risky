@@ -310,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "risky-core"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "libm",
  "thiserror",
@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "risky-jit"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "libc",
  "risky-core",
@@ -328,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "risky-memory"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "risky-core",
  "thiserror",

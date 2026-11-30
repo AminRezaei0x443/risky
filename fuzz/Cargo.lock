@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "risky-capsule"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "ed25519-dalek",
  "postcard",
@@ -315,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "risky-core"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "libm",
  "thiserror",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "risky-elf"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "risky-core",
  "risky-memory",
@@ -344,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "risky-jit"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "libc",
  "risky-core",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "risky-memory"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "risky-core",
  "thiserror",
@@ -362,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "risky-runtime"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "risky-core",
  "risky-elf",

@@ -10,12 +10,12 @@
 [![Assurance](https://github.com/AminRezaei0x443/risky/actions/workflows/assurance.yml/badge.svg)](https://github.com/AminRezaei0x443/risky/actions/workflows/assurance.yml)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-[Quick start](#quick-start) · [Roadmap](#roadmap) · [Security](SECURITY.md) · [Benchmarks](BENCHMARKS.md) · [ISA profile](docs/isa-profile.md)
+[Quick start](#quick-start) · [Roadmap](#roadmap) · [Security](SECURITY.md) · [Benchmarks](BENCHMARKS.md) · [ISA profile](docs/isa-profile.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
 > [!NOTE]
-> Risky 0.9.0 is beta software, developed by agents with human supervision at each stage. It has not been independently audited. See [what is verified and what is trusted](SECURITY.md).
+> Risky 0.9 is beta software, developed by agents with human supervision at each stage. It has not been independently audited. See [what is verified and what is trusted](SECURITY.md).
 
 ## Why Risky
 
@@ -38,6 +38,13 @@ A microVM runs guest code natively behind hardware virtualization; Risky emulate
 ## Quick start
 
 Add the runtime to a Rust project:
+
+```sh
+cargo add risky-runtime --features linux
+cargo add risky-syscall
+```
+
+or in `Cargo.toml`:
 
 ```toml
 [dependencies]
