@@ -248,7 +248,8 @@ The default build includes both interpreters and a deny-all host interface. Opti
 
 - [x] riscv-tests and riscv-arch-test against the Sail model on every engine
 - [x] Fuzzing, Kani proofs, TLA+ models, and Miri in CI
-- [ ] Prove the reference interpreter matches Sail, instruction by instruction
+- [x] Prove the reference interpreter matches Sail, instruction by instruction, for the integer instructions
+- [ ] Extend those proofs to F, D, CSRs, and LR/SC
 - [x] Contracts for every system call, checked against real Linux
 - [ ] Validate JIT output against the reference semantics
 - [ ] Independent security audit, then a stable 1.0

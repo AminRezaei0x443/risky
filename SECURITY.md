@@ -193,6 +193,7 @@ states what it covers.
 | Grants stay within policy, and every effect follows an allowing decision | TLA+ `PermissionTrail` | 3 operations, 3 calls |
 | Budgets never exceed the limit; cancellation stops dispatch and eventually the run | TLA+ `ExecutionBudget` | Limit 5, slices of at most 2 |
 | Futex mutual exclusion; no starvation under round-robin scheduling | TLA+ `FutexMutex`, `FutexMutexRR` | 2 to 3 threads |
+| One reference-interpreter step agrees with the Sail RISC-V model's `execute`: for each input exactly one Sail path holds, and Risky's registers, next PC, memory accesses, and trap match it | Kani, 277 harnesses in `risky-sail-equiv` generated from Isla traces of the model | RV64I, M, the AMOs, and integer C, each with three register patterns; all immediates, register values, instruction addresses, and memory contents, except that the 33 proofs of `MULH*`, division, and remainder bound the arithmetic operands to 8-bit and boundary values. Accesses are to RAM, with no PMP or address translation. Trusts Isla, the generator, and one rewrite of the model. See [`tools/sail-equiv/README.md`](tools/sail-equiv/README.md) |
 
 The TLA+ models describe the protocols in the code but are not mechanically
 linked to it. See [`tools/tla/README.md`](tools/tla/README.md).
@@ -216,11 +217,10 @@ linked to it. See [`tools/tla/README.md`](tools/tla/README.md).
 
 Assurance work proceeds one boundary at a time:
 
-1. **ISA milestone.** A single-hart interpreter with syscalls disabled,
-   contiguous memory, and the profile in
-   [`docs/isa-profile.md`](docs/isa-profile.md): prove that one reference
-   step matches the Sail step for each supported instruction and preserves
-   the memory invariant.
+1. **ISA milestone.** One reference step is proved to match the Sail step
+   for the integer instructions (see
+   [`tools/sail-equiv/README.md`](tools/sail-equiv/README.md)). Next: F and
+   D, CSRs, and `LR`/`SC`, and that a step preserves the memory invariant.
 2. **Syscalls and permissions.** Extend the Linux comparison to error paths
    that need more setup (`MAP_FIXED`, file mappings, terminals), and replay
    the `PermissionTrail` and `ExecutionBudget` models against the code as
@@ -241,6 +241,8 @@ bash scripts/check-tla.sh                       # TLA+ models
 bash scripts/tla-traces.sh --check && cargo test -p risky-runtime --features linux --test tla_traces
 bash scripts/linux-diff.sh                      # system calls against RV64 Linux under QEMU
 cargo kani -p risky-memory                      # also risky-elf, risky-runtime, risky-experiments
+bash scripts/sail-equiv.sh --check && bash scripts/sail-equiv.sh --kani -j 6   # interpreter against Sail
+cargo test -p risky-sail-equiv --release        # the same checks on random inputs
 cargo +nightly miri test -p risky-memory --lib  # also risky-core, risky-elf
 bash scripts/build-riscv-tests.sh && cargo test -p risky-runtime --features linux,jit --test upstream_riscv_tests --test differential
 bash scripts/build-arch-tests.sh && RISKY_REQUIRE_ARCH_TEST=1 cargo test -p risky-runtime --features jit --test arch_test
@@ -249,8 +251,8 @@ bash scripts/seed-fuzz.sh && cargo +nightly fuzz run <target> -- -max_total_time
 ```
 
 The CI workflow runs the conformance, arch-test, Sail, and differential
-checks, and the `Assurance` workflow runs TLC, Kani, Miri, and a two-minute
-fuzz run per target.
+checks, and the `Assurance` workflow runs TLC, Kani (including the Sail
+proofs), Miri, and a two-minute fuzz run per target.
 
 ### Recorded results
 
@@ -264,6 +266,7 @@ mode on 2026-11-30; CI repeats them on native arm runners.
 | --- | --- | --- |
 | Workspace tests with CI features (`--features risky-runtime/linux,risky-runtime/jit`) | rustc 1.98.1 | 513 passed, 0 failed, 1 ignored |
 | Kani harnesses † | Kani 0.68.0, CBMC 6.11.0 | 8 of 8 verified (`risky-memory` 1, `risky-elf` 1, `risky-runtime` 3, `risky-experiments` 3) |
+| Interpreter against Sail (`scripts/sail-equiv.sh --kani`) | Kani 0.68.0, CBMC 6.11.0, Isla `e9b5d94`, Z3 4.12.6 | 277 of 277 verified in 104 minutes on 6 cores; `generated.rs` regenerates identically from the pinned model |
 | Exhaustive page-permission test † | rustc 1.98.1 | Pass |
 | TLA+ models † | TLA+ tools v1.8.0, OpenJDK 21 | All 10 configurations give their expected result |
 | Miri | nightly-2026-08-21 | `risky-memory` 22, `risky-core` 31, and `risky-elf` 8 unit tests pass; no undefined behavior reported |

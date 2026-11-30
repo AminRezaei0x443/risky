@@ -750,6 +750,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "risky-sail-equiv"
+version = "0.9.1"
+dependencies = [
+ "risky-core",
+]
+
+[[package]]
 name = "risky-syscall"
 version = "0.9.1"
 dependencies = [
