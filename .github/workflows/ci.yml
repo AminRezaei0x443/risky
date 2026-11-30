@@ -54,6 +54,11 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('Cargo.lock') }}
+      - name: Build the musl fixture
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --quiet ziglang==0.14.1
+          ZIG="$RUNNER_TEMP/zig/bin/python -m ziglang" bash elfs/musl_hello/build.sh
       - name: Workspace and supported runtime tests
         run: >
           cargo test --locked --workspace
@@ -122,6 +127,11 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: sudo apt-get update && sudo apt-get install -y gcc-riscv64-linux-gnu
       - run: bash scripts/build-riscv-tests.sh
+      - name: Build the musl fixture
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --quiet ziglang==0.14.1
+          ZIG="$RUNNER_TEMP/zig/bin/python -m ziglang" bash elfs/musl_hello/build.sh
       - run: cargo test --locked -p risky-runtime --features linux,jit --test upstream_riscv_tests -- --nocapture
       - name: Engines agree on outcome, registers, and memory
         run: cargo test --locked -p risky-runtime --features linux,jit --test differential -- --nocapture --test-threads=1

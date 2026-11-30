@@ -5,7 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Signed capsule container + versioned capability grammar."
+description = "Signed tool packages, capability manifests, and host policy for Risky."
+homepage.workspace = true
+keywords = ["riscv", "sandbox", "capabilities", "signing", "mcp"]
+categories = ["emulators", "cryptography"]
 
 [lints]
 workspace = true

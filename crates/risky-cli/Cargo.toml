@@ -5,7 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "CLI runner for risky."
+description = "Command-line runner for RISC-V Linux programs on the Risky runtime."
+homepage.workspace = true
+keywords = ["riscv", "emulator", "sandbox", "cli"]
+categories = ["command-line-utilities", "emulators"]
 
 [[bin]]
 name = "risky"

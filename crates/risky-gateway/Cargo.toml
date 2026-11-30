@@ -5,7 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "MCP gateway: run a signed capsule per tool call."
+description = "MCP gateway that runs signed Risky capsules as sandboxed tools."
+homepage.workspace = true
+keywords = ["mcp", "sandbox", "riscv", "agents", "tools"]
+categories = ["emulators", "development-tools"]
 
 [lints]
 workspace = true

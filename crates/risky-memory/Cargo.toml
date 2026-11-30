@@ -5,7 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Guest memory backends: contiguous ContigArena and copy-on-write SparsePages."
+description = "Bounds- and permission-checked guest memory for Risky, with contiguous and copy-on-write backends."
+homepage.workspace = true
+keywords = ["riscv", "emulator", "sandbox", "memory", "copy-on-write"]
+categories = ["emulators", "memory-management"]
 
 [lints]
 workspace = true

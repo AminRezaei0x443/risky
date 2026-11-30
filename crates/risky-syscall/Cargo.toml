@@ -5,7 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "SyscallHandler trait and Linux-like userspace syscall ABI."
+description = "Linux system call adapter and confined host directory mounts for Risky guests."
+homepage.workspace = true
+keywords = ["riscv", "syscall", "sandbox", "linux", "vfs"]
+categories = ["emulators", "os"]
 
 [lints]
 workspace = true

@@ -5,7 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Baseline single-pass JIT for risky. AArch64 host first."
+description = "Baseline JIT compiler for Risky RISC-V guests on x86-64 and AArch64."
+homepage.workspace = true
+keywords = ["riscv", "jit", "emulator", "aarch64", "x86-64"]
+categories = ["emulators", "compilers"]
 
 [lints]
 workspace = true

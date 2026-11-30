@@ -5,7 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "ELF64 RISC-V loader with stack and auxv setup."
+description = "RISC-V ELF64 parser and loader with Linux process setup, for the Risky runtime."
+homepage.workspace = true
+keywords = ["riscv", "elf", "loader", "emulator"]
+categories = ["emulators", "parser-implementations"]
 
 [lints]
 workspace = true

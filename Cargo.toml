@@ -26,6 +26,7 @@ edition = "2024"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/AminRezaei0x443/risky"
+homepage = "https://github.com/AminRezaei0x443/risky"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
