@@ -194,6 +194,25 @@ struct RiskyImage {
     bytes: Vec<u8>,
 }
 
+/// `(vaddr, offset, filesz)` of every executable `PT_LOAD` segment with file
+/// contents, in program-header order; empty if the ELF cannot be parsed.
+#[cfg(feature = "image-cache")]
+fn elf_exec_segments(bytes: &[u8]) -> Vec<(u64, u64, u64)> {
+    const PT_LOAD: u32 = 1;
+    const PF_X: u32 = 1;
+    let Ok(elf) = Elf64::parse(bytes) else {
+        return Vec::new();
+    };
+    let Ok(phdrs) = elf.program_headers() else {
+        return Vec::new();
+    };
+    phdrs
+        .iter()
+        .filter(|ph| ph.p_type == PT_LOAD && (ph.p_flags & PF_X) != 0 && ph.p_filesz != 0)
+        .map(|ph| (ph.p_vaddr, ph.p_offset, ph.p_filesz))
+        .collect()
+}
+
 fn executable_bytes(bytes: &[u8], vaddr: u64, offset: u64, size: u64) -> Option<&[u8]> {
     vaddr.checked_add(size)?;
     let start = usize::try_from(offset).ok()?;
@@ -290,20 +309,8 @@ impl Module {
     #[must_use]
     #[cfg(feature = "image-cache")]
     pub fn to_risky(&self) -> Vec<u8> {
-        // Re-parse the ELF (this is the offline compile step) to record the
-        // executable segment ranges for fast re-predecode on load.
-        let mut exec_segments = Vec::new();
-        if let Ok(elf) = Elf64::parse(&self.bytes) {
-            if let Ok(phdrs) = elf.program_headers() {
-                const PT_LOAD: u32 = 1;
-                const PF_X: u32 = 1;
-                for ph in phdrs {
-                    if ph.p_type == PT_LOAD && (ph.p_flags & PF_X) != 0 && ph.p_filesz != 0 {
-                        exec_segments.push((ph.p_vaddr, ph.p_offset, ph.p_filesz));
-                    }
-                }
-            }
-        }
+        // Record the executable segment ranges for fast re-predecode on load.
+        let exec_segments = elf_exec_segments(&self.bytes);
         let img = RiskyImage {
             entry: self.entry,
             page_size: self.page_size,
@@ -320,14 +327,18 @@ impl Module {
     /// [`Module::to_risky`]. `cfg` is applied as in [`Module::from_elf`]; its
     /// `page_size` replaces the stored one.
     ///
-    /// The entry point, symbol table, and segment ranges are taken from the
-    /// image as-is and are not cross-checked against the embedded ELF. Only
-    /// load images produced by a trusted [`Module::to_risky`].
+    /// The executable segment ranges must be exactly the embedded ELF's
+    /// executable `PT_LOAD` segments, so the decoded code is the code the
+    /// loader maps; only the program headers are parsed for this. The entry
+    /// point and symbol table are taken from the image as-is: they decide
+    /// where the guest starts and what [`Module::symbol`] returns, so load
+    /// images only from a trusted [`Module::to_risky`].
     ///
     /// # Errors
     ///
     /// - [`ModuleError::RiskyFormat`] for a wrong magic or version, a payload
-    ///   that fails to deserialize, or a segment range outside the ELF bytes.
+    ///   that fails to deserialize, segment ranges that differ from the
+    ///   ELF's, or a segment range outside the ELF bytes.
     /// - `ModuleError::Aot` as for [`Module::from_elf`].
     #[cfg(feature = "image-cache")]
     pub fn from_risky(data: &[u8], cfg: &ModuleConfig) -> Result<Self, ModuleError> {
@@ -335,6 +346,9 @@ impl Module {
             .strip_prefix(RISKY_MAGIC)
             .ok_or(ModuleError::RiskyFormat)?;
         let img: RiskyImage = postcard::from_bytes(body).map_err(|_| ModuleError::RiskyFormat)?;
+        if img.exec_segments != elf_exec_segments(&img.bytes) {
+            return Err(ModuleError::RiskyFormat);
+        }
         // Re-predecode the executable segments (fast native decode; cheaper
         // than deserializing the ~16x-larger slot table), skipping the ELF
         // parse entirely.

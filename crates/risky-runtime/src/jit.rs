@@ -720,7 +720,10 @@ fn decode_cache_file(bytes: &[u8], module_hash: &[u8; 32]) -> Option<Vec<CachedB
         return None;
     }
     let count = cur.u32()? as usize;
-    let mut blocks = Vec::with_capacity(count);
+    // The counts come from the file: never reserve more entries than the
+    // remaining bytes could hold (each block header is 36 bytes, each link
+    // site 16), so a corrupt count cannot force a huge allocation.
+    let mut blocks = Vec::with_capacity(count.min(cur.remaining() / 36));
     for _ in 0..count {
         let start_pc = cur.u64()?;
         let end_pc = cur.u64()?;
@@ -737,7 +740,7 @@ fn decode_cache_file(bytes: &[u8], module_hash: &[u8; 32]) -> Option<Vec<CachedB
         }
         let link_count = cur.u32()? as usize;
         let code_bytes: Arc<[u8]> = cur.take(code_len)?.to_vec().into();
-        let mut link_sites = Vec::with_capacity(link_count);
+        let mut link_sites = Vec::with_capacity(link_count.min(cur.remaining() / 16));
         for _ in 0..link_count {
             let pool_offset = usize::try_from(cur.u64()?).ok()?;
             let target_pc = cur.u64()?;
@@ -806,6 +809,10 @@ impl<'a> Cursor<'a> {
 
     fn is_empty(&self) -> bool {
         self.pos == self.bytes.len()
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.pos
     }
 }
 
@@ -935,5 +942,37 @@ mod tests {
         let mut old = encode_cache_file(&hash, &[block()]);
         old[CACHE_MAGIC.len()..CACHE_MAGIC.len() + 4].copy_from_slice(&2u32.to_le_bytes());
         assert!(decode_cache_file(&old, &hash).is_none());
+    }
+}
+
+/// Entry points for the fuzz targets in `fuzz/`. Not part of the public API.
+#[doc(hidden)]
+pub mod fuzzing {
+    /// Decode `bytes` as a JIT cache file for `module_hash`. If it decodes,
+    /// re-encode the blocks and return the encoding, which must equal
+    /// `bytes`; return `None` if the file is rejected.
+    #[must_use]
+    pub fn cache_round_trip(bytes: &[u8], module_hash: &[u8; 32]) -> Option<Vec<u8>> {
+        let blocks = super::decode_cache_file(bytes, module_hash)?;
+        Some(super::encode_cache_file(module_hash, &blocks))
+    }
+
+    /// A valid cache file for `module_hash` holding one block per entry of
+    /// `blocks`, given as `(start_pc, code, link pool offsets)`. Used to seed
+    /// the fuzz corpus.
+    #[must_use]
+    pub fn cache_file(module_hash: &[u8; 32], blocks: &[(u64, Vec<u8>, Vec<usize>)]) -> Vec<u8> {
+        let blocks: Vec<_> = blocks
+            .iter()
+            .map(|(pc, code, links)| super::CachedBlock {
+                start_pc: *pc,
+                end_pc: pc + 4,
+                instr_count: 1,
+                code_bytes: code.clone().into(),
+                link_sites: links.iter().map(|&pool_offset| super::LinkSite { pool_offset, target_pc: pc + 8 }).collect(),
+                linked_entry_offset: (!code.is_empty()).then_some(0),
+            })
+            .collect();
+        super::encode_cache_file(module_hash, &blocks)
     }
 }

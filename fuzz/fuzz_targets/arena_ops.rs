@@ -1,8 +1,8 @@
 #![no_main]
 //! Fuzz `ContigArena` against an executable model.
 //!
-//! The input is a sequence of 12-byte operations (map, protect, read, write)
-//! on a 64-byte arena, with addresses that can fall up to 8 bytes outside
+//! The input is a sequence of 12-byte operations (map, exact-region
+//! protect, range protect, zero, read, write) on a 64-byte arena, with addresses that can fall up to 8 bytes outside
 //! the window. After every operation the target checks that the arena and
 //! the model agree on whether the operation succeeded, on the value of every
 //! read, and on every byte of the window. This covers the confinement
@@ -46,6 +46,66 @@ impl Model {
             }
             None => false,
         }
+    }
+
+    /// `protect_range`: every byte of a non-empty range must be mapped; then
+    /// the table becomes the maximal runs of mapped bytes with equal
+    /// permissions, which is what the arena's split-and-merge produces.
+    fn protect_range(&mut self, addr: u64, len: u64, perm: u8) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let Some(end) = addr.checked_add(len) else {
+            return false;
+        };
+        let mut perms = self.byte_perms();
+        if !(addr..end).all(|a| a >= BASE && a < BASE + SIZE as u64 && perms[(a - BASE) as usize].is_some()) {
+            return false;
+        }
+        for a in addr..end {
+            perms[(a - BASE) as usize] = Some(perm);
+        }
+        self.regions.clear();
+        let mut i = 0;
+        while i < SIZE {
+            let Some(p) = perms[i] else {
+                i += 1;
+                continue;
+            };
+            let start = i;
+            while i < SIZE && perms[i] == Some(p) {
+                i += 1;
+            }
+            self.regions.push((BASE + start as u64, BASE + i as u64, p));
+        }
+        true
+    }
+
+    /// `zero_range`: every byte of a non-empty range must be mapped,
+    /// whatever its permissions.
+    fn zero_range(&mut self, addr: u64, len: u64) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let Some(end) = addr.checked_add(len) else {
+            return false;
+        };
+        let perms = self.byte_perms();
+        if !(addr..end).all(|a| a >= BASE && a < BASE + SIZE as u64 && perms[(a - BASE) as usize].is_some()) {
+            return false;
+        }
+        self.bytes[(addr - BASE) as usize..(end - BASE) as usize].fill(0);
+        true
+    }
+
+    fn byte_perms(&self) -> [Option<u8>; SIZE] {
+        let mut out = [None; SIZE];
+        for &(s, e, p) in &self.regions {
+            for a in s..e {
+                out[(a - BASE) as usize] = Some(p);
+            }
+        }
+        out
     }
 
     /// Byte offset of an allowed access, following the documented rules:
@@ -94,7 +154,7 @@ fuzz_target!(|data: &[u8]| {
         let len = u64::from(op[2] % 40);
         let perm = op[3] & 7;
         let value = u64::from_le_bytes(op[4..12].try_into().unwrap());
-        match op[0] % 4 {
+        match op[0] % 6 {
             0 => {
                 let ok = arena.map(addr, len as usize, Perm(perm)).is_ok();
                 assert_eq!(
@@ -110,6 +170,14 @@ fuzz_target!(|data: &[u8]| {
                     model.protect(addr, len, perm),
                     "protect {addr:#x}+{len}"
                 );
+            }
+            4 => {
+                let ok = arena.protect_range(addr, len, Perm(perm)).is_ok();
+                assert_eq!(ok, model.protect_range(addr, len, perm), "protect_range {addr:#x}+{len} perm {perm}");
+            }
+            5 => {
+                let ok = arena.zero_range(addr, len).is_ok();
+                assert_eq!(ok, model.zero_range(addr, len), "zero_range {addr:#x}+{len}");
             }
             2 => {
                 let ok = write(&mut arena, addr, width, value);
