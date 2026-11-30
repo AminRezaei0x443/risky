@@ -48,27 +48,48 @@ jobs:
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Publish workspace crates in dependency order
+        timeout-minutes: 120
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
         run: |
-          # Cargo orders the crates by their dependency graph. Versions already
-          # on crates.io are excluded, so a rerun after a partial failure
-          # publishes only the remaining crates.
-          exclude=()
-          pending=0
-          for crate in $(cargo metadata --locked --no-deps --format-version 1 \
-              | jq -r '.packages[] | select(.publish != []) | .name'); do
-            status=$(curl -s -o /dev/null -w '%{http_code}' -A 'risky-release-workflow' \
-              "https://crates.io/api/v1/crates/$crate/$VERSION")
-            if [ "$status" = 200 ]; then
-              echo "$crate $VERSION is already published"
-              exclude+=(--exclude "$crate")
-            else
-              pending=$((pending + 1))
+          # Cargo orders the crates by their dependency graph. Each attempt
+          # excludes versions already on crates.io, so it publishes only the
+          # remaining crates. crates.io limits how quickly new crate names can
+          # be published (HTTP 429); on that error, wait until the time it
+          # gives and try again.
+          set -o pipefail
+          for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            exclude=()
+            pending=0
+            for crate in $(cargo metadata --locked --no-deps --format-version 1 \
+                | jq -r '.packages[] | select(.publish != []) | .name'); do
+              status=$(curl -s -o /dev/null -w '%{http_code}' -A 'risky-release-workflow' \
+                "https://crates.io/api/v1/crates/$crate/$VERSION")
+              if [ "$status" = 200 ]; then
+                exclude+=(--exclude "$crate")
+              else
+                pending=$((pending + 1))
+              fi
+            done
+            if [ "$pending" -eq 0 ]; then
+              echo "Every crate is published at $VERSION"
+              exit 0
             fi
+            echo "Attempt $attempt: publishing $pending crates"
+            if cargo publish --workspace --locked "${exclude[@]}" 2>&1 | tee publish.log; then
+              exit 0
+            fi
+            if ! grep -q '429 Too Many Requests' publish.log; then
+              exit 1
+            fi
+            retry=$(grep -oP 'try again after \K[^.]+?GMT' publish.log | head -1)
+            wait=600
+            if [ -n "$retry" ]; then
+              wait=$(( $(date -d "$retry" +%s) - $(date +%s) + 10 ))
+            fi
+            [ "$wait" -gt 0 ] || wait=10
+            echo "::notice::crates.io rate limit; waiting ${wait}s (until ${retry:-10 minutes from now})"
+            sleep "$wait"
           done
-          if [ "$pending" -eq 0 ]; then
-            echo "Every crate is already published at $VERSION"
-            exit 0
-          fi
-          cargo publish --workspace --locked "${exclude[@]}"
+          echo "::error::crates were still pending after every attempt"
+          exit 1
