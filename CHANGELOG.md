@@ -23,12 +23,33 @@
   are ignored and their blocks recompiled; they would otherwise round every
   operation to nearest even.
 
+### Hardening
+
+- `mmap` applies its `prot`, and memory it hands out again reads as zero.
+  `munmap` makes the unmapped range inaccessible, `mprotect` changes
+  permissions anywhere in guest memory, and `madvise(MADV_DONTNEED)` zeroes.
+  Code the JIT compiled before such a change observes it.
+- `getrandom` and `AT_RANDOM` take their bytes from `LinuxLike::entropy`:
+  `Zeros` (the default, reproducible), `OsEntropy`, or `Seeded`.
+- The loader checks that argv, envp, and auxv fit in the stack and returns
+  `LoadError::StackTooSmall` instead of writing below it.
+- `HostDirFs` resolves every path with `openat2(RESOLVE_BENEATH)` on Linux
+  5.6 and later, closing the check-then-use race with other host processes.
+  In that mode absolute symbolic links are refused. It also limits open files
+  per mount (`max_open_files`, default 256).
+
 ### Breaking API changes
 
 - `risky_core::Instr`: the 36 floating-point variants that round have a new
   `rm` field, and `Instr::rounding_mode` returns it.
 - `risky_jit::helpers`: `FOP_RM_SHIFT` and `fop_rm` carry the rounding mode in
   the `op_id` of `jit_fp_step`.
+- `SyscallHandler::host_alloc` and `host_free` take the guest memory, and
+  `SyscallHandler::at_random` is new.
+- `GuestMemory` has two new provided methods, `protect_range` and
+  `zero_range`.
+- `LoadOptions::at_random` is new, and `LoadError::StackTooSmall` is a new
+  variant.
 
 ### Fixed
 

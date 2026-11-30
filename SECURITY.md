@@ -100,12 +100,21 @@ not service them, and a custom handler that does must confine them itself.
 with `.writable(true)`. A guest path cannot name anything outside that
 directory: `..` cannot climb above it, a symlink is followed only if its target
 is inside it, a file is created only when no entry of that name exists, and
-unlinking removes the entry itself, never a symlink's target.
+unlinking removes the entry itself, never a symlink's target. A guest can hold
+at most 256 open files per mount by default (`max_open_files`).
 
-These checks run in the host process just before each operation, so they are
-not atomic with it. If another process renames or replaces a directory inside
-the mount between the check and the operation, the guest can reach a file
-outside the mount. Mount only directories that nothing untrusted can modify
+On Linux 5.6 and later the kernel enforces this: every lookup is
+`openat2(2)` relative to a descriptor for the mount root with
+`RESOLVE_BENEATH`, and files are then used through descriptors, so no
+concurrent change to the tree can lead a lookup outside the mount. Only
+relative symlinks are followed in this mode; absolute ones are refused.
+
+Elsewhere, or where a seccomp filter blocks `openat2`, `HostDirFs` falls back
+to checking each path in the host process just before the operation. Those
+checks are not atomic with it: if another process renames or replaces a
+directory inside the mount between the check and the operation, the guest can
+reach a file outside the mount. `HostDirFs::kernel_confined` says which mode is
+in use; without it, mount only directories that nothing untrusted can modify
 while the guest runs.
 
 ### Signed capsules and the gateway
@@ -146,14 +155,16 @@ threat model includes them.
   fault. Writes to read-only CSRs are ignored instead of trapping. Traps are
   reported to the host, never to a guest handler. See
   [`docs/isa-profile.md`](docs/isa-profile.md).
-- **Not bounded per guest:** host file descriptors opened through `HostDirFs`.
-- **`AT_RANDOM` and `getrandom`:** deterministic, so stack canaries are
-  predictable inside the guest.
-- **Memory reuse:** recycled `mmap` memory is not zeroed, and `mprotect` has no
-  effect.
-- **Initial stack:** its size is not checked against argv and envp.
-- **`HostDirFs` race:** the check-then-use race described above. Closing it
-  needs `openat2` with `RESOLVE_BENEATH` or an equivalent primitive.
+- **Randomness is zeros by default:** `getrandom` and `AT_RANDOM` come from
+  `LinuxLike::entropy`, which is `Zeros` unless the embedder installs
+  `OsEntropy` or `Seeded`, so by default stack canaries and hash seeds inside
+  the guest are predictable. This keeps runs reproducible; it does not affect
+  the host.
+- **Memory layout:** `mmap` and `munmap` enforce permissions only within the
+  mmap region, and address space is reclaimed only in LIFO order. Parts of
+  the brk heap and mmap region that have not been handed out are readable and
+  writable from the start. `MAP_FIXED` and file mappings are not supported.
+- **`HostDirFs` without `openat2`:** the check-then-use race described above.
 
 Not yet verified:
 
@@ -217,10 +228,9 @@ Assurance work proceeds one boundary at a time:
    the code lifecycle (publish, link, invalidate, free) in TLA+.
 4. **Fuzzing.** Add targets for syscall arguments, host directory paths,
    `SparsePages`, and image decoding, and run all targets continuously.
-5. **Hardening.** Bound host descriptors per guest, give `AT_RANDOM` and
-   `getrandom` a configurable random source, zero recycled `mmap` memory and
-   honor `mprotect`, check the initial stack size, and resolve host paths with
-   `openat2` and `RESOLVE_BENEATH` where available.
+5. **Hardening.** Bound memory and file use per guest beyond file
+   descriptors (disk usage, staged buffers), and give `HostDirFs` a
+   confinement primitive on hosts without `openat2`.
 
 ## Running the checks
 
