@@ -59,6 +59,46 @@ pub enum TerminatorSpec {
 /// Lowering state: tracks the current SSA value of each guest x-reg
 /// and which regs have been written so we don't pessimistically flush
 /// untouched regs at block exit.
+/// The [`TerminatorSpec`] of a block whose last instruction is `instr`, at
+/// `pc` and `length` bytes long: a conditional branch, `jal`, fused
+/// `auipc`+`jalr`, or `jalr`. `None` for any other instruction, which the IR
+/// path does not accept as a terminator.
+#[must_use]
+pub fn terminator_spec(instr: Instr, pc: u64, length: u64) -> Option<TerminatorSpec> {
+    let branch = |cond, rs1, rs2, imm: i64| TerminatorSpec::Branch {
+        cond,
+        rs1,
+        rs2,
+        taken_pc: pc.wrapping_add(imm as u64),
+        fall_pc: pc.wrapping_add(length),
+    };
+    Some(match instr {
+        Instr::Beq { rs1, rs2, imm } => branch(Cond::EQ, rs1, rs2, imm),
+        Instr::Bne { rs1, rs2, imm } => branch(Cond::NE, rs1, rs2, imm),
+        Instr::Blt { rs1, rs2, imm } => branch(Cond::LT, rs1, rs2, imm),
+        Instr::Bge { rs1, rs2, imm } => branch(Cond::GE, rs1, rs2, imm),
+        Instr::Bltu { rs1, rs2, imm } => branch(Cond::LO, rs1, rs2, imm),
+        Instr::Bgeu { rs1, rs2, imm } => branch(Cond::HS, rs1, rs2, imm),
+        Instr::Jal { rd, imm } => TerminatorSpec::Jump {
+            target_pc: pc.wrapping_add(imm as u64),
+            link_reg: rd,
+            link_pc: pc.wrapping_add(length),
+        },
+        Instr::FusedAuipcJalr { rd, imm } => TerminatorSpec::Jump {
+            target_pc: pc.wrapping_add(imm as u64) & !1,
+            link_reg: rd,
+            link_pc: pc.wrapping_add(length),
+        },
+        Instr::Jalr { rd, rs1, imm } => TerminatorSpec::Indirect {
+            rs1,
+            imm,
+            link_reg: rd,
+            link_pc: pc.wrapping_add(length),
+        },
+        _ => return None,
+    })
+}
+
 struct Lowering {
     current: [Option<ValueId>; 32],
     written: [bool; 32],

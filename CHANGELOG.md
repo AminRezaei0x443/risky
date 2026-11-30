@@ -90,6 +90,28 @@
   [tools/sail-equiv/README.md](tools/sail-equiv/README.md) for the scope and
   assumptions. The new `risky-sail-equiv` crate is not published.
 
+### JIT
+
+- Fixed: a runtime could jump into native code compiled for another module.
+  `Cpu64::ibc` caches native entry points for indirect jumps, and snapshots,
+  `instantiate_from`, `reset`, `instantiate_sparse_from`, and `cpu_mut`
+  copied it with the rest of the CPU state. A snapshot restored into a
+  runtime of a different module, or of the same program loaded again after
+  the original module was dropped, ran the old module's code or jumped into
+  freed memory. `run_jit` now clears both caches when it starts
+  (`Cpu64::clear_ibc`). The new `CodeLifecycle` TLA+ model finds the
+  problem without the fix and checks publication, linking, dispatch, and
+  freeing with it.
+- The IR path is validated block by block with Z3 (the new, unpublished
+  `risky-jit-validate` crate). For every block, the IR after lowering, after
+  CSE, and after DCE has the guest block's effect on registers, memory, next
+  PC, and memory accesses. On every path, the x86-64 code the IR backend
+  emits has the IR block's effect, including the link budget. Blocks come
+  from random generation and from every block start in the committed guest
+  ELFs. See [tools/jit-validation/README.md](tools/jit-validation/README.md).
+- `risky_jit::lower::terminator_spec` is the block-terminator mapping both
+  backends use, now shared.
+
 ### Breaking API changes
 
 - `risky_core::Instr`: the 36 floating-point variants that round have a new

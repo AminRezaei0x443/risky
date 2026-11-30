@@ -193,6 +193,8 @@ states what it covers.
 | Grants stay within policy, and every effect follows an allowing decision | TLA+ `PermissionTrail` | 3 operations, 3 calls |
 | Budgets never exceed the limit; cancellation stops dispatch and eventually the run | TLA+ `ExecutionBudget` | Limit 5, slices of at most 2 |
 | Futex mutual exclusion; no starvation under round-robin scheduling | TLA+ `FutexMutex`, `FutexMutexRR` | 2 to 3 threads |
+| Native code runs only installed, mapped blocks of the runtime's own module, including after CPU state is copied between runtimes; links point at installed successors | TLA+ `CodeLifecycle` (and `CodeLifecycle_stale_ibc`, which finds the bug fixed in 0.10) | 2 modules, 2 runtimes racing to compile, 2 blocks |
+| The JIT's IR for a block (after lowering, CSE, and DCE) has the guest block's effect on registers, memory, next PC, and memory accesses, for all inputs; the x86-64 code the IR backend emits has the IR block's effect on every path, including the link budget | Translation validation with Z3 (`risky-jit-validate`): one proof per block | Random blocks and every block start in the committed guest ELFs; executions without memory faults. See [`tools/jit-validation/README.md`](tools/jit-validation/README.md) |
 | One reference-interpreter step agrees with the Sail RISC-V model's `execute`: for each input exactly one Sail path holds, and Risky's registers, next PC, memory accesses, and trap match it | Kani, 278 harnesses in `risky-sail-equiv` generated from Isla traces of the model | RV64I, M, the AMOs, and integer C, each with three register patterns; all immediates, register values, instruction addresses, and memory contents, except that the 33 proofs of `MULH*`, division, and remainder bound the arithmetic operands to 8-bit and boundary values. Accesses are to RAM, with no PMP or address translation. Trusts Isla, the generator, and one rewrite of the model. See [`tools/sail-equiv/README.md`](tools/sail-equiv/README.md) |
 
 The TLA+ models describe the protocols in the code but are not mechanically
@@ -225,9 +227,12 @@ Assurance work proceeds one boundary at a time:
    that need more setup (`MAP_FIXED`, file mappings, terminals), and replay
    the `PermissionTrail` and `ExecutionBudget` models against the code as
    `DescriptorLifecycle` is.
-3. **JIT.** Validate compiled blocks against the reference semantics with an
-   SMT solver, starting with integer and checked memory operations, and model
-   the code lifecycle (publish, link, invalidate, free) in TLA+.
+3. **JIT.** The IR path (lowering, CSE, DCE) and the x86-64 IR backend's
+   machine code are validated block by block with Z3, and the code lifecycle
+   is modeled in TLA+ (see
+   [`tools/jit-validation/README.md`](tools/jit-validation/README.md)).
+   Next: the AArch64 backend's machine code, the direct emitters, and fault
+   paths.
 4. **Fuzzing.** Fuzz the snapshot, AOT image, and capsule-gateway inputs,
    and track corpus coverage of each target over time.
 5. **Hardening.** Bound memory and file use per guest beyond file
@@ -242,6 +247,7 @@ bash scripts/tla-traces.sh --check && cargo test -p risky-runtime --features lin
 bash scripts/linux-diff.sh                      # system calls against RV64 Linux under QEMU
 cargo kani -p risky-memory                      # also risky-elf, risky-runtime, risky-experiments
 bash scripts/sail-equiv.sh --check && bash scripts/sail-equiv.sh --kani -j 6   # interpreter against Sail
+bash scripts/jit-validate.sh                    # JIT IR path and x86-64 backend, block by block, with Z3
 cargo test -p risky-sail-equiv --release        # the same checks on random inputs
 cargo +nightly miri test -p risky-memory --lib  # also risky-core, risky-elf
 bash scripts/build-riscv-tests.sh && cargo test -p risky-runtime --features linux,jit --test upstream_riscv_tests --test differential
@@ -266,9 +272,10 @@ mode on 2026-11-30; CI repeats them on native arm runners.
 | --- | --- | --- |
 | Workspace tests with CI features (`--features risky-runtime/linux,risky-runtime/jit`) | rustc 1.98.1 | 513 passed, 0 failed, 1 ignored |
 | Kani harnesses † | Kani 0.68.0, CBMC 6.11.0 | 8 of 8 verified (`risky-memory` 1, `risky-elf` 1, `risky-runtime` 3, `risky-experiments` 3) |
+| JIT validation (`scripts/jit-validate.sh`) | Z3 4.12.6 | Every block equivalent: 40,000 random blocks, and all 96,086 lowered blocks of the committed guest ELFs; 317,340 x86-64 paths |
 | Interpreter against Sail (`scripts/sail-equiv.sh --kani`) | Kani 0.68.0, CBMC 6.11.0, Isla `e9b5d94`, Z3 4.12.6 | 278 of 278 verified, one to seven minutes each, under 7 GB of memory each; `generated.rs` regenerates identically from the pinned model |
 | Exhaustive page-permission test † | rustc 1.98.1 | Pass |
-| TLA+ models † | TLA+ tools v1.8.0, OpenJDK 21 | All 10 configurations give their expected result |
+| TLA+ models | TLA+ tools v1.8.0, OpenJDK 21 | All 12 configurations give their expected result |
 | Miri | nightly-2026-08-21 | `risky-memory` 22, `risky-core` 31, and `risky-elf` 8 unit tests pass; no undefined behavior reported |
 | riscv-tests | `riscv64-linux-gnu-gcc` | 109 of 109 on each engine, `ma_data` skipped |
 | Differential runner | rustc 1.98.1 | 8 of 8 suites agree |

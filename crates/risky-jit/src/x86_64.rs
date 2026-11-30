@@ -1510,67 +1510,7 @@ fn try_compile_via_ir(
     backend: BackendKind,
 ) -> Option<CompiledBlock> {
     let (term_instr, term_pc, term_length) = *ops.last()?;
-    let term_spec = match term_instr {
-        Instr::Beq { rs1, rs2, imm } => lower::TerminatorSpec::Branch {
-            cond: ir::Cond::EQ,
-            rs1,
-            rs2,
-            taken_pc: term_pc.wrapping_add(imm as u64),
-            fall_pc: term_pc.wrapping_add(term_length),
-        },
-        Instr::Bne { rs1, rs2, imm } => lower::TerminatorSpec::Branch {
-            cond: ir::Cond::NE,
-            rs1,
-            rs2,
-            taken_pc: term_pc.wrapping_add(imm as u64),
-            fall_pc: term_pc.wrapping_add(term_length),
-        },
-        Instr::Blt { rs1, rs2, imm } => lower::TerminatorSpec::Branch {
-            cond: ir::Cond::LT,
-            rs1,
-            rs2,
-            taken_pc: term_pc.wrapping_add(imm as u64),
-            fall_pc: term_pc.wrapping_add(term_length),
-        },
-        Instr::Bge { rs1, rs2, imm } => lower::TerminatorSpec::Branch {
-            cond: ir::Cond::GE,
-            rs1,
-            rs2,
-            taken_pc: term_pc.wrapping_add(imm as u64),
-            fall_pc: term_pc.wrapping_add(term_length),
-        },
-        Instr::Bltu { rs1, rs2, imm } => lower::TerminatorSpec::Branch {
-            cond: ir::Cond::LO,
-            rs1,
-            rs2,
-            taken_pc: term_pc.wrapping_add(imm as u64),
-            fall_pc: term_pc.wrapping_add(term_length),
-        },
-        Instr::Bgeu { rs1, rs2, imm } => lower::TerminatorSpec::Branch {
-            cond: ir::Cond::HS,
-            rs1,
-            rs2,
-            taken_pc: term_pc.wrapping_add(imm as u64),
-            fall_pc: term_pc.wrapping_add(term_length),
-        },
-        Instr::Jal { rd, imm } => lower::TerminatorSpec::Jump {
-            target_pc: term_pc.wrapping_add(imm as u64),
-            link_reg: rd,
-            link_pc: term_pc.wrapping_add(term_length),
-        },
-        Instr::FusedAuipcJalr { rd, imm } => lower::TerminatorSpec::Jump {
-            target_pc: term_pc.wrapping_add(imm as u64) & !1,
-            link_reg: rd,
-            link_pc: term_pc.wrapping_add(term_length),
-        },
-        Instr::Jalr { rd, rs1, imm } => lower::TerminatorSpec::Indirect {
-            rs1,
-            imm,
-            link_reg: rd,
-            link_pc: term_pc.wrapping_add(term_length),
-        },
-        _ => return None,
-    };
+    let term_spec = lower::terminator_spec(term_instr, term_pc, term_length)?;
 
     let body: Vec<(u64, Instr, u64)> = ops[..ops.len() - 1]
         .iter()

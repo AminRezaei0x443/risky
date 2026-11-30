@@ -251,7 +251,8 @@ The default build includes both interpreters and a deny-all host interface. Opti
 - [x] Prove the reference interpreter matches Sail, instruction by instruction, for the integer instructions
 - [ ] Extend those proofs to F, D, CSRs, and LR/SC
 - [x] Contracts for every system call, checked against real Linux
-- [ ] Validate JIT output against the reference semantics
+- [x] Validate JIT output against the reference semantics: the IR path and its x86-64 machine code, block by block
+- [ ] Extend JIT validation to the AArch64 backend and the direct emitters
 - [ ] Independent security audit, then a stable 1.0
 
 Details are in the [assurance roadmap](SECURITY.md#roadmap).

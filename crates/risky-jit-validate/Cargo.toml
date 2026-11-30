@@ -1,0 +1,15 @@
+[package]
+name = "risky-jit-validate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Translation validation of Risky's JIT: IR lowering and optimization passes checked with Z3, block by block."
+
+[lints]
+workspace = true
+
+[dependencies]
+risky-core.workspace = true
+risky-jit.workspace = true
+risky-elf.workspace = true
