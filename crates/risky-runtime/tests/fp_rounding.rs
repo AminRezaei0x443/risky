@@ -55,10 +55,12 @@ fn runtime(code: &[u32], engine: Engine) -> Runtime {
 
 const ADDI_T2_X0: u32 = 0x0000_0393; // addi t2, x0, imm (imm in bits 31:20)
 const CSRW_FRM_T2: u32 = 0x0023_9073; // csrrw x0, frm, t2
-const EXIT: [u32; 3] = [
+/// Ends a program without depending on a syscall handler: `addi a7, x0,
+/// 93`, so a later test can tell whether it ran, then `ebreak`, which every
+/// engine reports as [`Trap::Breakpoint`].
+const END: [u32; 2] = [
     0x05d0_0893, // addi a7, x0, 93
-    0x0000_0513, // addi a0, x0, 0
-    0x0000_0073, // ecall
+    0x0010_0073, // ebreak
 ];
 
 /// `1.0f / 3.0f` with the dynamic mode set to `frm`, and with static RUP and
@@ -79,11 +81,11 @@ fn dynamic_and_static_rounding_modes() {
             0x1831_3253, // fdiv.s f4, f2, f3, rup
             0x1831_12d3, // fdiv.s f5, f2, f3, rtz
         ];
-        code.extend_from_slice(&EXIT);
+        code.extend_from_slice(&END);
         for engine in engines() {
             let mut rt = runtime(&code, engine);
             let outcome = rt.run_engine();
-            assert!(matches!(outcome, RunOutcome::Exited(0)), "{engine:?} frm={frm}: {outcome:?}");
+            assert!(matches!(outcome, RunOutcome::Trapped(Trap::Breakpoint { .. })), "{engine:?} frm={frm}: {outcome:?}");
             let cpu = rt.cpu();
             let f = |i: usize| cpu.fregs[i] as u32;
             assert_eq!(f(1), want, "{engine:?} frm={frm}: dynamic");
@@ -107,7 +109,7 @@ fn invalid_dynamic_mode_traps() {
     for frm in 5..=7u32 {
         for op in dyn_ops {
             let mut code = vec![ADDI_T2_X0 | (frm << 20), CSRW_FRM_T2, op];
-            code.extend_from_slice(&EXIT);
+            code.extend_from_slice(&END);
             for engine in engines() {
                 let mut rt = runtime(&code, engine);
                 let outcome = rt.run_engine();
@@ -132,7 +134,7 @@ fn reserved_static_modes_trap() {
     for rm in [5u32, 6] {
         let op = 0x0031_00d3 | (rm << 12); // fadd.s f1, f2, f3, rm
         let mut code = vec![op];
-        code.extend_from_slice(&EXIT);
+        code.extend_from_slice(&END);
         for engine in engines() {
             let mut rt = runtime(&code, engine);
             let outcome = rt.run_engine();
