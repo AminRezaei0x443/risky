@@ -5,7 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Module, Runtime, builder, limits, snapshots."
+description = "Embed and sandbox RISC-V programs in Rust, with per-path permissions and execution limits."
+homepage.workspace = true
+keywords = ["riscv", "sandbox", "emulator", "runtime", "jit"]
+categories = ["emulators", "virtualization"]
 
 [lints]
 workspace = true

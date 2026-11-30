@@ -5,7 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "CPU state, decode, internal ops, reference interpreter, traps."
+description = "RV64IMAFDC CPU state, decoder, and interpreters for the Risky RISC-V runtime."
+homepage.workspace = true
+keywords = ["riscv", "emulator", "interpreter", "rv64", "no-std"]
+categories = ["emulators", "no-std"]
 
 [lints]
 workspace = true
