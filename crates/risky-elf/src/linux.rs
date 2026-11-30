@@ -241,8 +241,9 @@ mod tests {
     fn initial_stack_size_is_exact() {
         let long = vec![b'x'; 1000];
         const E: &[u8] = b"";
-        let (nine, three): (&[&[u8]], &[&[u8]]) = (&[E; 9], &[E; 3]);
-        let cases: [(&[&[u8]], &[&[u8]]); 5] = [
+        type Strings<'a> = &'a [&'a [u8]];
+        let (nine, three): (Strings, Strings) = (&[E; 9], &[E; 3]);
+        let cases: [(Strings, Strings); 5] = [
             (&[], &[]),
             (&[b"prog"], &[]),
             (&[b"prog", b"-v", b"file.txt"], &[b"A=1", b"PATH=/bin"]),
