@@ -60,6 +60,20 @@
   gigabytes; `.risky` images are checked against their ELF's segments; `mmap`
   always zeroes and always applies `prot`.
 
+### System calls
+
+- Every handled call has a written contract ([docs/syscalls.md](docs/syscalls.md)),
+  compared in CI with a real RV64 Linux kernel booted under QEMU: 109 of 117
+  probe cases match and 8 deviations are documented.
+- Behavior now matching Linux: descriptors are the lowest free number;
+  `getdents64` lists `.` and `..`; `readv` reads (it returned `EAGAIN`) and
+  `writev` works on files; reading a directory is `EISDIR` and using a
+  descriptor against its access mode `EBADF`; `lseek` to a negative offset,
+  `munmap` of length 0, unknown `madvise` advice, unknown clocks, and wrong
+  sigset or robust-list sizes are `EINVAL`; `FUTEX_WAKE` returns 0; `mmap`
+  ignores unknown `prot` bits and `mprotect` accepts `PROT_SEM`.
+- `DescriptorLifecycle` TLA+ behaviors are replayed against the runtime.
+
 ### Breaking API changes
 
 - `risky_core::Instr`: the 36 floating-point variants that round have a new

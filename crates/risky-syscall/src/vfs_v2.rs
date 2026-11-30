@@ -237,10 +237,10 @@ struct HostOpen {
 ///   [`VfsError::NotDir`], a non-empty directory [`VfsError::NotEmpty`], and
 ///   the root [`VfsError::Busy`]. Other flag bits return
 ///   [`VfsError::Invalid`].
-/// - `read` on a directory or a write-only fd, and `write` on a read-only fd,
-///   return [`VfsError::Denied`]. Reads and writes are single host calls and
-///   can be short.
-/// - `lseek` with `SEEK_SET` clamps a negative offset to 0. On a directory
+/// - `read` on a directory returns [`VfsError::IsDir`]; `read` on a
+///   write-only fd and `write` on a read-only fd return [`VfsError::BadFd`],
+///   as Linux does. Reads and writes are single host calls and can be short.
+/// - `lseek` to a negative offset returns [`VfsError::Invalid`]. On a directory
 ///   fd, only `lseek(fd, 0, SEEK_SET)` is accepted; it rewinds `readdir`.
 /// - `readdir` returns every entry except `.` and `..` on the first call for
 ///   an fd (or after a rewind) and an empty list afterwards. Entries are
@@ -258,7 +258,6 @@ pub struct HostDirFs {
     root: PathBuf,
     writable: bool,
     open: HashMap<i32, HostOpen>,
-    next_fd: i32,
     /// Most fds open at once; see [`max_open_files`](Self::max_open_files).
     max_open: usize,
     /// The root, opened `O_PATH`, when the kernel supports `openat2` with
@@ -293,7 +292,6 @@ impl HostDirFs {
             root,
             writable: false,
             open: HashMap::new(),
-            next_fd: 3,
             max_open: DEFAULT_MAX_OPEN_FILES,
         })
     }
@@ -422,9 +420,7 @@ impl HostDirFs {
     }
 
     fn alloc_fd(&mut self) -> Result<i32, VfsError> {
-        let fd = self.next_fd;
-        self.next_fd = fd.checked_add(1).ok_or(VfsError::TooManyFiles)?;
-        Ok(fd)
+        crate::vfs::lowest_free_fd(&self.open)
     }
 
     fn insert_open(&mut self, open: HostOpen) -> Result<i32, VfsError> {
@@ -566,8 +562,12 @@ impl VirtualFs for HostDirFs {
 
     fn read(&mut self, fd: i32, buf: &mut [u8]) -> Result<usize, VfsError> {
         let f = self.open.get_mut(&fd).ok_or(VfsError::BadFd)?;
-        if !f.rights.read || f.is_dir {
-            return Err(VfsError::Denied);
+        // As Linux: EISDIR for a directory, EBADF for a write-only fd.
+        if f.is_dir {
+            return Err(VfsError::IsDir);
+        }
+        if !f.rights.read {
+            return Err(VfsError::BadFd);
         }
         f.file.read(buf).map_err(map_io)
     }
@@ -575,7 +575,7 @@ impl VirtualFs for HostDirFs {
     fn write(&mut self, fd: i32, buf: &[u8]) -> Result<usize, VfsError> {
         let f = self.open.get_mut(&fd).ok_or(VfsError::BadFd)?;
         if !f.rights.write {
-            return Err(VfsError::Denied);
+            return Err(VfsError::BadFd); // EBADF, as Linux
         }
         f.file.write(buf).map_err(map_io)
     }
@@ -592,7 +592,8 @@ impl VirtualFs for HostDirFs {
             return Err(VfsError::Invalid);
         }
         let pos = match whence {
-            SEEK_SET => SeekFrom::Start(offset.max(0) as u64),
+            SEEK_SET if offset < 0 => return Err(VfsError::Invalid),
+            SEEK_SET => SeekFrom::Start(offset as u64),
             SEEK_CUR => SeekFrom::Current(offset),
             SEEK_END => SeekFrom::End(offset),
             _ => return Err(VfsError::Invalid),
@@ -994,15 +995,14 @@ struct Mount {
 ///
 /// # File descriptors
 ///
-/// `openat` returns a table-wide fd, starting at 3 and never reused, mapped
-/// to the child's own fd. Calls on that fd are forwarded to the child that
+/// `openat` returns a table-wide fd, the lowest of 3 or more that is not
+/// open (as Linux allocates them), mapped to the child's own fd. Calls on that fd are forwarded to the child that
 /// opened it. `close` removes the mapping even if the child's `close` fails.
 /// [`Default`] is the same as [`MountTable::new`].
 pub struct MountTable {
     mounts: Vec<Mount>,
     /// global fd -> (mount index, child fd)
     open: HashMap<i32, (usize, i32)>,
-    next_fd: i32,
 }
 
 impl std::fmt::Debug for MountTable {
@@ -1021,10 +1021,11 @@ impl Default for MountTable {
 }
 
 impl MountTable {
-    /// Create a table with no mounts that hands out fds from 3.
+    /// Create a table with no mounts. Each `openat` returns the lowest fd of
+    /// 3 or more that is not open, as Linux does.
     #[must_use]
     pub fn new() -> Self {
-        Self { mounts: Vec::new(), open: HashMap::new(), next_fd: 3 }
+        Self { mounts: Vec::new(), open: HashMap::new() }
     }
 
     /// Add `fs` at guest path prefix `at`, such as `"/data"`, and return the
@@ -1072,12 +1073,13 @@ impl VirtualFs for MountTable {
         let (idx, sub) = self.route(dirfd, path)?;
         // The child sees an absolute path, so `dirfd` no longer matters.
         let child_fd = self.mounts[idx].fs.openat(AT_FDCWD, sub.as_bytes(), flags, mode)?;
-        let g = self.next_fd;
-        let Some(next) = g.checked_add(1) else {
-            let _ = self.mounts[idx].fs.close(child_fd);
-            return Err(VfsError::TooManyFiles);
+        let g = match crate::vfs::lowest_free_fd(&self.open) {
+            Ok(g) => g,
+            Err(e) => {
+                let _ = self.mounts[idx].fs.close(child_fd);
+                return Err(e);
+            }
         };
-        self.next_fd = next;
         self.open.insert(g, (idx, child_fd));
         Ok(g)
     }
@@ -1254,8 +1256,8 @@ mod tests {
         // writable mount: RDWR opens, but a read-only fd still can't write.
         let mut rw = host(&root).writable(true);
         let rofd = rw.openat(AT_FDCWD, b"/a.txt", O_RDONLY, 0).unwrap();
-        assert!(matches!(rw.write(rofd, b"x"), Err(VfsError::Denied)),
-            "write on an O_RDONLY fd must be denied by the rights mask");
+        assert!(matches!(rw.write(rofd, b"x"), Err(VfsError::BadFd)),
+            "write on an O_RDONLY fd must be refused (EBADF) by the rights mask");
         let rwfd = rw.openat(AT_FDCWD, b"/a.txt", O_RDWR, 0).unwrap();
         assert_eq!(rw.write(rwfd, b"XXXX").unwrap(), 4);
         std::fs::remove_dir_all(&root).ok();

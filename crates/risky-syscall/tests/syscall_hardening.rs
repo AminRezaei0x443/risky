@@ -246,6 +246,7 @@ fn getdents64_returns_every_entry_across_small_buffers() {
             p += reclen;
         }
     }
+    want.extend([".".to_string(), "..".to_string()]);
     got.sort();
     want.sort();
     assert_eq!(got, want, "entries were dropped between getdents64 calls");

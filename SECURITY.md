@@ -170,7 +170,6 @@ Not yet verified:
 
 - The JIT's correctness beyond differential testing and fuzzing; there is no
   proof that compiled blocks match the interpreter.
-- The Linux syscall subset against real Linux behavior.
 - Guest memory confinement for `SparsePages` and for configurations with many
   mappings, beyond tests and the TLA+ model.
 - The Cranelift tiers, async execution, snapshots, and the image cache.
@@ -208,6 +207,8 @@ linked to it. See [`tools/tla/README.md`](tools/tla/README.md).
 | FP flag vectors | Results and exception flags of individual instructions, with expected values from Sail | Division, conversions, FMA, and conversion bounds |
 | Host FPU oracle | Results and exception flags of every rounding F and D operation against x86 SSE and FMA3 in four rounding modes | Random operands weighted toward subnormals, range edges, and exact cases; RMM is checked by riscv-arch-test only |
 | Differential runner | Outcome, complete trap value, registers, PC, `instret`, `fcsr`, all guest memory, and captured output across engines | riscv-tests and local fixtures |
+| RV64 Linux 6.12 under QEMU | Results of 117 system call cases, run as PID 1 on a real kernel and under `LinuxLike` | Every handled call; 109 cases match and 8 documented deviations are checked exactly. See [docs/syscalls.md](docs/syscalls.md) |
+| TLA+ trace replay | 600 random `DescriptorLifecycle` behaviors, refused attempts included, performed as real calls | Outcomes, assigned descriptors, and host file effects |
 | Fuzzing | Twelve targets with models, round trips, or a second implementation as oracles, run for two minutes each on every pull request and for an hour each night with ClusterFuzzLite | See [`fuzz/README.md`](fuzz/README.md) for coverage of each target |
 | Miri | Undefined behavior in unit tests | `risky-memory`, `risky-core`, and `risky-elf` |
 
@@ -220,9 +221,10 @@ Assurance work proceeds one boundary at a time:
    [`docs/isa-profile.md`](docs/isa-profile.md): prove that one reference
    step matches the Sail step for each supported instruction and preserves
    the memory invariant.
-2. **Syscalls and permissions.** Give each supported syscall a contract for
-   what the guest observes and what the host may do, compare the Linux subset
-   with native RV64 Linux, and turn TLA+ traces into Rust tests.
+2. **Syscalls and permissions.** Extend the Linux comparison to error paths
+   that need more setup (`MAP_FIXED`, file mappings, terminals), and replay
+   the `PermissionTrail` and `ExecutionBudget` models against the code as
+   `DescriptorLifecycle` is.
 3. **JIT.** Validate compiled blocks against the reference semantics with an
    SMT solver, starting with integer and checked memory operations, and model
    the code lifecycle (publish, link, invalidate, free) in TLA+.
@@ -236,6 +238,8 @@ Assurance work proceeds one boundary at a time:
 
 ```sh
 bash scripts/check-tla.sh                       # TLA+ models
+bash scripts/tla-traces.sh --check && cargo test -p risky-runtime --features linux --test tla_traces
+bash scripts/linux-diff.sh                      # system calls against RV64 Linux under QEMU
 cargo kani -p risky-memory                      # also risky-elf, risky-runtime, risky-experiments
 cargo +nightly miri test -p risky-memory --lib  # also risky-core, risky-elf
 bash scripts/build-riscv-tests.sh && cargo test -p risky-runtime --features linux,jit --test upstream_riscv_tests --test differential

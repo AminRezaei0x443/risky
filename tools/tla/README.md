@@ -6,9 +6,9 @@ sharing between instances, and descriptor lifecycles. TLC explores every
 reachable state within each configuration's bounds.
 
 The models describe intended behavior. They are written by hand from the
-Rust code and are not mechanically linked to it, so a passing model shows
-that the protocol is sound within its bounds, not that the code implements
-it. Each model names the code it describes so the two can be compared during
+Rust code, so a passing model shows that the protocol is sound within its
+bounds, not that the code implements it. `DescriptorLifecycle` is also
+linked to the code by trace replay (below). Each model names the code it describes so the two can be compared during
 review. Where a model found a defect, a Rust regression test covers the fix.
 
 ## Running
@@ -33,9 +33,23 @@ another copy of the jar. Java 11 or later is required.
 | `ExecutionBudget` | Engine checkpoints, instruction budget, cancellation | Usage never exceeds the limit or decreases; no dispatch after cancellation; cancellation eventually stops the run | Limit 5, slices of at most 2 | Pass |
 | `CowJitCache` | `SparsePages::cow_clone` and the native-code page cache | Every instance reads back its own writes; inline native stores only target a page the instance owns alone | 3 instances, 3 page buffers, 2 values | Pass |
 | `CowJitCache_unfixed` | Same, without clearing the template's cache on clone | Same | Same | `InlineStoresAreExclusive` violated: the template keeps a cached write permission for a page that is now shared, and an AArch64 inline store writes into the spawned instance's memory |
-| `DescriptorLifecycle` | `openat`, `read`/`write`, `close`, with lowest-free descriptor reuse | Every host read or write targets a granted path with a granted operation | 2 paths, descriptors 3 to 5 | Pass |
-| `DescriptorLifecycle_monotonic` | Same, with Risky's increasing descriptor counter | Same | Same | Pass |
+| `DescriptorLifecycle` | `openat`, `read`/`write`, `close`, with lowest-free descriptor reuse, as Risky and Linux allocate them | Every host read or write targets a granted path with a granted operation | 2 paths, descriptors 3 to 5 | Pass |
+| `DescriptorLifecycle_monotonic` | Same, with an increasing descriptor counter (Risky's allocation before 0.10) | Same | Same | Pass |
 | `DescriptorLifecycle_unchecked_ops` | Same, without comparing the access mode with granted operations at open | Same | Same | `EffectsAuthorized` violated: a read-only grant can open a file for writing |
+
+## Traces replayed against the code
+
+`DescriptorLifecycleTrace.tla` wraps `DescriptorLifecycle` so that every
+step is an attempted `openat`, `read`, `write`, or `close`, recorded with
+whether the model allows it and, for an open, the descriptor it assigns.
+`scripts/tla-traces.sh` asks TLC for 300 random behaviors per grant (read
+only, and read and write) with a fixed seed and writes them to
+[`traces/`](traces). `crates/risky-runtime/tests/tla_traces.rs` performs each
+step as a real system call through the capability mediator, `LinuxLike`, and
+a writable `HostDirFs`, and requires the same outcome, the same descriptor,
+and no file changes beyond the allowed writes. CI regenerates the traces
+with `scripts/tla-traces.sh --check` and fails if they no longer match the
+model.
 
 ## Candidates
 
