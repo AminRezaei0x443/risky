@@ -47,8 +47,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Install Rust and RISC-V binutils
+        # Isla requires the configuration's assembler to exist, although
+        # the opcodes are given in binary.
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          sudo apt-get update && sudo apt-get install -y binutils-riscv64-linux-gnu
       - name: Cache Isla, Z3, and Isla's traces
         uses: actions/cache@v4
         with:

@@ -71,6 +71,12 @@ if [ "$mode" = kani ]; then
     exit 0
 fi
 
+# Isla requires the configuration's toolchain to exist, although the
+# opcodes are given in binary.
+for tool in riscv64-linux-gnu-as riscv64-linux-gnu-objdump riscv64-linux-gnu-ld riscv64-linux-gnu-nm; do
+    command -v "$tool" > /dev/null || { echo "$tool not found: install binutils-riscv64-linux-gnu" >&2; exit 1; }
+done
+
 mkdir -p "$tools"
 z3=$tools/z3/$z3_zip
 if [ ! -x "$z3/bin/z3" ]; then

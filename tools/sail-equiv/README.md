@@ -146,7 +146,9 @@ cargo test -p risky-sail-equiv --release       # random inputs
 ```
 
 The script downloads and builds the pinned tools into `.local/toolchains`
-(Linux x86-64). Isla's output is cached in `.local/sail-equiv-cache`, keyed
+(Linux x86-64). It needs Rust, Python 3, and the RISC-V binutils
+(`binutils-riscv64-linux-gnu`), which Isla requires although the opcodes
+are given in binary. Isla's output is cached in `.local/sail-equiv-cache`, keyed
 by the model, the configuration, and the opcode. Without the cache, a full
 regeneration takes about ten minutes. The proofs take two minutes each on
 average, up to seven for the AMOs and 26 for `FENCE`, and about 6 GB of
