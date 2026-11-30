@@ -506,3 +506,20 @@ fn fp_arithmetic_returns_the_canonical_nan() {
         assert_eq!(cpu.fregs[3], expected, "funct7 {f7:#x} on {a:#018x}, {b:#018x}");
     }
 }
+
+/// A load that faults in an IR block keeps the register writes of the
+/// instructions before it, as the interpreter does.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn ir_block_fault_keeps_earlier_register_writes() {
+    let mut arena = contig(0x1000, Perm::RW);
+    let mut cpu = Cpu64::new();
+    cpu.xregs[5] = 41;
+    cpu.xregs[7] = 0x10; // unmapped
+    let jump = risky_jit::lower::TerminatorSpec::Jump { target_pc: 0x2000, link_reg: 0, link_pc: 0 };
+    let stop = run_ir(&[addi(5, 5, 1), lw(6, 7, 0)], jump, &mut cpu, &mut arena);
+    assert_eq!(stop, STOP_FAULT);
+    assert!(matches!(trap(&mut cpu), Trap::LoadFault { pc, addr: 0x10 } if pc == CODE_PC + 4));
+    assert_eq!(cpu.instret, 1);
+    assert_eq!(cpu.xregs[5], 42, "the addi before the faulting load retired");
+}

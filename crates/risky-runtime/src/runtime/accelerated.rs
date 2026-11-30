@@ -30,6 +30,11 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
         let pre = self.predecoded.clone();
         let mut checked_generation = None;
         let mut run_native = true;
+        // The CPU state may come from another runtime (a snapshot, `reset`,
+        // `cpu_mut`), whose cached entry points this runtime does not own.
+        // From here on only `dispatch_jit` fills the caches, with entries
+        // `jit_local` keeps alive.
+        self.cpu.clear_ibc();
         // the trace JIT (opt-in via RISKY_TRACE) records hot loops and
         // runs them as one Cranelift function. Engine state is a run-local so
         // this needs no struct/constructor changes.
@@ -227,6 +232,9 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
         let pre = self.predecoded.clone();
         let mut checked_generation = None;
         let mut run_native = true;
+        // See the ContigArena `run_jit`: cached entry points in copied CPU
+        // state belong to another runtime.
+        self.cpu.clear_ibc();
         loop {
             if let Some(name) = state.check(&self.cfg.limits) {
                 self.finalize_run_state(&state);
