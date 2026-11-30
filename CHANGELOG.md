@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### Floating point
+
+- Every rounding mode is implemented: static `rm` values RNE, RTZ, RDN, RUP,
+  and RMM, and the dynamic mode, which reads `frm`. Float-to-integer
+  conversions round as `rm` selects instead of always truncating.
+- Exception flags follow IEEE 754 exactly, with tininess detected after
+  rounding. This fixes missing UF and OF for FMA and double-precision results
+  and spurious NX in FMA, division, and square root.
+- A reserved static `rm` (5 or 6) is an illegal instruction, and so is the
+  dynamic mode with `frm` set to 5, 6, or 7.
+- riscv-arch-test F and D suites now match Sail on every engine; the 561
+  floating-point entries are gone from the known-deviation list.
+- Rounding uses `rustc_apfloat` (LLVM's `APFloat`, Apache-2.0 WITH
+  LLVM-exception), with a fast path for round-to-nearest-even. `risky-core` no
+  longer depends on `libm`. FP-heavy guests run about 10 to 20% slower than
+  in 0.9.1.
+
+### Breaking API changes
+
+- `risky_core::Instr`: the 36 floating-point variants that round have a new
+  `rm` field, and `Instr::rounding_mode` returns it.
+- `risky_jit::helpers`: `FOP_RM_SHIFT` and `fop_rm` carry the rounding mode in
+  the `op_id` of `jit_fp_step`.
+
 ### Fixed
 
 - The on-disk baseline-JIT cache (`ModuleConfig::code_cache_dir`) could run

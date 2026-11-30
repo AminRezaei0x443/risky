@@ -15,7 +15,7 @@ workspace = true
 
 [dependencies]
 thiserror.workspace = true
-libm.workspace = true
+rustc_apfloat = "0.2.3"
 
 [dev-dependencies]
 # Path only, without a version: risky-memory depends on risky-core, and

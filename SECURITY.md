@@ -138,12 +138,6 @@ threat model includes them.
 
 ## Known limitations
 
-- **Floating-point rounding modes are ignored.** Arithmetic always rounds to
-  nearest-even and float-to-integer conversion always truncates. The
-  exception-flag gaps in [`known-deviations.tsv`](tools/arch-test/known-deviations.tsv)
-  also remain: missing UF and OF for tiny and overflowing FMA and double
-  results, and spurious NX in some FMS and division cases. Fixing both needs a
-  software floating-point implementation.
 - **Self-modifying code:** `FENCE.I` does not invalidate predecoded or compiled
   code, so the predecoded interpreter and the JIT keep running the old
   instructions. Guests that generate code at run time, such as language
@@ -198,11 +192,12 @@ linked to it. See [`tools/tla/README.md`](tools/tla/README.md).
 | Evidence | What it compares | Coverage |
 | --- | --- | --- |
 | riscv-tests (pinned) | Pass signals of physical-mode RV64 tests on all three engines | `rv64ui`, `um`, `ua`, `uc`, `uf`, `ud`; `ma_data` skipped because misaligned accesses trap |
-| riscv-arch-test 3.10.0 against Sail RISC-V 0.16 | Full signature memory, word by word, on all three engines | I, M, A, C, F, D, and Zifencei: 1,183 tests, with an exact list of known deviations |
-| Sail integer signature | 160 results of 20 RV64IM operations | Boundary and seeded random operands |
+| riscv-arch-test 3.10.0 against Sail RISC-V 0.16 | Full signature memory, word by word, on all three engines | I, M, A, C, F, D, and Zifencei: 1,183 tests. All match except `FENCE.I` on the predecoded interpreter and the JIT, the one entry in an exact list of known deviations |
+| Sail integer signature † | 160 results of 20 RV64IM operations | Boundary and seeded random operands |
 | FP flag vectors | Results and exception flags of individual instructions, with expected values from Sail | Division, conversions, FMA, and conversion bounds |
+| Host FPU oracle | Results and exception flags of every rounding F and D operation against x86 SSE and FMA3 in four rounding modes | Random operands weighted toward subnormals, range edges, and exact cases; RMM is checked by riscv-arch-test only |
 | Differential runner | Outcome, complete trap value, registers, PC, `instret`, `fcsr`, all guest memory, and captured output across engines | riscv-tests and local fixtures |
-| Fuzzing | Seven targets with models, round trips, or a second implementation as oracles | See [`fuzz/README.md`](fuzz/README.md) for coverage of each target |
+| Fuzzing † | Seven targets with models, round trips, or a second implementation as oracles | See [`fuzz/README.md`](fuzz/README.md) for coverage of each target |
 | Miri | Undefined behavior in unit tests | `risky-memory`, `risky-core`, and `risky-elf` |
 
 ## Roadmap
@@ -211,9 +206,9 @@ Assurance work proceeds one boundary at a time:
 
 1. **ISA milestone.** A single-hart interpreter with syscalls disabled,
    contiguous memory, and the profile in
-   [`docs/isa-profile.md`](docs/isa-profile.md): implement rounding modes and
-   the remaining flags, then prove that one reference step matches the Sail
-   step for each supported instruction and preserves the memory invariant.
+   [`docs/isa-profile.md`](docs/isa-profile.md): prove that one reference
+   step matches the Sail step for each supported instruction and preserves
+   the memory invariant.
 2. **Syscalls and permissions.** Give each supported syscall a contract for
    what the guest observes and what the host may do, compare the Linux subset
    with native RV64 Linux, and turn TLA+ traces into Rust tests.
@@ -245,21 +240,21 @@ fuzz run per target.
 
 ### Recorded results
 
-Recorded on 2026-11-23 on x86-64 Linux (AMD Ryzen 5 3600) with rustc 1.98.1
-at `cf34db7`, the latest revision that changed the runtime, its tests, or its
-verification tooling. They describe that revision and host only. The AArch64 JIT, differential, riscv-tests, and
-copy-on-write isolation tests were run under qemu user mode during
-development; CI repeats them on native arm runners.
+Recorded on 2026-11-30 on x86-64 Linux (AMD Ryzen 5 3600) with rustc 1.98.1.
+Rows marked † were last rerun on 2026-11-23 at `cf34db7`, and no later change
+touched what they check. They describe that revision and host only. The
+AArch64 JIT, riscv-tests, and riscv-arch-test were also run under qemu user
+mode on 2026-11-30; CI repeats them on native arm runners.
 
 | Check | Toolchain | Result |
 | --- | --- | --- |
-| Workspace tests with CI features | rustc 1.98.1 | 519 passed, 0 failed, 1 ignored |
-| Kani harnesses | Kani 0.68.0, CBMC 6.11.0 | 8 of 8 verified (`risky-memory` 1, `risky-elf` 1, `risky-runtime` 3, `risky-experiments` 3) |
-| Exhaustive page-permission test | rustc 1.98.1 | Pass |
-| TLA+ models | TLA+ tools v1.8.0, OpenJDK 21 | All 10 configurations give their expected result |
-| Miri | nightly-2026-08-21 | `risky-memory` 22, `risky-core` 17, and `risky-elf` 8 unit tests pass; no undefined behavior reported |
+| Workspace tests with CI features (`--features risky-runtime/linux,risky-runtime/jit`) | rustc 1.98.1 | 513 passed, 0 failed, 1 ignored |
+| Kani harnesses † | Kani 0.68.0, CBMC 6.11.0 | 8 of 8 verified (`risky-memory` 1, `risky-elf` 1, `risky-runtime` 3, `risky-experiments` 3) |
+| Exhaustive page-permission test † | rustc 1.98.1 | Pass |
+| TLA+ models † | TLA+ tools v1.8.0, OpenJDK 21 | All 10 configurations give their expected result |
+| Miri | nightly-2026-08-21 | `risky-memory` 22, `risky-core` 31, and `risky-elf` 8 unit tests pass; no undefined behavior reported |
 | riscv-tests | `riscv64-linux-gnu-gcc` | 109 of 109 on each engine, `ma_data` skipped |
 | Differential runner | rustc 1.98.1 | 8 of 8 suites agree |
-| riscv-arch-test 3.10.0 against Sail 0.16 | Sail RISC-V 0.16 | I 51/51, M 13/13, A 18/18, C 34/34, F 172/360, D 377/706, Zifencei 1/1 reference and 0/1 predecoded and JIT; every other result is a listed deviation |
-| Sail integer signature | Sail RISC-V 0.16 | All engines match |
-| Fuzzing, 60 s per target from the seed corpora | cargo-fuzz 0.13.2, nightly-2026-08-21 | No findings. Runs: `decode` 31.6M, `elf_parse` 2.7M, `module_from_elf` 1.6M, `elf_load` 35K, `arena_ops` 1.1M, `engine_diff` 17K, `capsule_decode` 1.2M |
+| riscv-arch-test 3.10.0 against Sail 0.16 | Sail RISC-V 0.16 | I 51/51, M 13/13, A 18/18, C 34/34, F 360/360, D 706/706, Zifencei 1/1 reference and 0/1 predecoded and JIT (the one listed deviation) |
+| Sail integer signature † | Sail RISC-V 0.16 | All engines match |
+| Fuzzing, 60 s per target from the seed corpora | cargo-fuzz 0.13.2, nightly-2026-08-21 | No findings. Runs on 2026-11-30: `decode` 30.5M, `engine_diff` 17.5K. Runs at `cf34db7` (†): `elf_parse` 2.7M, `module_from_elf` 1.6M, `elf_load` 35K, `arena_ops` 1.1M, `capsule_decode` 1.2M |

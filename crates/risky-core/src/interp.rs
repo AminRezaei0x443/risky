@@ -8,11 +8,13 @@
 //! behavior.
 
 use crate::cpu::{Cpu64, Reservation};
+use crate::fp;
 use crate::decode::{Instr, decode};
 use crate::mem::{GuestMemory, MemFault};
 use crate::predecode::Predecoded;
 use crate::rvc::decompress;
 use crate::trap::Trap;
+use rustc_apfloat::Round;
 
 /// Result of one interpreter step.
 #[derive(Clone, Debug)]
@@ -214,6 +216,21 @@ fn execute<M: GuestMemory>(
             match $m.$f(addr_eval, $val) {
                 Ok(()) => cpu.invalidate_reservation_if_overlaps(addr_eval, $size),
                 Err(e) => return StepOutcome::Trapped(store_fault(pc, addr_eval, e)),
+            }
+        }};
+    }
+    // The rounding mode an instruction's `rm` field selects. The dynamic
+    // mode (7) reads `frm`, and an `frm` of 5, 6, or 7 makes the instruction
+    // illegal.
+    macro_rules! round {
+        ($rm:expr) => {{
+            let rm = if $rm == 7 { (cpu.fcsr >> 5) & 0x7 } else { u32::from($rm) };
+            match fp::rounding(rm) {
+                Some(r) => r,
+                None => {
+                    let raw = if raw != 0 { raw } else { illegal_encoding(mem, pc) };
+                    return StepOutcome::Trapped(Trap::IllegalInstruction { pc, raw });
+                }
             }
         }};
     }
@@ -690,11 +707,10 @@ fn execute<M: GuestMemory>(
 
         // ---------------- F / D extensions ----------------
         //
-        // Implementation note: we use Rust's native f32/f64 ops, which give
-        // IEEE 754 round-to-nearest-even behavior matching the default rm.
-        // The `rm` field in funct3 is ignored — only round-to-nearest-even
-        // is honored. FCSR exception flags (NV, DZ, OF, UF, NX) are
-        // best-effort.
+        // Operations that round use the software implementation in `fp`,
+        // so results and flags do not depend on the host FPU. Sign
+        // injection, moves, comparisons, min/max, and classification are
+        // exact and work on the bits directly.
 
         Instr::Flw { rd, rs1, imm } => {
             let addr = cpu.x(rs1).wrapping_add(imm as u64);
@@ -718,24 +734,15 @@ fn execute<M: GuestMemory>(
         }
 
         // ---- F arithmetic
-        Instr::FaddS { rd, rs1, rs2 } => f32_arith(cpu, rd, rs1, rs2, FOp::Add),
-        Instr::FsubS { rd, rs1, rs2 } => f32_arith(cpu, rd, rs1, rs2, FOp::Sub),
-        Instr::FmulS { rd, rs1, rs2 } => f32_arith(cpu, rd, rs1, rs2, FOp::Mul),
-        Instr::FdivS { rd, rs1, rs2 } => f32_arith(cpu, rd, rs1, rs2, FOp::Div),
-        Instr::FsqrtS { rd, rs1 } => {
-            let a_bits = cpu.read_f32_bits(rs1);
-            let a = f32::from_bits(a_bits);
-            let mut flags = 0u32;
-            if is_snan_f32(a_bits) || (a < 0.0 && !a.is_nan()) {
-                flags |= FFLAG_NV;
-            }
-            let r = libm::sqrtf(a);
-            if !r.is_nan() {
-                let exact = libm::sqrt(a as f64);
-                if (r as f64) != exact { flags |= FFLAG_NX; }
-            }
-            cpu.raise_fflags(flags);
-            cpu.write_f32_bits(rd, canonical_f32(r));
+        Instr::FaddS { rd, rs1, rs2, rm } => { let r = round!(rm); f32_op(cpu, fp::Op::Add, rd, rs1, rs2, r) }
+        Instr::FsubS { rd, rs1, rs2, rm } => { let r = round!(rm); f32_op(cpu, fp::Op::Sub, rd, rs1, rs2, r) }
+        Instr::FmulS { rd, rs1, rs2, rm } => { let r = round!(rm); f32_op(cpu, fp::Op::Mul, rd, rs1, rs2, r) }
+        Instr::FdivS { rd, rs1, rs2, rm } => { let r = round!(rm); f32_op(cpu, fp::Op::Div, rd, rs1, rs2, r) }
+        Instr::FsqrtS { rd, rs1, rm } => {
+            let r = round!(rm);
+            let (bits, f) = fp::sqrt::<fp::F32>(u128::from(cpu.read_f32_bits(rs1)), r);
+            cpu.raise_fflags(f);
+            cpu.write_f32_bits(rd, bits as u32);
         }
         Instr::FminS { rd, rs1, rs2 } => {
             let ab = cpu.read_f32_bits(rs1);
@@ -750,12 +757,11 @@ fn execute<M: GuestMemory>(
             cpu.write_f32_bits(rd, canonical_f32(f32_max(f32::from_bits(ab), f32::from_bits(bb))));
         }
 
-        // ---- F FMA: result = ±(a * b ± c). We use f32::mul_add for
-        // single-rounding precision.
-        Instr::FmaddS  { rd, rs1, rs2, rs3 } => f32_fma(cpu, rd, rs1, rs2, rs3, false, false),
-        Instr::FmsubS  { rd, rs1, rs2, rs3 } => f32_fma(cpu, rd, rs1, rs2, rs3, false, true),
-        Instr::FnmsubS { rd, rs1, rs2, rs3 } => f32_fma(cpu, rd, rs1, rs2, rs3, true, true),
-        Instr::FnmaddS { rd, rs1, rs2, rs3 } => f32_fma(cpu, rd, rs1, rs2, rs3, true, false),
+        // ---- F FMA: ±(a * b) ± c, rounded once.
+        Instr::FmaddS { rd, rs1, rs2, rs3, rm } => { let r = round!(rm); f32_fma(cpu, rd, rs1, rs2, rs3, false, false, r) }
+        Instr::FmsubS { rd, rs1, rs2, rs3, rm } => { let r = round!(rm); f32_fma(cpu, rd, rs1, rs2, rs3, false, true, r) }
+        Instr::FnmsubS { rd, rs1, rs2, rs3, rm } => { let r = round!(rm); f32_fma(cpu, rd, rs1, rs2, rs3, true, false, r) }
+        Instr::FnmaddS { rd, rs1, rs2, rs3, rm } => { let r = round!(rm); f32_fma(cpu, rd, rs1, rs2, rs3, true, true, r) }
 
         // ---- F sign-injection
         Instr::FsgnjS  { rd, rs1, rs2 } => {
@@ -809,39 +815,26 @@ fn execute<M: GuestMemory>(
             cpu.set_x(rd, fclass_f32(bits));
         }
 
-        // ---- F conversions (set NV on out-of-range/NaN; NX on inexact)
-        Instr::FcvtWS  { rd, rs1 } => { let v = f32::from_bits(cpu.read_f32_bits(rs1)); cpu.raise_fflags(fcvt_flags(f64::from(v), FCVT_W_RANGE)); cpu.set_x(rd, f32_to_w(v) as i64 as u64); }
-        Instr::FcvtWuS { rd, rs1 } => { let v = f32::from_bits(cpu.read_f32_bits(rs1)); cpu.raise_fflags(fcvt_flags(f64::from(v), FCVT_WU_RANGE)); cpu.set_x(rd, f32_to_wu(v) as i32 as i64 as u64); }
-        Instr::FcvtLS  { rd, rs1 } => { let v = f32::from_bits(cpu.read_f32_bits(rs1)); cpu.raise_fflags(fcvt_flags(f64::from(v), FCVT_L_RANGE)); cpu.set_x(rd, f32_to_l(v) as u64); }
-        Instr::FcvtLuS { rd, rs1 } => { let v = f32::from_bits(cpu.read_f32_bits(rs1)); cpu.raise_fflags(fcvt_flags(f64::from(v), FCVT_LU_RANGE)); cpu.set_x(rd, f32_to_lu(v)); }
-        // int -> float rounds to nearest-even (Rust `as`); NX when the
-        // integer is not exactly representable. Converting the rounded
-        // float back to i128 is exact, so a mismatch means inexact.
-        Instr::FcvtSW  { rd, rs1 } => { let v = i128::from(cpu.x(rs1) as i32); let f = v as f32; cpu.raise_fflags(int_cvt_nx(f as i128, v)); cpu.write_f32_bits(rd, f.to_bits()); }
-        Instr::FcvtSWu { rd, rs1 } => { let v = i128::from(cpu.x(rs1) as u32); let f = v as f32; cpu.raise_fflags(int_cvt_nx(f as i128, v)); cpu.write_f32_bits(rd, f.to_bits()); }
-        Instr::FcvtSL  { rd, rs1 } => { let v = i128::from(cpu.x(rs1) as i64); let f = v as f32; cpu.raise_fflags(int_cvt_nx(f as i128, v)); cpu.write_f32_bits(rd, f.to_bits()); }
-        Instr::FcvtSLu { rd, rs1 } => { let v = i128::from(cpu.x(rs1)); let f = v as f32; cpu.raise_fflags(int_cvt_nx(f as i128, v)); cpu.write_f32_bits(rd, f.to_bits()); }
+        // ---- F conversions
+        Instr::FcvtWS  { rd, rs1, rm } => { let r = round!(rm); f32_to_int(cpu, rd, rs1, true, 32, r) }
+        Instr::FcvtWuS { rd, rs1, rm } => { let r = round!(rm); f32_to_int(cpu, rd, rs1, false, 32, r) }
+        Instr::FcvtLS  { rd, rs1, rm } => { let r = round!(rm); f32_to_int(cpu, rd, rs1, true, 64, r) }
+        Instr::FcvtLuS { rd, rs1, rm } => { let r = round!(rm); f32_to_int(cpu, rd, rs1, false, 64, r) }
+        Instr::FcvtSW  { rd, rs1, rm } => { let r = round!(rm); int_to_f32(cpu, rd, i128::from(cpu.x(rs1) as i32), r) }
+        Instr::FcvtSWu { rd, rs1, rm } => { let r = round!(rm); int_to_f32(cpu, rd, i128::from(cpu.x(rs1) as u32), r) }
+        Instr::FcvtSL  { rd, rs1, rm } => { let r = round!(rm); int_to_f32(cpu, rd, i128::from(cpu.x(rs1) as i64), r) }
+        Instr::FcvtSLu { rd, rs1, rm } => { let r = round!(rm); int_to_f32(cpu, rd, i128::from(cpu.x(rs1)), r) }
 
         // ---- D arithmetic
-        Instr::FaddD { rd, rs1, rs2 } => f64_arith(cpu, rd, rs1, rs2, FOp::Add),
-        Instr::FsubD { rd, rs1, rs2 } => f64_arith(cpu, rd, rs1, rs2, FOp::Sub),
-        Instr::FmulD { rd, rs1, rs2 } => f64_arith(cpu, rd, rs1, rs2, FOp::Mul),
-        Instr::FdivD { rd, rs1, rs2 } => f64_arith(cpu, rd, rs1, rs2, FOp::Div),
-        Instr::FsqrtD { rd, rs1 } => {
-            let a_bits = cpu.read_f64_bits(rs1);
-            let a = f64::from_bits(a_bits);
-            let mut flags = 0u32;
-            if is_snan_f64(a_bits) || (a < 0.0 && !a.is_nan()) {
-                flags |= FFLAG_NV;
-            }
-            let r = libm::sqrt(a);
-            if !r.is_nan() && a > 0.0 {
-                // residual = a - r*r; if non-zero, NX. Using FMA for exact r*r.
-                let resid = libm::fma(r, r, -a);
-                if resid != 0.0 { flags |= FFLAG_NX; }
-            }
-            cpu.raise_fflags(flags);
-            cpu.write_f64_bits(rd, canonical_f64(r));
+        Instr::FaddD { rd, rs1, rs2, rm } => { let r = round!(rm); f64_op(cpu, fp::Op::Add, rd, rs1, rs2, r) }
+        Instr::FsubD { rd, rs1, rs2, rm } => { let r = round!(rm); f64_op(cpu, fp::Op::Sub, rd, rs1, rs2, r) }
+        Instr::FmulD { rd, rs1, rs2, rm } => { let r = round!(rm); f64_op(cpu, fp::Op::Mul, rd, rs1, rs2, r) }
+        Instr::FdivD { rd, rs1, rs2, rm } => { let r = round!(rm); f64_op(cpu, fp::Op::Div, rd, rs1, rs2, r) }
+        Instr::FsqrtD { rd, rs1, rm } => {
+            let r = round!(rm);
+            let (bits, f) = fp::sqrt::<fp::F64>(u128::from(cpu.read_f64_bits(rs1)), r);
+            cpu.raise_fflags(f);
+            cpu.write_f64_bits(rd, bits as u64);
         }
         Instr::FminD { rd, rs1, rs2 } => {
             let ab = cpu.read_f64_bits(rs1);
@@ -855,10 +848,10 @@ fn execute<M: GuestMemory>(
             if is_snan_f64(ab) || is_snan_f64(bb) { cpu.raise_fflags(FFLAG_NV); }
             cpu.write_f64_bits(rd, canonical_f64(f64_max(f64::from_bits(ab), f64::from_bits(bb))));
         }
-        Instr::FmaddD  { rd, rs1, rs2, rs3 } => f64_fma(cpu, rd, rs1, rs2, rs3, false, false),
-        Instr::FmsubD  { rd, rs1, rs2, rs3 } => f64_fma(cpu, rd, rs1, rs2, rs3, false, true),
-        Instr::FnmsubD { rd, rs1, rs2, rs3 } => f64_fma(cpu, rd, rs1, rs2, rs3, true, true),
-        Instr::FnmaddD { rd, rs1, rs2, rs3 } => f64_fma(cpu, rd, rs1, rs2, rs3, true, false),
+        Instr::FmaddD { rd, rs1, rs2, rs3, rm } => { let r = round!(rm); f64_fma(cpu, rd, rs1, rs2, rs3, false, false, r) }
+        Instr::FmsubD { rd, rs1, rs2, rs3, rm } => { let r = round!(rm); f64_fma(cpu, rd, rs1, rs2, rs3, false, true, r) }
+        Instr::FnmsubD { rd, rs1, rs2, rs3, rm } => { let r = round!(rm); f64_fma(cpu, rd, rs1, rs2, rs3, true, false, r) }
+        Instr::FnmaddD { rd, rs1, rs2, rs3, rm } => { let r = round!(rm); f64_fma(cpu, rd, rs1, rs2, rs3, true, true, r) }
 
         // ---- D sign-injection
         Instr::FsgnjD  { rd, rs1, rs2 } => {
@@ -907,38 +900,27 @@ fn execute<M: GuestMemory>(
         }
 
         // ---- D conversions
-        Instr::FcvtWD  { rd, rs1 } => { let v = f64::from_bits(cpu.read_f64_bits(rs1)); cpu.raise_fflags(fcvt_flags(v, FCVT_W_RANGE)); cpu.set_x(rd, f64_to_w(v) as i64 as u64); }
-        Instr::FcvtWuD { rd, rs1 } => { let v = f64::from_bits(cpu.read_f64_bits(rs1)); cpu.raise_fflags(fcvt_flags(v, FCVT_WU_RANGE)); cpu.set_x(rd, f64_to_wu(v) as i32 as i64 as u64); }
-        Instr::FcvtLD  { rd, rs1 } => { let v = f64::from_bits(cpu.read_f64_bits(rs1)); cpu.raise_fflags(fcvt_flags(v, FCVT_L_RANGE)); cpu.set_x(rd, f64_to_l(v) as u64); }
-        Instr::FcvtLuD { rd, rs1 } => { let v = f64::from_bits(cpu.read_f64_bits(rs1)); cpu.raise_fflags(fcvt_flags(v, FCVT_LU_RANGE)); cpu.set_x(rd, f64_to_lu(v)); }
-        // 32-bit integers are always exact in f64; 64-bit ones may round.
-        Instr::FcvtDW  { rd, rs1 } => cpu.write_f64_bits(rd, (cpu.x(rs1) as i32 as f64).to_bits()),
-        Instr::FcvtDWu { rd, rs1 } => cpu.write_f64_bits(rd, ((cpu.x(rs1) as u32) as f64).to_bits()),
-        Instr::FcvtDL  { rd, rs1 } => { let v = i128::from(cpu.x(rs1) as i64); let f = v as f64; cpu.raise_fflags(int_cvt_nx(f as i128, v)); cpu.write_f64_bits(rd, f.to_bits()); }
-        Instr::FcvtDLu { rd, rs1 } => { let v = i128::from(cpu.x(rs1)); let f = v as f64; cpu.raise_fflags(int_cvt_nx(f as i128, v)); cpu.write_f64_bits(rd, f.to_bits()); }
-        Instr::FcvtSD { rd, rs1 } => {
-            let a_bits = cpu.read_f64_bits(rs1);
-            let a = f64::from_bits(a_bits);
-            let (r, flags) = if a.is_nan() {
-                // canonical qNaN-S; NV only for a signaling input
-                (CANONICAL_NAN_F32, if is_snan_f64(a_bits) { FFLAG_NV } else { 0 })
-            } else {
-                let r = a as f32; // round to nearest-even
-                (r.to_bits(), f64_to_f32_flags(a, r))
-            };
-            cpu.raise_fflags(flags);
-            cpu.write_f32_bits(rd, r);
+        Instr::FcvtWD  { rd, rs1, rm } => { let r = round!(rm); f64_to_int(cpu, rd, rs1, true, 32, r) }
+        Instr::FcvtWuD { rd, rs1, rm } => { let r = round!(rm); f64_to_int(cpu, rd, rs1, false, 32, r) }
+        Instr::FcvtLD  { rd, rs1, rm } => { let r = round!(rm); f64_to_int(cpu, rd, rs1, true, 64, r) }
+        Instr::FcvtLuD { rd, rs1, rm } => { let r = round!(rm); f64_to_int(cpu, rd, rs1, false, 64, r) }
+        // 32-bit integers convert exactly, but `rm` is still validated.
+        Instr::FcvtDW  { rd, rs1, rm } => { let r = round!(rm); int_to_f64(cpu, rd, i128::from(cpu.x(rs1) as i32), r) }
+        Instr::FcvtDWu { rd, rs1, rm } => { let r = round!(rm); int_to_f64(cpu, rd, i128::from(cpu.x(rs1) as u32), r) }
+        Instr::FcvtDL  { rd, rs1, rm } => { let r = round!(rm); int_to_f64(cpu, rd, i128::from(cpu.x(rs1) as i64), r) }
+        Instr::FcvtDLu { rd, rs1, rm } => { let r = round!(rm); int_to_f64(cpu, rd, i128::from(cpu.x(rs1)), r) }
+        Instr::FcvtSD { rd, rs1, rm } => {
+            let r = round!(rm);
+            let (bits, f) = fp::f64_to_f32(cpu.read_f64_bits(rs1), r);
+            cpu.raise_fflags(f);
+            cpu.write_f32_bits(rd, bits);
         }
-        Instr::FcvtDS { rd, rs1 } => {
-            let a_bits = cpu.read_f32_bits(rs1);
-            let a = f32::from_bits(a_bits);
-            if is_snan_f32(a_bits) { cpu.raise_fflags(FFLAG_NV); }
-            let r = if a.is_nan() {
-                0x7ff8_0000_0000_0000 // canonical qNaN-D
-            } else {
-                (a as f64).to_bits()
-            };
-            cpu.write_f64_bits(rd, r);
+        Instr::FcvtDS { rd, rs1, rm } => {
+            // Widening is exact, but `rm` is still validated.
+            let _ = round!(rm);
+            let (bits, f) = fp::f32_to_f64(cpu.read_f32_bits(rs1));
+            cpu.raise_fflags(f);
+            cpu.write_f64_bits(rd, bits);
         }
 
         Instr::Ecall => return StepOutcome::Trapped(Trap::EnvCall { pc }),
@@ -965,21 +947,8 @@ fn execute<M: GuestMemory>(
 
 // ---- FP helpers
 
-// FCSR exception bit masks.
-const FFLAG_NX: u32 = 0x01; // inexact
-const FFLAG_UF: u32 = 0x02; // underflow
-const FFLAG_OF: u32 = 0x04; // overflow
-const FFLAG_DZ: u32 = 0x08; // divide by zero
-const FFLAG_NV: u32 = 0x10; // invalid operation
-
-/// RISC-V canonical quiet NaNs. Any FP arithmetic result that is NaN must be
-/// emitted as the architectural canonical NaN, regardless of the host FPU's
-/// NaN sign/payload (e.g. `Inf + (-Inf)` yields a host NaN whose bits differ
-/// from `0x7fc00000`). The upstream `rv64uf/ud` fadd/fdiv/fsqrt vectors check
-/// these bits exactly. Shared by all engines (the JIT routes FP through this
-/// interpreter step).
-const CANONICAL_NAN_F32: u32 = 0x7fc0_0000;
-const CANONICAL_NAN_F64: u64 = 0x7ff8_0000_0000_0000;
+const FFLAG_NV: u32 = fp::NV;
+use fp::{CANONICAL_NAN_F32, CANONICAL_NAN_F64};
 
 #[inline]
 fn canonical_f32(r: f32) -> u32 {
@@ -1004,180 +973,79 @@ fn is_snan_f64(bits: u64) -> bool {
     exp == 0x7ff && mant != 0 && (mant & 0x8000000000000) == 0
 }
 
-/// Arithmetic op tag so we can mirror f32 ops in f64 for NX detection.
-#[derive(Copy, Clone)]
-enum FOp { Add, Sub, Mul, Div }
-
-fn f32_arith(cpu: &mut Cpu64, rd: u8, rs1: u8, rs2: u8, op: FOp) {
-    let a_bits = cpu.read_f32_bits(rs1);
-    let b_bits = cpu.read_f32_bits(rs2);
-    let a = f32::from_bits(a_bits);
-    let b = f32::from_bits(b_bits);
-    let r = match op {
-        FOp::Add => a + b,
-        FOp::Sub => a - b,
-        FOp::Mul => a * b,
-        FOp::Div => a / b,
-    };
-    let mut flags = 0u32;
-    if is_snan_f32(a_bits) || is_snan_f32(b_bits) { flags |= FFLAG_NV; }
-    // Divide by zero: finite non-zero dividend, zero divisor (∞ / 0 is exact).
-    if matches!(op, FOp::Div) && b == 0.0 && a != 0.0 && a.is_finite() {
-        flags |= FFLAG_DZ;
-    }
-    // Invalid operation: result is NaN but neither input was NaN.
-    // (∞−∞, 0×∞, 0/0, ∞/∞ all hit this path.)
-    if r.is_nan() && !a.is_nan() && !b.is_nan() {
-        flags |= FFLAG_NV;
-    }
-    if !r.is_nan() && !a.is_nan() && !b.is_nan() {
-        let a64 = a as f64;
-        let b64 = b as f64;
-        let exact = match op {
-            FOp::Add => a64 + b64,
-            FOp::Sub => a64 - b64,
-            FOp::Mul => a64 * b64,
-            FOp::Div => a64 / b64,
-        };
-        if (r as f64) != exact { flags |= FFLAG_NX; }
-        if r.is_infinite() && exact.is_finite() {
-            flags |= FFLAG_OF | FFLAG_NX;
-        }
-        if (r == 0.0 || r.is_subnormal()) && exact != 0.0 && (r as f64) != exact {
-            flags |= FFLAG_UF | FFLAG_NX;
-        }
-    }
-    cpu.raise_fflags(flags);
-    cpu.write_f32_bits(rd, canonical_f32(r));
-}
-
-fn f64_arith(cpu: &mut Cpu64, rd: u8, rs1: u8, rs2: u8, op: FOp) {
-    let a_bits = cpu.read_f64_bits(rs1);
-    let b_bits = cpu.read_f64_bits(rs2);
-    let a = f64::from_bits(a_bits);
-    let b = f64::from_bits(b_bits);
-    let r = match op {
-        FOp::Add => a + b,
-        FOp::Sub => a - b,
-        FOp::Mul => a * b,
-        FOp::Div => a / b,
-    };
-    let mut flags = 0u32;
-    if is_snan_f64(a_bits) || is_snan_f64(b_bits) { flags |= FFLAG_NV; }
-    // Divide by zero: finite non-zero dividend, zero divisor (∞ / 0 is exact).
-    if matches!(op, FOp::Div) && b == 0.0 && a != 0.0 && a.is_finite() {
-        flags |= FFLAG_DZ;
-    }
-    if r.is_nan() && !a.is_nan() && !b.is_nan() {
-        flags |= FFLAG_NV;
-    }
-    // Overflow: finite operands, infinite result. A finite non-zero value
-    // divided by zero is exactly infinite (DZ above), not an overflow.
-    if r.is_infinite() && a.is_finite() && b.is_finite() && !(matches!(op, FOp::Div) && b == 0.0) {
-        flags |= FFLAG_OF | FFLAG_NX;
-    }
-    // NX detection via exact-error reconstruction. These tricks work
-    // because the operations themselves are correctly rounded by IEEE 754.
-    if !r.is_nan() && !r.is_infinite() && !a.is_nan() && !b.is_nan() {
-        let err = match op {
-            // 2-sum: pick the larger operand to compute the error term.
-            FOp::Add => {
-                if a.abs() >= b.abs() { (a - r) + b } else { (b - r) + a }
-            }
-            FOp::Sub => {
-                // Same as add with b negated.
-                let nb = -b;
-                if a.abs() >= nb.abs() { (a - r) + nb } else { (nb - r) + a }
-            }
-            // r = a*b; error = fma(a, b, -r).
-            FOp::Mul => libm::fma(a, b, -r),
-            // r = a/b; residual = fma(-r, b, a). Nonzero => inexact.
-            FOp::Div if b != 0.0 => libm::fma(-r, b, a),
-            FOp::Div => 0.0,
-        };
-        if err != 0.0 { flags |= FFLAG_NX; }
-    }
-    cpu.raise_fflags(flags);
-    cpu.write_f64_bits(rd, canonical_f64(r));
-}
-
-
+/// Two-operand `op` on `rs1` and `rs2` in single precision, written to `rd`.
 #[inline]
-fn f32_fma(cpu: &mut Cpu64, rd: u8, rs1: u8, rs2: u8, rs3: u8, neg: bool, sub: bool) {
-    let a_bits = cpu.read_f32_bits(rs1);
-    let b_bits = cpu.read_f32_bits(rs2);
-    let c_bits_raw = cpu.read_f32_bits(rs3);
-    // FNMADD is -(a*b) - c and FNMSUB is -(a*b) + c. Negating the
-    // operands, not the rounded result, gives the right sign for an exact
-    // zero result.
-    let a = f32::from_bits(a_bits);
-    let a = if neg { -a } else { a };
-    let b = f32::from_bits(b_bits);
-    let c = f32::from_bits(c_bits_raw);
-    let c = if sub != neg { -c } else { c };
-    let r = libm::fmaf(a, b, c);
-    let mut flags = 0u32;
-    if is_snan_f32(a_bits) || is_snan_f32(b_bits) || is_snan_f32(c_bits_raw) {
-        flags |= FFLAG_NV;
-    }
-    // 0 × ∞ in the multiply step is invalid, even when the addend is a
-    // quiet NaN.
-    if (a == 0.0 && b.is_infinite()) || (b == 0.0 && a.is_infinite()) {
-        flags |= FFLAG_NV;
-    }
-    // A NaN result from non-NaN operands is an invalid operation: 0 × ∞
-    // (above) or ∞ − ∞ in the addition step.
-    if r.is_nan() && !a.is_nan() && !b.is_nan() && !c.is_nan() {
-        flags |= FFLAG_NV;
-    }
-    if !r.is_nan() && !a.is_nan() && !b.is_nan() && !c.is_nan() {
-        let exact = libm::fma(a as f64, b as f64, c as f64);
-        if (r as f64) != exact { flags |= FFLAG_NX; }
-    }
-    cpu.raise_fflags(flags);
-    cpu.write_f32_bits(rd, canonical_f32(r));
+fn f32_op(cpu: &mut Cpu64, op: fp::Op, rd: u8, rs1: u8, rs2: u8, r: Round) {
+    let a = u128::from(cpu.read_f32_bits(rs1));
+    let b = u128::from(cpu.read_f32_bits(rs2));
+    let (bits, f) = fp::arith::<fp::F32>(op, a, b, 0, r);
+    cpu.raise_fflags(f);
+    cpu.write_f32_bits(rd, bits as u32);
+}
+
+/// Two-operand `op` on `rs1` and `rs2` in double precision, written to `rd`.
+#[inline]
+fn f64_op(cpu: &mut Cpu64, op: fp::Op, rd: u8, rs1: u8, rs2: u8, r: Round) {
+    let a = u128::from(cpu.read_f64_bits(rs1));
+    let b = u128::from(cpu.read_f64_bits(rs2));
+    let (bits, f) = fp::arith::<fp::F64>(op, a, b, 0, r);
+    cpu.raise_fflags(f);
+    cpu.write_f64_bits(rd, bits as u64);
+}
+
+/// Single-precision FMA: `(±a) * b + (±c)`, with `neg_ab` negating the
+/// product (FNMSUB, FNMADD) and `neg_c` the addend (FMSUB, FNMADD).
+/// Negating the operands rather than the rounded result gives an exact zero
+/// result the sign the spec requires.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn f32_fma(cpu: &mut Cpu64, rd: u8, rs1: u8, rs2: u8, rs3: u8, neg_ab: bool, neg_c: bool, r: Round) {
+    let a = cpu.read_f32_bits(rs1) ^ if neg_ab { 0x8000_0000 } else { 0 };
+    let b = cpu.read_f32_bits(rs2);
+    let c = cpu.read_f32_bits(rs3) ^ if neg_c { 0x8000_0000 } else { 0 };
+    let (bits, f) = fp::arith::<fp::F32>(fp::Op::MulAdd, a.into(), b.into(), c.into(), r);
+    cpu.raise_fflags(f);
+    cpu.write_f32_bits(rd, bits as u32);
+}
+
+/// Double-precision FMA; see [`f32_fma`].
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn f64_fma(cpu: &mut Cpu64, rd: u8, rs1: u8, rs2: u8, rs3: u8, neg_ab: bool, neg_c: bool, r: Round) {
+    let a = cpu.read_f64_bits(rs1) ^ if neg_ab { 1 << 63 } else { 0 };
+    let b = cpu.read_f64_bits(rs2);
+    let c = cpu.read_f64_bits(rs3) ^ if neg_c { 1 << 63 } else { 0 };
+    let (bits, f) = fp::arith::<fp::F64>(fp::Op::MulAdd, a.into(), b.into(), c.into(), r);
+    cpu.raise_fflags(f);
+    cpu.write_f64_bits(rd, bits as u64);
 }
 
 #[inline]
-fn f64_fma(cpu: &mut Cpu64, rd: u8, rs1: u8, rs2: u8, rs3: u8, neg: bool, sub: bool) {
-    let a_bits = cpu.read_f64_bits(rs1);
-    let b_bits = cpu.read_f64_bits(rs2);
-    let c_bits_raw = cpu.read_f64_bits(rs3);
-    // See `f32_fma`: negate the operands so an exact zero gets its sign
-    // from -(a*b) +/- c.
-    let a = f64::from_bits(a_bits);
-    let a = if neg { -a } else { a };
-    let b = f64::from_bits(b_bits);
-    let c = f64::from_bits(c_bits_raw);
-    let c = if sub != neg { -c } else { c };
-    let r = libm::fma(a, b, c);
-    let mut flags = 0u32;
-    if is_snan_f64(a_bits) || is_snan_f64(b_bits) || is_snan_f64(c_bits_raw) {
-        flags |= FFLAG_NV;
-    }
-    if (a == 0.0 && b.is_infinite()) || (b == 0.0 && a.is_infinite()) {
-        flags |= FFLAG_NV;
-    }
-    // ∞ − ∞ in the addition step.
-    if r.is_nan() && !a.is_nan() && !b.is_nan() && !c.is_nan() {
-        flags |= FFLAG_NV;
-    }
-    // NX detection: any rounding step that lost information.
-    //   ab_lo  = the exact rounding error of (a * b)
-    //   cnorm  = the exact rounding error of (ab_hi + c) via 2-sum
-    // If either is non-zero, the FMA's exact mathematical result isn't
-    // representable in f64, so NX must be set.
-    if !r.is_nan() && !r.is_infinite() && !a.is_nan() && !b.is_nan() && !c.is_nan() {
-        let ab_hi = a * b;
-        let ab_lo = libm::fma(a, b, -ab_hi);
-        let s = ab_hi + c;
-        let cnorm = if ab_hi.abs() >= c.abs() { (ab_hi - s) + c } else { (c - s) + ab_hi };
-        if cnorm != 0.0 || ab_lo != 0.0 {
-            flags |= FFLAG_NX;
-        }
-    }
-    cpu.raise_fflags(flags);
-    cpu.write_f64_bits(rd, canonical_f64(r));
+fn f32_to_int(cpu: &mut Cpu64, rd: u8, rs1: u8, signed: bool, width: usize, r: Round) {
+    let (v, f) = fp::to_int::<fp::F32>(u128::from(cpu.read_f32_bits(rs1)), signed, width, r);
+    cpu.raise_fflags(f);
+    cpu.set_x(rd, v);
+}
+
+#[inline]
+fn f64_to_int(cpu: &mut Cpu64, rd: u8, rs1: u8, signed: bool, width: usize, r: Round) {
+    let (v, f) = fp::to_int::<fp::F64>(u128::from(cpu.read_f64_bits(rs1)), signed, width, r);
+    cpu.raise_fflags(f);
+    cpu.set_x(rd, v);
+}
+
+#[inline]
+fn int_to_f32(cpu: &mut Cpu64, rd: u8, v: i128, r: Round) {
+    let (bits, f) = fp::from_int::<fp::F32>(v, r);
+    cpu.raise_fflags(f);
+    cpu.write_f32_bits(rd, bits as u32);
+}
+
+#[inline]
+fn int_to_f64(cpu: &mut Cpu64, rd: u8, v: i128, r: Round) {
+    let (bits, f) = fp::from_int::<fp::F64>(v, r);
+    cpu.raise_fflags(f);
+    cpu.write_f64_bits(rd, bits as u64);
 }
 
 /// Spec semantics for FMIN.S/FMAX.S: if either is NaN, return the non-NaN
@@ -1250,106 +1118,6 @@ fn fclass_f64(bits: u64) -> u64 {
         } else if sign { 2 } else { 5 }
     } else if sign { 1 } else { 6 };
     1u64 << bit
-}
-
-/// Representable range `[lo, hi)` of each FCVT-to-int target type. Every
-/// bound is a power of two (or zero), so it is exact in f64; the upper bound
-/// is exclusive because `MAX + 1` is the exact value, whereas `MAX as f64`
-/// rounds up to it for the 64-bit types.
-const FCVT_W_RANGE: (f64, f64) = (-2147483648.0, 2147483648.0);
-const FCVT_WU_RANGE: (f64, f64) = (0.0, 4294967296.0);
-const FCVT_L_RANGE: (f64, f64) = (-9223372036854775808.0, 9223372036854775808.0);
-const FCVT_LU_RANGE: (f64, f64) = (0.0, 18446744073709551616.0);
-
-/// Flags to raise for FCVT-to-int (RTZ): NV if `v` is NaN or infinite or
-/// its truncation falls outside `range`; else NX if a fractional part is
-/// discarded. `v` is the exact source value (f32 sources widen exactly).
-fn fcvt_flags(v: f64, range: (f64, f64)) -> u32 {
-    if v.is_nan() || v.is_infinite() { return FFLAG_NV; }
-    let truncated = libm::trunc(v);
-    if truncated < range.0 || truncated >= range.1 { return FFLAG_NV; }
-    if v != truncated { FFLAG_NX } else { 0 }
-}
-
-/// NX for an int -> float conversion: `rounded` is the converted float cast
-/// back to an integer (exact), `exact` the source integer.
-#[inline]
-fn int_cvt_nx(rounded: i128, exact: i128) -> u32 {
-    if rounded == exact { 0 } else { FFLAG_NX }
-}
-
-/// Flags for FCVT.S.D of a non-NaN `a` already rounded to `r`
-/// (nearest-even). NX when inexact; OF (with NX) when a finite input rounds
-/// to infinity; UF (with NX) when the result is tiny and inexact, with
-/// tininess detected after rounding as RISC-V specifies.
-fn f64_to_f32_flags(a: f64, r: f32) -> u32 {
-    if a.is_infinite() || f64::from(r) == a {
-        return 0;
-    }
-    if r.is_infinite() {
-        return FFLAG_OF | FFLAG_NX;
-    }
-    // Tiny after rounding: `a` rounded to 24 significant bits with an
-    // unbounded exponent lies below the smallest normal f32 (2^-126).
-    // Scaling by 2^64 is exact in f64 and moves values near 2^-126 into the
-    // f32 normal range, so the f32 cast rounds to 24 bits there.
-    const SCALE: f64 = 18446744073709551616.0; // 2^64
-    let m = a.abs();
-    let tiny = m < f64::from(f32::MIN_POSITIVE)
-        && ((m * SCALE) as f32) < f32::MIN_POSITIVE * (SCALE as f32);
-    if tiny { FFLAG_UF | FFLAG_NX } else { FFLAG_NX }
-}
-
-// ---- FCVT helpers. Truncate toward zero and clamp out-of-range values to
-// the target type's extrema per spec; NaN converts to the maximum value
-// (2^N-1 for unsigned, 2^(N-1)-1 for signed).
-fn f32_to_w(v: f32) -> i32 {
-    if v.is_nan() { return i32::MAX; }
-    if v >= i32::MAX as f32 { return i32::MAX; }
-    if v < i32::MIN as f32 { return i32::MIN; }
-    v as i32
-}
-fn f32_to_wu(v: f32) -> u32 {
-    if v.is_nan() { return u32::MAX; }
-    if v <= 0.0 { return 0; }
-    if v >= u32::MAX as f32 { return u32::MAX; }
-    v as u32
-}
-fn f32_to_l(v: f32) -> i64 {
-    if v.is_nan() { return i64::MAX; }
-    if v >= i64::MAX as f32 { return i64::MAX; }
-    if v < i64::MIN as f32 { return i64::MIN; }
-    v as i64
-}
-fn f32_to_lu(v: f32) -> u64 {
-    if v.is_nan() { return u64::MAX; }
-    if v <= 0.0 { return 0; }
-    if v >= u64::MAX as f32 { return u64::MAX; }
-    v as u64
-}
-fn f64_to_w(v: f64) -> i32 {
-    if v.is_nan() { return i32::MAX; }
-    if v >= i32::MAX as f64 { return i32::MAX; }
-    if v < i32::MIN as f64 { return i32::MIN; }
-    v as i32
-}
-fn f64_to_wu(v: f64) -> u32 {
-    if v.is_nan() { return u32::MAX; }
-    if v <= 0.0 { return 0; }
-    if v >= u32::MAX as f64 { return u32::MAX; }
-    v as u32
-}
-fn f64_to_l(v: f64) -> i64 {
-    if v.is_nan() { return i64::MAX; }
-    if v >= i64::MAX as f64 { return i64::MAX; }
-    if v < i64::MIN as f64 { return i64::MIN; }
-    v as i64
-}
-fn f64_to_lu(v: f64) -> u64 {
-    if v.is_nan() { return u64::MAX; }
-    if v <= 0.0 { return 0; }
-    if v >= u64::MAX as f64 { return u64::MAX; }
-    v as u64
 }
 
 #[inline]
