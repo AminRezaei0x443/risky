@@ -3,7 +3,7 @@
 Risky runs an untrusted RISC-V guest inside a trusted host process. This
 document describes what the runtime enforces, what it trusts without checking,
 how much of that is verified, what is known to be missing, and what comes next.
-Risky 0.9.0 is beta software. It has not been independently audited, and it is
+Risky 0.9 is beta software. It has not been independently audited, and it is
 not an end-to-end formally verified sandbox. A defect in Risky can expose the
 host process, so run hostile code inside an additional operating-system
 sandbox, such as a separate process with seccomp or a microVM.
