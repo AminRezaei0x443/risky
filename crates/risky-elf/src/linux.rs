@@ -64,10 +64,8 @@ pub(crate) fn setup_linux_stack<M: LoaderMemory>(
     // Place AT_RANDOM (16 bytes) first.
     str_top -= 16;
     let at_random = str_top;
-    for i in 0..16 {
-        mem.write_bytes_unchecked(at_random + i, &[0u8])
-            .map_err(LoadError::Mem)?;
-    }
+    mem.write_bytes_unchecked(at_random, &opts.at_random)
+        .map_err(LoadError::Mem)?;
 
     // Platform string.
     let platform_addr = push_cstr(mem, &mut str_top, b"riscv64")?;

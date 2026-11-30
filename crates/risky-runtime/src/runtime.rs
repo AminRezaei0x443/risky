@@ -659,7 +659,9 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
         cfg.manifest.validate(&cfg.caps)?;
         environment::validate(&cfg)?;
         let mut mem = ContigArena::new(cfg.mem_base, cfg.mem_size);
-        let (loaded, layout) = environment::load_memory(module, &cfg, &mut mem)?;
+        let mut syscalls = syscalls;
+        let at_random = if cfg.linux_stack { syscalls.at_random() } else { [0; 16] };
+        let (loaded, layout) = environment::load_memory(module, &cfg, &mut mem, at_random)?;
 
         let mut cpu = Cpu64::new();
         cpu.pc = if module.entry != 0 {
@@ -684,7 +686,6 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
         // Without this a custom handler saw `mmap_top = 0` and returned
         // `-4096` from guest `mmap` — which glibc-static uses as a valid
         // pointer, faulting early in startup.
-        let mut syscalls = syscalls;
         syscalls.configure_layout(
             layout.program_break,
             layout.brk_max,
@@ -731,7 +732,9 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
         cfg.manifest.validate(&cfg.caps)?;
         environment::validate(&cfg)?;
         let mut mem = SparsePages::new();
-        let (loaded, layout) = environment::load_memory(module, &cfg, &mut mem)?;
+        let mut syscalls = syscalls;
+        let at_random = if cfg.linux_stack { syscalls.at_random() } else { [0; 16] };
+        let (loaded, layout) = environment::load_memory(module, &cfg, &mut mem, at_random)?;
 
         let mut cpu = Cpu64::new();
         cpu.pc = if module.entry != 0 {
@@ -751,7 +754,6 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
             RunMode::Userspace => None,
         };
 
-        let mut syscalls = syscalls;
         syscalls.configure_layout(
             layout.program_break,
             layout.brk_max,
@@ -813,7 +815,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
             t.on_cap_check(&op, &decision);
         }
         match decision {
-            CapDecision::Allow => self.syscalls.host_alloc(len),
+            CapDecision::Allow => self.syscalls.host_alloc(&mut self.mem, len),
             // Halt degrades to a deny here: host_alloc happens outside a
             // run, so there is nothing to abort.
             CapDecision::Deny(_) | CapDecision::Halt(_) => Err(AllocError::Denied),
@@ -826,7 +828,7 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
     /// recent live allocation, so free in reverse allocation order;
     /// out-of-order frees leak address space for the runtime's lifetime.
     pub fn host_free(&mut self, addr: u64, len: u64) {
-        self.syscalls.host_free(addr, len);
+        self.syscalls.host_free(&mut self.mem, addr, len);
     }
 }
 

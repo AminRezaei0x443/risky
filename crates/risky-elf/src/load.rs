@@ -41,6 +41,10 @@ pub struct LoadOptions {
     /// as riscv-tests' physical-memory environment, which assume all memory
     /// is readable, writable, and executable. `None` uses the segment flags.
     pub uniform_permissions: Option<Perm>,
+    /// The 16 bytes written to the initial stack for `AT_RANDOM`, which C
+    /// libraries use to seed stack canaries and pointer guards. Used only
+    /// when `setup_linux_stack` is `true`.
+    pub at_random: [u8; 16],
 }
 
 impl Default for LoadOptions {
@@ -54,6 +58,7 @@ impl Default for LoadOptions {
             envp: Vec::new(),
             hwcap: HWCAP_IMAC,
             uniform_permissions: None,
+            at_random: [0; 16],
         }
     }
 }
@@ -124,8 +129,8 @@ pub struct LoadedImage {
 /// # Linux initial stack
 ///
 /// With the `linux` feature, the loader writes, from `stack_top` rounded
-/// down to 16 bytes towards lower addresses: 16 `AT_RANDOM` bytes (all
-/// zero), the string `"riscv64"`, the environment strings, and the argument
+/// down to 16 bytes towards lower addresses: the 16
+/// [`at_random`](LoadOptions::at_random) bytes, the string `"riscv64"`, the environment strings, and the argument
 /// strings, each NUL-terminated. Below those, at a 16-byte-aligned
 /// `initial_sp`, it writes `argc`, the argv pointers and a null pointer,
 /// the envp pointers and a null pointer, and these auxiliary-vector pairs:

@@ -17,7 +17,7 @@ use core::cell::Cell;
 use risky_core::{GuestMemory, LoaderMemory, MemFault, Perm};
 
 /// One contiguous region with a single permission set.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Region {
     start: u64,
     end: u64, // exclusive
@@ -180,6 +180,11 @@ pub struct ContigArena {
     /// [`jit_load_size`](Self::jit_load_size) is 0.
     pub jit_load_host_ptr: *mut u8,
 }
+
+/// Most regions a [`ContigArena`] holds after
+/// [`protect_range`](ContigArena::protect_range): Linux's default
+/// `vm.max_map_count` is close to this.
+pub const MAX_REGIONS: usize = 65_536;
 
 // SAFETY: `jit_fast_host_ptr` and `jit_load_host_ptr` are null or point into
 // the heap buffer of `bytes`, which `self` owns and never resizes. Moving the
@@ -373,6 +378,100 @@ impl ContigArena {
             }
         }
         Err(MemFault::OutOfBounds { addr, len: len as u64 })
+    }
+
+    /// Give every byte of `[addr, addr + len)` the permissions `perm`,
+    /// splitting regions at the range's ends as needed, as `mprotect` does.
+    /// Contents are not changed. `len == 0` does nothing.
+    ///
+    /// Afterwards adjacent regions with equal permissions are merged into
+    /// one, so the region table stays small across repeated calls. A later
+    /// [`protect`](Self::protect), which needs exact region bounds, must use
+    /// the merged bounds.
+    ///
+    /// # Errors
+    ///
+    /// - [`MemFault::OutOfBounds`] if `addr + len` overflows, or if the
+    ///   change would need more than [`MAX_REGIONS`] regions.
+    /// - [`MemFault::PermissionDenied`] with `addr` set to the first unmapped
+    ///   byte, `want: perm`, and `have: Perm::NONE` if any byte of the range
+    ///   is unmapped.
+    ///
+    /// The region table is unchanged on error.
+    pub fn protect_range(&mut self, addr: u64, len: u64, perm: Perm) -> Result<(), MemFault> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = addr.checked_add(len).ok_or(MemFault::OutOfBounds { addr, len })?;
+        self.check_covered(addr, end, perm)?;
+        let mut out: Vec<Region> = Vec::with_capacity(self.regions.len() + 2);
+        let mut push = |r: Region| {
+            if r.start == r.end {
+                return; // an empty region grants nothing
+            }
+            match out.last_mut() {
+                Some(last) if last.end == r.start && last.perm == r.perm => last.end = r.end,
+                _ => out.push(r),
+            }
+        };
+        for r in &self.regions {
+            if r.end <= addr || r.start >= end || r.perm == perm {
+                push(*r);
+                continue;
+            }
+            if r.start < addr {
+                push(Region { start: r.start, end: addr, perm: r.perm });
+            }
+            push(Region { start: r.start.max(addr), end: r.end.min(end), perm });
+            if r.end > end {
+                push(Region { start: end, end: r.end, perm: r.perm });
+            }
+        }
+        if out.len() > MAX_REGIONS {
+            return Err(MemFault::OutOfBounds { addr, len });
+        }
+        self.regions = out;
+        self.invalidate_cache();
+        Ok(())
+    }
+
+    /// Set every byte of `[addr, addr + len)` to zero, whatever its
+    /// permissions. `len == 0` does nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`MemFault::OutOfBounds`] if `addr + len` overflows, and
+    /// [`MemFault::PermissionDenied`] with `have: Perm::NONE` at the first
+    /// unmapped byte if any byte of the range is unmapped. Nothing is written
+    /// on error.
+    pub fn zero_range(&mut self, addr: u64, len: u64) -> Result<(), MemFault> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = addr.checked_add(len).ok_or(MemFault::OutOfBounds { addr, len })?;
+        self.check_covered(addr, end, Perm::W)?;
+        let off = self.offset_of(addr, len)?;
+        self.bytes[off..off + len as usize].fill(0);
+        Ok(())
+    }
+
+    /// `Ok` if mapped regions cover every byte of `[addr, end)`; otherwise
+    /// `PermissionDenied` at the first uncovered byte, reporting `want`.
+    fn check_covered(&self, addr: u64, end: u64, want: Perm) -> Result<(), MemFault> {
+        let mut cur = addr;
+        for r in &self.regions {
+            if r.end <= cur || r.start == r.end {
+                continue;
+            }
+            if r.start > cur {
+                break;
+            }
+            cur = r.end;
+            if cur >= end {
+                return Ok(());
+            }
+        }
+        Err(MemFault::PermissionDenied { addr: cur, want, have: Perm::NONE })
     }
 
     /// Host-side write of `src` at `addr` that ignores the region table and
@@ -608,6 +707,14 @@ impl GuestMemory for ContigArena {
     }
 
     #[inline]
+    fn protect_range(&mut self, addr: u64, len: u64, perm: Perm) -> Result<(), MemFault> {
+        ContigArena::protect_range(self, addr, len, perm)
+    }
+
+    fn zero_range(&mut self, addr: u64, len: u64) -> Result<(), MemFault> {
+        ContigArena::zero_range(self, addr, len)
+    }
+
     fn fetch_u16(&self, addr: u64) -> Result<u16, MemFault> {
         if addr & 1 != 0 {
             return Err(MemFault::Misaligned { addr, len: 2 });
@@ -642,6 +749,105 @@ impl LoaderMemory for ContigArena {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `protect_range` against a per-byte model: after random maps and
+    /// permission changes, every byte's permission matches, the table stays
+    /// sorted, disjoint, and non-empty, and is coalesced after each
+    /// `protect_range`, and the native load and
+    /// store spans are runs of readable and read-write bytes.
+    #[test]
+    fn protect_range_matches_a_byte_model() {
+        const N: usize = 64;
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut rnd = move |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        let rounds = if cfg!(miri) { 20 } else { 2_000 };
+        for _ in 0..rounds {
+            let mut a = ContigArena::new(0, N);
+            let mut model: [Option<Perm>; N] = [None; N];
+            for _ in 0..12 {
+                let start = rnd(N as u64);
+                let len = rnd(N as u64 - start) + 1;
+                let perm = Perm(rnd(8) as u8);
+                let (lo, hi) = (start as usize, (start + len) as usize);
+                let mut coalesced = false;
+                if rnd(3) == 0 {
+                    let ok = a.map(start, len as usize, perm).is_ok();
+                    assert_eq!(ok, model[lo..hi].iter().all(Option::is_none));
+                    if ok {
+                        model[lo..hi].iter_mut().for_each(|m| *m = Some(perm));
+                    }
+                } else {
+                    let r = a.protect_range(start, len, perm);
+                    if let Some(i) = model[lo..hi].iter().position(Option::is_none) {
+                        assert_eq!(r, Err(MemFault::PermissionDenied { addr: (lo + i) as u64, want: perm, have: Perm::NONE }));
+                    } else {
+                        r.unwrap();
+                        coalesced = true;
+                        model[lo..hi].iter_mut().for_each(|m| *m = Some(perm));
+                    }
+                }
+                for (i, m) in model.iter().enumerate() {
+                    let have = a.region_at(i as u64).map(|r| r.perm);
+                    assert_eq!(have, *m, "byte {i}");
+                }
+                for w in a.regions.windows(2) {
+                    assert!(w[0].end <= w[1].start, "sorted and disjoint");
+                    // `map` does not merge; `protect_range` merges the whole table.
+                    let mergeable = w[0].end == w[1].start && w[0].perm == w[1].perm;
+                    assert!(!(coalesced && mergeable), "coalesced: {:?}", a.regions);
+                }
+                assert!(a.regions.iter().all(|r| r.start < r.end));
+                let span_ok = |base: u64, size: u64, want: Perm| {
+                    (base..base + size).all(|i| model[i as usize].is_some_and(|p| p.contains(want)))
+                };
+                assert!(span_ok(a.jit_fast_base, a.jit_fast_size, Perm::RW));
+                assert!(span_ok(a.jit_load_base, a.jit_load_size, Perm::R));
+            }
+        }
+    }
+
+    #[test]
+    fn protect_range_splits_and_rejoins() {
+        let mut a = ContigArena::new(0x1000, 0x4000);
+        a.map(0x1000, 0x4000, Perm::RW).unwrap();
+        a.write_u8(0x2000, 7).unwrap();
+        a.protect_range(0x2000, 0x1000, Perm::R).unwrap();
+        assert_eq!(a.regions.len(), 3);
+        assert!(a.write_u8(0x2000, 1).is_err());
+        assert_eq!(a.read_u8(0x2000), Ok(7));
+        // The native store span avoids the read-only page.
+        assert_eq!((a.jit_fast_base, a.jit_fast_size), (0x3000, 0x2000));
+        a.protect_range(0x2000, 0x1000, Perm::RW).unwrap();
+        assert_eq!(a.regions.len(), 1);
+        assert_eq!((a.jit_fast_base, a.jit_fast_size), (0x1000, 0x4000));
+        // Unmapped bytes are rejected and change nothing.
+        let mut b = ContigArena::new(0, 0x3000);
+        b.map(0, 0x1000, Perm::RW).unwrap();
+        b.map(0x2000, 0x1000, Perm::RW).unwrap();
+        assert_eq!(
+            b.protect_range(0, 0x3000, Perm::R),
+            Err(MemFault::PermissionDenied { addr: 0x1000, want: Perm::R, have: Perm::NONE })
+        );
+        assert_eq!(b.read_u8(0), Ok(0));
+        assert!(b.write_u8(0, 1).is_ok());
+    }
+
+    #[test]
+    fn zero_range_ignores_permissions_but_needs_mappings() {
+        let mut a = ContigArena::new(0, 0x3000);
+        a.map(0, 0x2000, Perm::RW).unwrap();
+        a.write_u64(0x1ff8, u64::MAX).unwrap();
+        a.protect_range(0x1000, 0x1000, Perm::NONE).unwrap();
+        a.zero_range(0x1000, 0x1000).unwrap();
+        a.protect_range(0x1000, 0x1000, Perm::R).unwrap();
+        assert_eq!(a.read_u64(0x1ff8), Ok(0));
+        assert!(matches!(a.zero_range(0x1000, 0x2000), Err(MemFault::PermissionDenied { addr: 0x2000, .. })));
+    }
 
     #[test]
     fn map_then_rw() {

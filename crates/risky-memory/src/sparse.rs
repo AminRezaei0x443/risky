@@ -414,6 +414,36 @@ impl SparsePages {
         Ok(())
     }
 
+    /// Set every byte of `[addr, addr + len)` to zero, whatever the pages'
+    /// permissions. Every page the range touches must be mapped. A shared
+    /// page is copied first, as for guest writes. `len == 0` does nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`MemFault::OutOfBounds`] if `addr + len` overflows, and
+    /// [`MemFault::PermissionDenied`] with `have: Perm::NONE` at the start of
+    /// the first unmapped page. Nothing is written on error.
+    pub fn zero_range(&mut self, addr: u64, len: u64) -> Result<(), MemFault> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = addr.checked_add(len).ok_or(MemFault::OutOfBounds { addr, len })?;
+        let (first, last) = (addr >> PAGE_BITS, (end - 1) >> PAGE_BITS);
+        for pn in first..=last {
+            if !self.pages.contains_key(&pn) {
+                return Err(MemFault::PermissionDenied { addr: pn << PAGE_BITS, want: Perm::W, have: Perm::NONE });
+            }
+        }
+        const ZEROS: [u8; PAGE_SIZE as usize] = [0; PAGE_SIZE as usize];
+        let mut p = addr;
+        while p < end {
+            let chunk = (PAGE_SIZE - (p & PAGE_MASK)).min(end - p);
+            self.write_bytes_unchecked(p, &ZEROS[..chunk as usize])?;
+            p += chunk;
+        }
+        Ok(())
+    }
+
     // ---- internal helpers
 
     /// Look up a page by guest address. Uses the last-accessed cache.
@@ -600,6 +630,15 @@ impl GuestMemory for SparsePages {
     }
 
     #[inline]
+    fn protect_range(&mut self, addr: u64, len: u64, perm: Perm) -> Result<(), MemFault> {
+        let len = usize::try_from(len).map_err(|_| MemFault::OutOfBounds { addr, len })?;
+        SparsePages::protect(self, addr, len, perm)
+    }
+
+    fn zero_range(&mut self, addr: u64, len: u64) -> Result<(), MemFault> {
+        SparsePages::zero_range(self, addr, len)
+    }
+
     fn fetch_u16(&self, addr: u64) -> Result<u16, MemFault> {
         if addr & 1 != 0 {
             return Err(MemFault::Misaligned { addr, len: 2 });

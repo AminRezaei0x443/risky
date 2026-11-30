@@ -157,7 +157,7 @@ fn mmap_and_munmap_reject_overflowing_lengths() {
     // Unconfigured handler (mmap_top = mmap_floor = 0): used to underflow.
     let mut h = quiet();
     assert_eq!(call(&mut h, &mut mem, nr::MMAP, [0, 4096, 3, 0x22, u64::MAX, 0]), -ENOMEM);
-    assert!(h.host_alloc(1).is_err());
+    assert!(h.host_alloc(&mut mem, 1).is_err());
 
     let mut h = quiet();
     h.configure(0x10_0000, 0x20_0000, 0x30_0000, 0x40_0000);

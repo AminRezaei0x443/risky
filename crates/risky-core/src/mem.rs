@@ -190,6 +190,41 @@ pub trait GuestMemory {
         }
         Ok(())
     }
+
+    /// Give every byte of `[addr, addr + len)` the permissions `perm`, as
+    /// `mprotect` does. Syscall handlers call this to apply `mmap`,
+    /// `munmap`, and `mprotect` requests while the guest runs.
+    ///
+    /// Every byte of the range must already be mapped; contents are not
+    /// changed. `len == 0` does nothing.
+    ///
+    /// The default implementation changes nothing and returns `Ok(())`, so
+    /// a memory that does not override it ignores permission changes.
+    /// `ContigArena` and `SparsePages` in `risky-memory` override it.
+    fn protect_range(&mut self, addr: u64, len: u64, perm: Perm) -> Result<(), MemFault> {
+        let _ = (addr, len, perm);
+        Ok(())
+    }
+
+    /// Set every byte of `[addr, addr + len)` to zero whatever its
+    /// permissions, as the kernel does for a fresh anonymous mapping.
+    /// `len == 0` does nothing.
+    ///
+    /// The default implementation writes zeros with
+    /// [`write_bytes`](Self::write_bytes), so it requires [`Perm::W`] and
+    /// stops at the first fault. Implementations may override it with a
+    /// faster path that ignores permissions but still requires the range to
+    /// be mapped.
+    fn zero_range(&mut self, addr: u64, len: u64) -> Result<(), MemFault> {
+        const CHUNK: [u8; 256] = [0; 256];
+        let mut done = 0u64;
+        while done < len {
+            let n = (len - done).min(CHUNK.len() as u64);
+            self.write_bytes(addr.wrapping_add(done), &CHUNK[..n as usize])?;
+            done += n;
+        }
+        Ok(())
+    }
 }
 
 /// Mapping and initialization operations needed to load an executable into

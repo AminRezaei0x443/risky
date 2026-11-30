@@ -75,15 +75,28 @@ pub trait SyscallHandler {
     /// for typed calls into guest memory without requiring the guest to export
     /// an allocator. The default implementation returns
     /// [`AllocError::Unsupported`], so handlers that do not override it cannot
-    /// receive buffer arguments.
-    fn host_alloc(&mut self, _len: u64) -> Result<u64, AllocError> {
+    /// receive buffer arguments. `mem` is the guest's memory, so an
+    /// implementation can prepare the range (for example, zero it and make
+    /// it writable) as it would for a guest allocation.
+    fn host_alloc(&mut self, mem: &mut dyn GuestMemory, len: u64) -> Result<u64, AllocError> {
+        let _ = (mem, len);
         Err(AllocError::Unsupported)
     }
 
     /// Release the `len` bytes at `addr` previously returned by
     /// [`host_alloc`](Self::host_alloc). The default implementation does
     /// nothing.
-    fn host_free(&mut self, _addr: u64, _len: u64) {}
+    fn host_free(&mut self, mem: &mut dyn GuestMemory, addr: u64, len: u64) {
+        let _ = (mem, addr, len);
+    }
+
+    /// The 16 bytes the Linux loader places on the initial stack for
+    /// `AT_RANDOM`, which C libraries use to seed stack canaries and pointer
+    /// guards. The runtime calls this once, before loading the program. The
+    /// default implementation returns zeros.
+    fn at_random(&mut self) -> [u8; 16] {
+        [0; 16]
+    }
 
     /// Receive the guest memory layout computed by the loader: the initial
     /// program break `brk_base`, the highest allowed program break `brk_max`,
