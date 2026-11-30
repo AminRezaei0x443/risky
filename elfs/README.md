@@ -37,21 +37,19 @@ cargo run -p risky-cli -- run \
 
 ### Building `musl_hello`
 
-Requires Zig (`brew install zig`). Cache uses a project-local `.zig-cache`
-to avoid touching `~/.cache/zig`:
+The binary is not committed, because it contains musl; build it with Zig. CI
+uses Zig 0.14.1 from the `ziglang` package on PyPI:
 
 ```sh
-cd elfs/musl_hello
-ZIG_GLOBAL_CACHE_DIR=$PWD/.zig-cache \
-ZIG_LOCAL_CACHE_DIR=$PWD/.zig-cache \
-zig cc -target riscv64-linux-musl \
-       -mcpu=generic_rv64+m+a+c-d-f \
-       -static -O2 \
-       -o musl_hello main.c
+bash elfs/musl_hello/build.sh                      # zig on PATH
+python3 -m pip install ziglang==0.14.1
+ZIG="python3 -m ziglang" bash elfs/musl_hello/build.sh
 ```
 
-The target flags above select the integer/atomic/compressed instruction subset
-and a soft-float ABI. The runtime also implements floating-point instructions;
+The script keeps Zig's cache in a project-local `.zig-cache`.
+
+The script selects the integer, atomic, and compressed instruction subset and a
+soft-float ABI. The runtime also implements floating-point instructions;
 this fixture deliberately exercises a smaller guest configuration.
 
 ## Assembly fixtures
