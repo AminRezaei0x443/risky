@@ -1,117 +1,63 @@
+<div align="center">
+
 # Risky
 
-Risky is an embeddable RISC-V userspace runtime for Rust. It executes guest ELF
-binaries with checked memory, configurable execution budgets, and explicit host
-operations. Use it to embed compiled tools or compatible Python and JavaScript
-interpreters in a Rust application.
+**Run untrusted RISC-V programs inside your Rust application, with checked memory, per-path permissions, and hard limits.**
 
-The default build provides reference and predecoded interpreters. Linux userspace
-compatibility and native compilation are optional. Risky runs compatible RISC-V
-programs; it does not provide a complete Linux operating system.
+[![crates.io](https://img.shields.io/crates/v/risky-runtime.svg)](https://crates.io/crates/risky-runtime)
+[![docs.rs](https://img.shields.io/docsrs/risky-runtime)](https://docs.rs/risky-runtime)
+[![CI](https://github.com/AminRezaei0x443/risky/actions/workflows/ci.yml/badge.svg)](https://github.com/AminRezaei0x443/risky/actions/workflows/ci.yml)
+[![Assurance](https://github.com/AminRezaei0x443/risky/actions/workflows/assurance.yml/badge.svg)](https://github.com/AminRezaei0x443/risky/actions/workflows/assurance.yml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-Risky 0.9.0 is experimental beta software. Agents develop the project with
-human supervision at each stage. Before 1.0.0, we plan broader testing under
-real workloads and stronger, reproducible verification of the runtime.
+[Quick start](#quick-start) · [Roadmap](#roadmap) · [Security](SECURITY.md) · [Benchmarks](BENCHMARKS.md) · [ISA profile](docs/isa-profile.md)
 
-## Status
+</div>
 
-What works today:
+> [!NOTE]
+> Risky 0.9.0 is beta software, developed by agents with human supervision at each stage. It has not been independently audited. See [what is verified and what is trusted](SECURITY.md).
 
-- RV64IMAFDC userspace programs on three engines: a reference interpreter, a
-  predecoded interpreter, and a baseline JIT on x86-64 and AArch64. The
-  [ISA profile](docs/isa-profile.md) states exactly what is implemented.
-- A subset of Linux system calls, file access through mounted host directories
-  checked against per-path capabilities, and limits on instructions, system
-  calls, output, and wall time.
-- Snapshots, copy-on-write instances, typed calls into guest functions, audit
-  logs, signed tool packages, and an MCP gateway.
-- Conformance with the pinned riscv-tests on every engine, and with
-  riscv-arch-test against the Sail reference model apart from a tracked list
-  of deviations.
+## Why Risky
 
-Not supported yet:
+- **Sandboxed tools in your process.** Run compiled tools, MCP tools, or Python and JavaScript interpreters as RISC-V guests, with no VM, container, or KVM.
+- **Default-deny permissions.** File access is granted per path and per operation, and every permission decision can be recorded.
+- **Hard limits.** Bound instructions, system calls, output, and wall time for each run.
+- **Fast to start.** A new instance takes about 18 µs, and a copy-on-write clone about 4 µs.
+- **Checked against the spec.** Every engine is compared with the official RISC-V tests and the Sail reference model.
 
-- Floating-point rounding modes other than round-to-nearest-even, some
-  floating-point exception flags, and code modified at run time on the
-  predecoded and JIT engines. See the [known limitations](SECURITY.md#known-limitations).
-- Networking, threads, and child processes: the Linux adapter implements no
-  socket, `clone`, or `execve` calls.
-- Independent security audit and end-to-end proofs. See
-  [security and assurance](SECURITY.md) for what is verified.
+## At a glance
 
-## How Risky compares
+| Start, run, and exit a program that prints one line | Wall time | Peak memory |
+| --- | ---: | ---: |
+| `risky` CLI | **1.5 ms** | **2.4 MiB** |
+| Firecracker microVM, boot | 134 ms | 47 MiB |
+| Firecracker microVM, from a snapshot | 9.4 ms | 3.0 MiB |
 
-Measured on one host; see [benchmarks](BENCHMARKS.md) for method and data.
+A microVM runs guest code natively behind hardware virtualization; Risky emulates RISC-V inside the host process. Risky starts faster and sees every system call, but its isolation is weaker. Numbers, method, and comparisons with libriscv, ckb-vm, and QEMU are in [BENCHMARKS.md](BENCHMARKS.md).
 
-- **MicroVMs.** Starting a program that prints one line and exits takes 1.5 ms
-  and 2.4 MiB with the `risky` CLI, and 134 ms and 47 MiB as a Firecracker
-  microVM boot (9.4 ms from a snapshot). Inside an application, a new Risky
-  instance takes 18 µs and a copy-on-write clone 4 µs. A microVM runs guest
-  code natively and isolates it with hardware virtualization; Risky emulates
-  RISC-V inside the host process, so it starts faster and lets the host see
-  every system call, but its isolation is weaker.
-- **RISC-V emulators.** Risky's predecoded interpreter is 4 to 6 times slower
-  than libriscv's interpreter and faster than ckb-vm's. Risky's JIT is faster
-  than libriscv's interpreter and ckb-vm, and slower than QEMU's JIT on longer
-  programs.
+## Quick start
 
-## Roadmap
-
-Product:
-
-- Run MCP tools and tools authored by agents with explicit host permissions.
-- Embed Risky in reinforcement-learning environments that need sandboxed tool
-  execution.
-- Record which permissions a tool requested, received, and used, including
-  denials.
-- Prove artifact production with zkVMs such as SP1.
-
-Engine:
-
-- Implement floating-point rounding modes and the remaining exception flags.
-- Invalidate predecoded and compiled code on `FENCE.I`.
-- Close the interpreter performance gap with libriscv, and the JIT gap with
-  QEMU on compute-heavy code.
-- Add networking and process creation behind capabilities.
-
-Assurance:
-
-- Verify the runtime in layers, starting with instruction semantics against
-  Sail and guest memory confinement, then system calls, then the JIT. See the
-  [assurance roadmap](SECURITY.md#roadmap).
-
-## Why RISC-V?
-
-RISC-V lets Risky reuse native toolchains, ELF binaries, and supported Linux
-userspace interfaces. This gives us a route to ports that need the native
-register and memory model, including existing programs that would otherwise
-need work to target WebAssembly.
-
-RISC-V also gives us a path to proving artifact production with zkVMs such as
-[SP1](https://docs.succinct.xyz/). A tool built for the zkVM's supported ISA and
-host interface could prove that a particular computation produced a committed
-artifact digest.
-
-Predecoding and native compilation give us room to tune throughput and startup
-cost independently. See [benchmarks](BENCHMARKS.md) for measured tradeoffs.
-
-## Library usage
-
-The planned crates.io release uses the following dependencies.
+Add the runtime to a Rust project:
 
 ```toml
 [dependencies]
-risky-runtime = { version = "0.9.0", features = ["linux"] }
-risky-syscall = "0.9.0"
+risky-runtime = { version = "0.9", features = ["linux"] }
+risky-syscall = "0.9"
 ```
 
-The following program runs the [`file_io`](elfs/guests/file_io.c) guest, which
-copies `/data/in.txt` to `/data/out.txt` and then tries to open
-`/data/../../../etc/passwd`. Each grant names one path and the operations
-allowed on it: read and stat for the input, write for the output. The mount is
-writable, but the capabilities decide which paths the guest may open, write, or
-delete. A tracer records each permission decision, and the run has limits on
-instructions, syscalls, standard output and error bytes, and wall time.
+Or run an RV64 Linux binary from the command line:
+
+```sh
+cargo install risky-cli --features jit
+risky run guest.elf --engine jit
+```
+
+The CLI grants broad permissions for trusted local use. Embed the library to run untrusted code with explicit grants.
+
+<details>
+<summary><b>Example: a guest that may read one file and write another</b></summary>
+
+The [`file_io`](elfs/guests/file_io.c) guest copies `/data/in.txt` to `/data/out.txt`, then tries to open `/data/../../../etc/passwd`. Each grant names one path and the operations allowed on it. A tracer records every decision.
 
 ```rust,no_run
 //! Run a guest with file access scoped to two paths, then print the
@@ -216,9 +162,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-It is the [`permissions`](crates/risky-runtime/examples/permissions.rs) example.
-Build the guest with `bash elfs/guests/build.sh`, then run
-`cargo run -p risky-runtime --features linux --example permissions`:
+Build the guest with `bash elfs/guests/build.sh`, then run `cargo run -p risky-runtime --features linux --example permissions`:
 
 ```text
 allow openat
@@ -227,77 +171,121 @@ deny  openat: out of granted scope: openat path `/data/../../../etc/passwd` need
 out.txt: "hello from the host\n"
 ```
 
-The runtime normalizes `.` and `..` before comparing a path with the grants, so
-the escape attempt is checked as `/etc/passwd` and denied. The guest receives
-`-EPERM` and continues. Set `RuntimeConfig::halt_on_cap_deny` to end the run at
-the first denial instead. Reads and writes on an open descriptor are checked
-once, when the descriptor is opened. See
-[permissions](SECURITY.md#permissions) for what each
-capability enforces.
+Paths are normalized before they are checked, so the escape attempt is checked as `/etc/passwd` and denied. The guest gets `-EPERM`; set `RuntimeConfig::halt_on_cap_deny` to stop the run instead.
 
-For a custom guest ABI, omit `linux` and provide a `SyscallHandler` through
-`Runtime::instantiate_with` or `RuntimeBuilder::build_with`. With no features, the
-default handler denies all host calls, including exit. The
-[minimal integration tests](crates/risky-runtime/tests/minimal.rs) demonstrate a
-custom host-call implementation.
+</details>
 
-## Python and JavaScript
-
-The examples run actual RISC-V language interpreters and print a JSON report.
-They configure finite instruction, syscall, output, and wall-clock limits.
+<details>
+<summary><b>Python and JavaScript guests</b></summary>
 
 ```sh
-# Build CPython, then run the Python example.
-bash elfs/cpython/build.sh
+bash elfs/cpython/build.sh            # CPython 3.12
 cargo run --release -p risky-runtime --features linux --example python
 
-# Build QuickJS-NG, then run the JavaScript example.
-bash elfs/runtimes/build-quickjs.sh
+bash elfs/runtimes/build-quickjs.sh   # QuickJS-NG
 cargo run --release -p risky-runtime --features linux --example javascript
 ```
 
-Guest builds require cross-compilers; see the [Python instructions](examples/python/README.md)
-and [JavaScript instructions](examples/javascript/README.md). Add `jit` to the
-feature list for native acceleration on x86_64 or AArch64. Python mounts its
-standard library read-only. The JavaScript example exposes no host files.
+Guest builds need RISC-V cross-compilers; see the [Python](examples/python/README.md) and [JavaScript](examples/javascript/README.md) instructions. Add `jit` to the features for native speed on x86-64 and AArch64.
 
-## Features
+</details>
 
-| Feature | API and behavior |
-| --- | --- |
-| Default | Reference and predecoded interpreters, contiguous memory, ELF loading, host-call interface, limits, capability mediation, tracing |
-| `linux` | Linux initial stack, supported syscalls, and virtual filesystem adapter |
-| `jit` | Baseline native compilation and code caches on x86_64/AArch64 |
-| `sparse` | Sparse memory runtime constructors and copy-on-write pages |
-| `snapshot` | Linux runtime snapshots and restore; enables `linux` |
-| `typed` | Typed guest calls, buffer marshalling, and `declare_calls!` |
-| `audit` | Syscall records and hash-chained logs; replay also requires `linux` |
-| `image-cache` | Serialized `.risky` module images |
-| `cranelift` | Experimental trace, region, and AOT compilation on x86_64 |
-| `experimental-async` | Experimental cooperative execution APIs |
+## How it works
 
-`Engine::best()` selects the baseline JIT when available, otherwise the fast
-interpreter. `run_engine()` honors this choice; `run()` executes the reference
-interpreter directly. Execution limits are checked at engine checkpoints and
-cannot preempt a blocking host callback. See [security and assurance](SECURITY.md)
-for the trust boundary, enforcement limitations, and verification scope.
-
-## CLI
-
-```sh
-cargo run -p risky-cli --features jit -- run guest.elf --engine jit
+```mermaid
+flowchart LR
+    elf["Guest ELF<br/>(RV64IMAFDC)"] --> engine["Engine<br/>reference · predecoded · JIT"]
+    engine <--> mem["Guest memory<br/>bounds and permission checks"]
+    engine -- "system call" --> gate{"Capability<br/>check"}
+    gate -- allowed --> host["Linux adapter<br/>and host directories"]
+    gate -- denied --> deny["-EPERM, or stop the run"]
+    gate -. every decision .-> trail["Tracer and audit log"]
 ```
 
-The CLI grants permissive capabilities for trusted local workloads. Applications
-running untrusted guests should use the library and configure explicit grants.
+The default build includes both interpreters and a deny-all host interface. Optional features add the rest:
 
-## Development
+| Feature | Adds |
+| --- | --- |
+| `linux` | Linux process setup, the supported system calls, and host directory mounts |
+| `jit` | Baseline native compilation on x86-64 and AArch64 |
+| `sparse` | Sparse memory and copy-on-write instances |
+| `snapshot` | Snapshots and restore |
+| `typed` | Typed calls into guest functions (`declare_calls!`) |
+| `audit` | System call records and hash-chained audit logs |
+| `image-cache` | Precompiled `.risky` module images |
+| `cranelift`, `experimental-async` | Experimental compilation tiers and cooperative execution |
 
-Contributions are welcome. Start with a design proposal as described in the
-[contribution guide](CONTRIBUTING.md).
+## Roadmap
 
-Requires Rust 1.90 or later. A plain `cargo build` or `cargo test` selects
-`risky-runtime`; use `--workspace` to include every member.
+**Runtime**
+
+- [x] RV64IMAFDC userspace on three engines, with a JIT on x86-64 and AArch64
+- [x] Linux system call subset and host directory mounts
+- [x] Per-path, per-operation file permissions and execution limits
+- [x] Snapshots, copy-on-write instances, and typed guest calls
+- [x] Signed tool packages (capsules) and an MCP gateway
+- [x] Published on crates.io
+- [ ] All floating-point rounding modes and exception flags
+- [ ] Self-modifying code on the predecoded and JIT engines (`FENCE.I`)
+- [ ] Networking, threads, and child processes behind capabilities
+- [ ] Interpreter performance on par with libriscv, and JIT with QEMU
+
+**Agents and tools**
+
+- [x] Record every permission decision a tool triggers
+- [ ] Report which permissions a tool requested, received, and used
+- [ ] Sandboxed tool execution for reinforcement-learning environments
+- [ ] Proofs of tool output with RISC-V zkVMs such as [SP1](https://docs.succinct.xyz/)
+
+**Assurance**
+
+- [x] riscv-tests and riscv-arch-test against the Sail model on every engine
+- [x] Fuzzing, Kani proofs, TLA+ models, and Miri in CI
+- [ ] Prove the reference interpreter matches Sail, instruction by instruction
+- [ ] Contracts for every system call, checked against real Linux
+- [ ] Validate JIT output against the reference semantics
+- [ ] Independent security audit, then a stable 1.0
+
+Details are in the [assurance roadmap](SECURITY.md#roadmap).
+
+## Why RISC-V
+
+- **Real programs.** Existing toolchains, ELF binaries, and Linux userspace interfaces work, including code that would need porting to target WebAssembly.
+- **Verifiable.** A small, open ISA with an official formal model (Sail) to check against.
+- **Provable.** zkVMs such as SP1 run RISC-V, a path to proving that a tool produced a given result.
+
+## Documentation
+
+| | |
+| --- | --- |
+| [SECURITY.md](SECURITY.md) | Trust boundary, what is enforced, known limitations, and verification status |
+| [BENCHMARKS.md](BENCHMARKS.md) | Measurements and comparisons with microVMs and other emulators |
+| [docs/isa-profile.md](docs/isa-profile.md) | Exactly which parts of RISC-V are implemented |
+| [docs.rs/risky-runtime](https://docs.rs/risky-runtime) | API reference |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | How to propose and contribute changes |
+
+## Crates
+
+| Crate | Role |
+| --- | --- |
+| [`risky-runtime`](https://crates.io/crates/risky-runtime) | The embedding API: modules, instances, limits, and permissions |
+| [`risky-syscall`](https://crates.io/crates/risky-syscall) | Linux userspace adapter and virtual filesystems |
+| [`risky-core`](https://crates.io/crates/risky-core) | CPU state, decoder, and interpreters |
+| [`risky-memory`](https://crates.io/crates/risky-memory) | Contiguous and sparse guest memory |
+| [`risky-elf`](https://crates.io/crates/risky-elf) | ELF parsing and loading |
+| [`risky-jit`](https://crates.io/crates/risky-jit) | Native code generation |
+| [`risky-capsule`](https://crates.io/crates/risky-capsule) | Signed tool packages and policy |
+| [`risky-gateway`](https://crates.io/crates/risky-gateway) | MCP gateway for capsules |
+| [`risky-cli`](https://crates.io/crates/risky-cli) | The `risky` command |
+
+## Contributing
+
+Contributions are welcome. Start with a short design proposal, under 300 lines, in `design/`; see the [contribution guide](CONTRIBUTING.md).
+
+<details>
+<summary><b>Development commands</b></summary>
+
+Requires Rust 1.90 or later.
 
 ```sh
 bash scripts/check-minimal.sh
@@ -306,31 +294,9 @@ cargo test --workspace --features risky-runtime/linux,risky-runtime/jit,risky-ru
 cargo doc --workspace --no-deps --open
 ```
 
-Cargo unifies features across a workspace build, so the minimal dependency check
-runs separately. Some guest and conformance tests need external fixtures and skip
-when they are absent. Dedicated CI jobs require their language fixtures.
+Some guest and conformance tests need external fixtures and skip when they are absent.
 
-Rust API documentation lives alongside the implementation. Current measurements,
-workload definitions, and reproduction commands are in [BENCHMARKS.md](BENCHMARKS.md).
-
-## Workspace
-
-| Crate | Responsibility |
-| --- | --- |
-| `risky-core` | CPU state, decoding, interpreters, and memory/host contracts |
-| `risky-memory` | Contiguous and optional sparse guest memory |
-| `risky-elf` | ELF parsing, loading, and optional Linux process setup |
-| `risky-runtime` | Modules, instances, limits, mediation, and optional embedding APIs |
-| `risky-syscall` | Linux userspace adapter and virtual filesystems |
-| `risky-jit` | Native compilation and executable memory |
-| `risky-capsule` | Signed tool packages, manifests, policy, and registry support |
-| `risky-gateway` | MCP gateway for capsule execution |
-| `risky-cli` | Command-line ELF runner |
-| `risky-experiments` | Standalone scheduler, signal, networking, and gas models |
-
-Comparisons with other runtimes live in separate lab workspaces:
-[RISC-V emulators](lab/runtime-comparisons/README.md) and
-[microVMs](lab/microvm-comparison/README.md).
+</details>
 
 ## License
 
