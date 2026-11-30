@@ -647,10 +647,12 @@ def run_isla(args, template, cache):
     path = os.path.join(cache, key + ".out") if cache else None
     if path and os.path.exists(path):
         return open(path).read()
-    out = subprocess.run(cmd, capture_output=True, text=True, timeout=1800).stdout
+    run = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    if run.returncode != 0 or "(trace" not in run.stdout:
+        sys.exit(f"isla-footprint failed for {template} (exit {run.returncode}):\n{run.stderr[-4000:]}")
     if path:
-        open(path, "w").write(out)
-    return out
+        open(path, "w").write(run.stdout)
+    return run.stdout
 
 
 def rust_ident(name):
