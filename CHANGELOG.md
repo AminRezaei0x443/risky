@@ -51,6 +51,15 @@
   In that mode absolute symbolic links are refused. It also limits open files
   per mount (`max_open_files`, default 256).
 
+### Fuzzing
+
+- New targets: `sparse_ops`, `syscall_args`, `hostdir_paths`, `jit_cache`,
+  and `risky_image`; `arena_ops` covers `protect_range` and `zero_range`.
+  ClusterFuzzLite runs every target nightly.
+- Fixed: a corrupt JIT cache file could make the host allocate hundreds of
+  gigabytes; `.risky` images are checked against their ELF's segments; `mmap`
+  always zeroes and always applies `prot`.
+
 ### Breaking API changes
 
 - `risky_core::Instr`: the 36 floating-point variants that round have a new

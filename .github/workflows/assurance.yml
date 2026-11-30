@@ -61,7 +61,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [decode, elf_parse, module_from_elf, elf_load, arena_ops, engine_diff, capsule_decode]
+        target: [decode, elf_parse, module_from_elf, elf_load, arena_ops, engine_diff, capsule_decode, sparse_ops, syscall_args, hostdir_paths, jit_cache, risky_image]
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust nightly, cargo-fuzz, and the RISC-V toolchain
@@ -77,7 +77,7 @@ jobs:
         run: |
           args="-max_total_time=120"
           if [ "${{ matrix.target }}" = decode ]; then args="$args -max_len=4"; fi
-          cargo +"$NIGHTLY" fuzz run "${{ matrix.target }}" -- $args
+          cargo +"$NIGHTLY" fuzz run "${{ matrix.target }}" -- $args -rss_limit_mb=2048
       - name: Keep failing inputs
         if: failure()
         uses: actions/upload-artifact@v4

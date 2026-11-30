@@ -42,3 +42,12 @@ printf '\x00\x08\x18\x03\x00\x00\x00\x00\x00\x00\x00\x00'\
 '\x03\x08\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00'\
 '\x01\x08\x18\x01\x00\x00\x00\x00\x00\x00\x00\x00'\
 '\x02\x08\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00' > fuzz/corpus/arena_ops/map-write-protect
+
+# Module images and JIT cache files, written by the runtime from the fixtures
+# (the cache files are prefixed with their 32-byte module hash).
+cargo run --locked -q -p risky-runtime --example fuzz_seeds --features linux,jit,image-cache -- \
+    fuzz/corpus $fixtures elfs/bench/target/riscv64imac-unknown-none-elf/release/sha256_1mib
+
+# syscall_args, hostdir_paths, and sparse_ops take structured inputs that
+# any byte string decodes to, and start from an empty corpus.
+mkdir -p fuzz/corpus/syscall_args fuzz/corpus/hostdir_paths fuzz/corpus/sparse_ops

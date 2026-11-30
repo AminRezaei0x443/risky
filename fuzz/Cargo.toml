@@ -13,7 +13,7 @@ risky-elf = { path = "../crates/risky-elf", features = ["linux"] }
 risky-core = { path = "../crates/risky-core" }
 risky-runtime = { path = "../crates/risky-runtime", features = ["jit", "image-cache", "linux"] }
 risky-syscall = { path = "../crates/risky-syscall" }
-risky-memory = { path = "../crates/risky-memory" }
+risky-memory = { path = "../crates/risky-memory", features = ["sparse"] }
 risky-capsule = { path = "../crates/risky-capsule" }
 
 [[bin]]
