@@ -207,7 +207,7 @@ linked to it. See [`tools/tla/README.md`](tools/tla/README.md).
 | FP flag vectors | Results and exception flags of individual instructions, with expected values from Sail | Division, conversions, FMA, and conversion bounds |
 | Host FPU oracle | Results and exception flags of every rounding F and D operation against x86 SSE and FMA3 in four rounding modes | Random operands weighted toward subnormals, range edges, and exact cases; RMM is checked by riscv-arch-test only |
 | Differential runner | Outcome, complete trap value, registers, PC, `instret`, `fcsr`, all guest memory, and captured output across engines | riscv-tests and local fixtures |
-| RV64 Linux 6.12 under QEMU | Results of 117 system call cases, run as PID 1 on a real kernel and under `LinuxLike` | Every handled call; 109 cases match and 8 documented deviations are checked exactly. See [docs/syscalls.md](docs/syscalls.md) |
+| RV64 Linux 6.12 under QEMU | Results of 118 system call cases, run as PID 1 on a real kernel and under `LinuxLike` | Every handled call; 110 cases match and 8 documented deviations are checked exactly. See [docs/syscalls.md](docs/syscalls.md) |
 | TLA+ trace replay | 600 random `DescriptorLifecycle` behaviors, refused attempts included, performed as real calls | Outcomes, assigned descriptors, and host file effects |
 | Fuzzing | Twelve targets with models, round trips, or a second implementation as oracles, run for two minutes each on every pull request and for an hour each night with ClusterFuzzLite | See [`fuzz/README.md`](fuzz/README.md) for coverage of each target |
 | Miri | Undefined behavior in unit tests | `risky-memory`, `risky-core`, and `risky-elf` |

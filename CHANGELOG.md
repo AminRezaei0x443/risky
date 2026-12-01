@@ -63,7 +63,7 @@
 ### System calls
 
 - Every handled call has a written contract ([docs/syscalls.md](docs/syscalls.md)),
-  compared in CI with a real RV64 Linux kernel booted under QEMU: 109 of 117
+  compared in CI with a real RV64 Linux kernel booted under QEMU: 110 of 118
   probe cases match and 8 deviations are documented.
 - Behavior now matching Linux: descriptors are the lowest free number;
   `getdents64` lists `.` and `..`; `readv` reads (it returned `EAGAIN`) and
@@ -73,6 +73,11 @@
   sigset or robust-list sizes are `EINVAL`; `FUTEX_WAKE` returns 0; `mmap`
   ignores unknown `prot` bits and `mprotect` accepts `PROT_SEM`.
 - `DescriptorLifecycle` TLA+ behaviors are replayed against the runtime.
+- Fixed: file `readv` and `writev` went on to the next buffer after
+  transferring only the first 1 MiB of a larger one, so the returned count
+  described other bytes than those transferred; they now stop there.
+  `getdents64` started over with `.` and `..` when called again after the
+  end of a directory; it now returns 0 until the descriptor is rewound.
 
 ### Breaking API changes
 

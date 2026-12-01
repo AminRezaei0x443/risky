@@ -278,6 +278,8 @@ static void files(void) {
             while (names[i][k] && names[i][k] == names[j][k]) k++;
             if ((u8)names[i][k] > (u8)names[j][k]) { char t[16]; for (int c = 0; c < 16; c++) t[c] = names[i][c], names[i][c] = names[j][c], names[j][c] = t[c]; }
         }
+    // The loop above ended at end of directory; a further call stays there.
+    result("getdents64.after_eof", S3(NR_GETDENTS64, fd, dents, sizeof dents));
     begin("getdents64.names"); put_num(n);
     for (int i = 0; i < count; i++) { put(" "); put(names[i]); }
     put("\n");

@@ -63,11 +63,11 @@ listed deviations in
 | --- | --- | --- |
 | `openat` (56) | The backend's result. Descriptors are the lowest free number of 3 or more. `-EFAULT` or `-EINVAL` for an unreadable or overlong path. | Matches (`openat.*`), except an unreadable path, which the mediator denies with `-EPERM` (deviation). |
 | `close` (57) | 0 for fds 0 to 2, which stay open; otherwise the backend's result (`-EBADF` for a closed fd). | Matches (`close`, `close.again`). |
-| `read` (63), `readv` (65) | Up to 1 MiB per call (per buffer for `readv`) from the backend; `-EAGAIN` for fd 0; `-EISDIR` for a directory; `-EBADF` for a write-only or closed fd; `-EFAULT` for an unwritable buffer. | Matches (`read.*`, `readv.file`). fd 0 is not compared (it blocks on a console). |
-| `write` (64), `writev` (66) | fds 1 and 2 are captured as described above; other fds go to the backend (`-EBADF` for a read-only fd). `-EFAULT` for unreadable buffers; `-EINVAL` for more than 1024 iovecs. | Matches (`write.*`, `writev.*`). |
+| `read` (63), `readv` (65) | Up to 1 MiB per call (per buffer for `readv`, which stops at the first buffer it does not fill) from the backend; `-EAGAIN` for fd 0; `-EISDIR` for a directory; `-EBADF` for a write-only or closed fd; `-EFAULT` for an unwritable buffer. | Matches (`read.*`, `readv.file`). fd 0 is not compared (it blocks on a console). |
+| `write` (64), `writev` (66) | fds 1 and 2 are captured as described above; other fds go to the backend, up to 1 MiB per buffer, and `writev` stops at the first buffer it does not write in full (`-EBADF` for a read-only fd). `-EFAULT` for unreadable buffers; `-EINVAL` for more than 1024 iovecs. | Matches (`write.*`, `writev.*`). |
 | `lseek` (62) | `-ESPIPE` for fds 0 to 2; otherwise the new offset; `-EINVAL` for a negative offset or unknown `whence`. | Matches (`lseek.*`). |
 | `fstat` (80), `newfstatat` (79) | Type and permission bits (`S_IFDIR | 0755` or `S_IFREG | 0644`), size, and inode; other fields zero. `AT_EMPTY_PATH` stats the descriptor. | Type, mode, and file size match (`fstat.*`, `newfstatat.*`); directory sizes and other fields are not compared. |
-| `getdents64` (61) | `linux_dirent64` records, starting with `.` and `..`, across as many calls as needed; `-EINVAL` if the buffer cannot hold the next entry. | Matches (`getdents64.*`). |
+| `getdents64` (61) | `linux_dirent64` records, starting with `.` and `..`, across as many calls as needed, then 0 until `lseek` rewinds the descriptor; `-EINVAL` if the buffer cannot hold the next entry. | Matches (`getdents64.*`). |
 | `unlinkat` (35) | The backend's result: `-EISDIR`, `-ENOTDIR`, `-ENOTEMPTY`, `-ENOENT` as on Linux; `-EINVAL` for flags other than `AT_REMOVEDIR`. | Matches (`unlinkat.*`). |
 | `readlinkat` (78) | `-EINVAL`. | Matches for a non-link (`readlinkat.not_a_link`); symbolic links are not readable. |
 | `getcwd` (17) | `"/"` and 2, or `-ERANGE` for a buffer under 2 bytes. | Matches (`getcwd.*`). |
@@ -90,7 +90,7 @@ listed deviations in
 
 - **Against Linux.** `scripts/linux-diff.sh` boots the probe as PID 1 of a
   pinned Debian kernel (6.12.117, by SHA-256) under `qemu-system-riscv64`
-  and compares its 117 cases with Risky's. 109 match; the 8 deviations above
+  and compares its 118 cases with Risky's. 110 match; the 8 deviations above
   are listed with reasons, and a listed case that starts matching fails the
   run. CI runs this on every change.
 - **Descriptor authorization.** `tla_traces.rs` replays 600 random behaviors

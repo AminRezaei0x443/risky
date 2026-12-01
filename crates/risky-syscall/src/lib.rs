@@ -711,7 +711,9 @@ impl LinuxLike {
             }
             cursor.pending.extend(entries);
             if cursor.pending.is_empty() {
-                self.dir_cursors.remove(&fd);
+                // End of directory. Keep the cursor (now past `.` and `..`)
+                // until a rewind or close, so later calls also return 0
+                // instead of starting over.
                 return 0;
             }
         }
@@ -800,16 +802,18 @@ impl LinuxLike {
             return -EBADF;
         }
         if fd > 2 {
-            // Files: one VirtualFs write per buffer, stopping at a short one.
+            // Files: one VirtualFs write per buffer. A write covers at most
+            // VFS_IO_MAX bytes, so stop at the first buffer not written in
+            // full: going on would skip the rest of it, and the count would
+            // describe bytes other than the ones written.
             let mut total = 0i64;
             for (base, len) in iovs {
-                let want = len.min(VFS_IO_MAX);
-                let r = self.sys_write(mem, fd, base, want);
+                let r = self.sys_write(mem, fd, base, len.min(VFS_IO_MAX));
                 if r < 0 {
                     return if total == 0 { r } else { total };
                 }
                 total += r;
-                if (r as u64) < want {
+                if (r as u64) < len {
                     break;
                 }
             }
@@ -1071,7 +1075,9 @@ impl LinuxLike {
                 return if total == 0 { r } else { total };
             }
             total += r;
-            if (r as u64) < len.min(VFS_IO_MAX) {
+            // Stop at the first buffer not filled: a read covers at most
+            // VFS_IO_MAX bytes (see `sys_writev`).
+            if (r as u64) < len {
                 break;
             }
         }
