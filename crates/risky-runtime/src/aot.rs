@@ -494,7 +494,7 @@ impl AotArtifact {
         }
         let artifact: Self =
             postcard::from_bytes(payload).map_err(|_| AotError::InvalidArtifact)?;
-        if artifact.abi != aot_abi() || artifact.module_hash != module_hash(module_bytes) {
+        if artifact.module_hash != module_hash(module_bytes) {
             return Err(AotError::InvalidArtifact);
         }
         validate_artifact(&artifact)?;
@@ -551,8 +551,9 @@ impl AotArtifact {
     ///
     /// # Errors
     ///
-    /// [`AotError::InvalidArtifact`] if the function table is invalid or the
-    /// installed entry PCs span more than 64 MiB; [`AotError::Exec`] if
+    /// [`AotError::InvalidArtifact`] if the artifact's ABI is not the current
+    /// one, the function table is invalid, or the installed entry PCs span
+    /// more than 64 MiB; [`AotError::Exec`] if
     /// executable memory cannot be allocated.
     pub fn install_with_min_guest_instructions(
         &self,
@@ -665,7 +666,14 @@ fn artifact_sequence() -> u64 {
     SEQUENCE.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Checks shared by [`AotArtifact::from_bytes`] and installation, so an
+/// artifact restored any other way (it implements `Deserialize`) is held to
+/// the same rules: the current ABI, which covers the data layout compiled
+/// code accesses, and a well-formed function table.
 fn validate_artifact(artifact: &AotArtifact) -> Result<(), AotError> {
+    if artifact.abi != aot_abi() {
+        return Err(AotError::InvalidArtifact);
+    }
     let mut entries = BTreeSet::new();
     for function in &artifact.functions {
         if function.start_pc >= function.end_pc
@@ -1041,7 +1049,8 @@ mod coverage_tests {
     }
 
     /// Images from an older ABI, or compiled against another data layout,
-    /// are rejected.
+    /// are rejected, whether loaded with `from_bytes` or restored otherwise
+    /// and installed directly.
     #[test]
     fn artifacts_with_another_abi_or_layout_are_rejected() {
         let module = b"exact guest bytes";
@@ -1050,6 +1059,7 @@ mod coverage_tests {
             let artifact = AotArtifact { abi: abi.clone(), module_hash: module_hash(module), functions: Vec::new() };
             let encoded = artifact.to_bytes().unwrap();
             assert!(matches!(AotArtifact::from_bytes(&encoded, module), Err(AotError::InvalidArtifact)), "{abi}");
+            assert!(matches!(artifact.install(), Err(AotError::InvalidArtifact)), "install: {abi}");
         }
     }
 

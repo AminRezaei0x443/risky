@@ -589,7 +589,9 @@ struct RegionRecordConfig {
 }
 
 const REGION_CACHE_MAGIC: &[u8; 8] = b"RCLIF001";
-const REGION_CACHE_ABI: &[u8] = b"risky-region-x86_64-v2-memhoist-cranelift-0.116";
+/// 3: the key also covers [`risky_jit::layout_fingerprint`], since region
+/// code embeds `Cpu64` and `ContigArena` field offsets.
+const REGION_CACHE_ABI: &[u8] = b"risky-region-x86_64-v3-memhoist-cranelift-0.116";
 const MAX_PERSISTED_REGION_BYTES: usize = 16 * 1024 * 1024;
 
 #[cfg(target_os = "linux")]
@@ -613,8 +615,21 @@ fn region_cache_key(
     instrs_per_iteration: u64,
     memory_hoist: bool,
 ) -> [u8; 32] {
+    region_cache_key_for(risky_jit::layout_fingerprint(), region, instrs_per_iteration, memory_hoist)
+}
+
+/// The cache key for code compiled against the data layout `layout` (see
+/// [`risky_jit::layout_fingerprint`]): a region compiled against another
+/// layout is a cache miss.
+fn region_cache_key_for(
+    layout: u64,
+    region: &RecordedRegion,
+    instrs_per_iteration: u64,
+    memory_hoist: bool,
+) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(REGION_CACHE_ABI);
+    hash.update(layout.to_le_bytes());
     hash.update(instrs_per_iteration.to_le_bytes());
     hash.update([u8::from(memory_hoist)]);
     hash.update(format!("{region:?}").as_bytes());
@@ -1056,4 +1071,30 @@ fn max_region_iteration_instrs(region: &RecordedRegion) -> Option<u64> {
         &blocks,
         &mut std::collections::HashMap::new(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn region() -> RecordedRegion {
+        RecordedRegion { head_pc: 0x1000, blocks: Vec::new() }
+    }
+
+    /// An entry written before the key covered the layout (ABI v2) is a
+    /// miss, and so is one compiled against another layout.
+    #[test]
+    fn region_cache_keys_depend_on_the_abi_and_layout() {
+        let current = region_cache_key(&region(), 64, true);
+        let mut old = Sha256::new();
+        old.update(b"risky-region-x86_64-v2-memhoist-cranelift-0.116");
+        old.update(64u64.to_le_bytes());
+        old.update([1u8]);
+        old.update(format!("{:?}", region()).as_bytes());
+        let old: [u8; 32] = old.finalize().into();
+        assert_ne!(current, old);
+        let other = region_cache_key_for(risky_jit::layout_fingerprint() ^ 1, &region(), 64, true);
+        assert_ne!(current, other);
+        assert_eq!(current, region_cache_key_for(risky_jit::layout_fingerprint(), &region(), 64, true));
+    }
 }
