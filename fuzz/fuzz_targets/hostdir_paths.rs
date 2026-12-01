@@ -11,7 +11,9 @@
 //!
 //! - no read returns the secret's contents, and no `statat` reports the
 //!   secret or its directory;
-//! - no directory listing names the secret;
+//! - no open reaches the secret or its directory, and no listing is of that
+//!   directory (both by inode: the mount may hold its own file named
+//!   `secret`, which inputs can create);
 //! - the directory outside the root is unchanged after every input;
 //! - both instances agree on whether each call succeeds, and return the same
 //!   data from reads and listings.
@@ -144,7 +146,16 @@ fuzz_target!(|ops: Vec<Op>| {
             let r: Result<Vec<u8>, ()> = match op {
                 Op::Open { path, flags } => {
                     let flags = FLAGS[usize::from(*flags) % FLAGS.len()];
-                    side.fs.openat(AT_FDCWD, &path.bytes(), flags, 0o644).map(|fd| side.fds.push(fd)).map(|()| Vec::new()).map_err(drop)
+                    side.fs
+                        .openat(AT_FDCWD, &path.bytes(), flags, 0o644)
+                        .map(|fd| {
+                            if let Ok(st) = side.fs.fstat(fd) {
+                                assert!(!side.forbidden_inodes.contains(&st.ino), "opened something outside the root");
+                            }
+                            side.fds.push(fd);
+                            Vec::new()
+                        })
+                        .map_err(drop)
                 }
                 Op::Stat { path } => side
                     .fs
@@ -165,7 +176,12 @@ fuzz_target!(|ops: Vec<Op>| {
                     None => Err(()),
                 },
                 Op::Write { fd, data } => match fd_at(*fd, &side.fds) {
-                    Some(fd) => side.fs.write(fd, &data[..data.len().min(64)]).map(|n| vec![n as u8]).map_err(drop),
+                    // No `S`, so written data never contains the secret's
+                    // contents and a read of it is not mistaken for a leak.
+                    Some(fd) => {
+                        let data: Vec<u8> = data.iter().take(64).map(|&b| if b == b'S' { b's' } else { b }).collect();
+                        side.fs.write(fd, &data).map(|n| vec![n as u8]).map_err(drop)
+                    }
                     None => Err(()),
                 },
                 Op::Readdir { fd } => match fd_at(*fd, &side.fds) {
@@ -173,8 +189,12 @@ fuzz_target!(|ops: Vec<Op>| {
                         .fs
                         .readdir(fd)
                         .map(|mut entries| {
+                            // By identity: the mount may hold its own file
+                            // named `secret`, which the inputs can create.
+                            if let Ok(st) = side.fs.fstat(fd) {
+                                assert!(!side.forbidden_inodes.contains(&st.ino), "listed the directory outside the root");
+                            }
                             entries.sort_by(|a, b| a.name.cmp(&b.name));
-                            assert!(entries.iter().all(|e| e.name != "secret"), "listed the secret");
                             entries.iter().flat_map(|e| e.name.bytes().chain([e.d_type])).collect()
                         })
                         .map_err(drop),
