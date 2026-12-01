@@ -70,6 +70,9 @@ For every path, Z3 checks that the code does what the IR block does:
 - `cpu.instret` grows by the instruction count.
 - The stack pointer and the `cpu` and memory arguments are restored, and
   nothing else in `Cpu64` changes.
+- Every stack access is a 64-bit access inside the frame the code
+  allocated: between the stack pointer and the return address, never in
+  the caller's frame.
 - The code links to the block for the next PC only while the link budget
   allows; the budget then drops by one. Otherwise it returns
   `STOP_NEXT_BLOCK`.
@@ -114,7 +117,7 @@ does not accept, so the JIT compiles them with the direct emitter.
 
 ## Bugs planted to test the checks
 
-Each of these made the Z3 validation fail on 20,000 random blocks, where
+Each of these made the validation fail on 20,000 random blocks, where
 the unmodified JIT passes:
 
 - **CSE:**
@@ -126,7 +129,10 @@ the unmodified JIT passes:
   - `bltu` compared signed;
   - a missing `cdqe` after 32-bit shifts;
   - a wrong reload peephole;
-  - the second link-budget test removed.
+  - the second link-budget test removed;
+  - `sub rsp` with a short immediate selected on `u8`, a bug the emitter
+    once had. It moves the stack pointer up and corrupts the caller's
+    frame, while guest state stays right.
 
 ## Assumptions and limits
 

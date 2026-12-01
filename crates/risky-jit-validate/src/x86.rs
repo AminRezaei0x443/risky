@@ -13,7 +13,9 @@
 //! hold the IR block's registers, `cpu.pc` its next PC, `cpu.instret` grows
 //! by the block's instruction count, the stack pointer and the argument
 //! registers are restored, and nothing else in `Cpu64` changes except the
-//! link budget. A linked exit must go to the link site for the next PC, and
+//! link budget. Every stack access must be a 64-bit access inside the frame
+//! the code allocated (between the stack pointer and the return address),
+//! and every `Cpu64` access a 64-bit one. A linked exit must go to the link site for the next PC, and
 //! only while the budget allows it (the budget decreases by one); otherwise
 //! the code returns `STOP_NEXT_BLOCK`.
 
@@ -53,7 +55,7 @@ enum Insn {
     /// `mov dst, src` (64-bit if `w`, else 32-bit with zero extension).
     Mov { w: bool, dst: Rm, src: Rm },
     /// `mov dst, imm` (sign-extended imm32, or a full 64-bit immediate).
-    MovImm { dst: Rm, imm: u64 },
+    MovImm { w: bool, dst: Rm, imm: u64 },
     /// ALU op `dst = dst op src` (`op` is the /r digit: 0 add, 1 or, 4 and,
     /// 5 sub, 6 xor, 7 cmp).
     Alu { w: bool, op: u8, dst: Rm, src: Rm },
@@ -174,12 +176,12 @@ fn decode(code: &[u8], pos: usize) -> Result<(Insn, usize), String> {
             }
             let imm = d.i32()?;
             let imm = if w { imm as i64 as u64 } else { u64::from(imm as u32) };
-            Insn::MovImm { dst: fix_rip(rm, rip, d.pos), imm }
+            Insn::MovImm { w, dst: fix_rip(rm, rip, d.pos), imm }
         }
         0xb8..=0xbf => {
             let r = (b - 0xb8) | ((rex & 1) << 3);
             let imm = if w { d.u64()? } else { u64::from(d.i32()? as u32) };
-            Insn::MovImm { dst: Rm::Reg(r), imm }
+            Insn::MovImm { w: true, dst: Rm::Reg(r), imm }
         }
         0x98 if w => Insn::Cdqe,
         0xd3 | 0xc1 | 0xd1 => {
@@ -439,13 +441,37 @@ fn cond<B: Bv>(b: &mut B, f: &Flags<B::V>, cc: u8) -> Result<B::B, String> {
     Ok(if negate { b.not(&c) } else { c })
 }
 
-fn read<B: Bv>(_b: &mut B, m: &Machine<B>, rm: Rm, _layout: &CpuLayout) -> Result<Val<B::V>, String> {
+/// The frame offset of a stack access `[stack + s + disp]` of `width`
+/// bytes. It must be a 64-bit access inside the frame the code allocated:
+/// from the current stack pointer up to, but not including, the return
+/// address at offset 0. Anything else (the caller's frame, below the stack
+/// pointer, a partial slot) is an error.
+fn stack_slot<B: Bv>(m: &Machine<B>, s: i64, disp: i32, width: u32) -> Result<i64, String> {
+    let o = s + i64::from(disp);
+    let Val::Stack(sp) = m.regs[RSP as usize] else { return Err("rsp is not the stack pointer".into()) };
+    if width != 8 {
+        return Err(format!("{width}-byte stack access at frame offset {o}"));
+    }
+    if o < sp || o + i64::from(width) > 0 {
+        return Err(format!("stack access at frame offset {o} outside the frame [{sp}, 0)"));
+    }
+    Ok(o)
+}
+
+/// Read `width` bytes from `rm`.
+fn read<B: Bv>(_b: &mut B, m: &Machine<B>, rm: Rm, width: u32, _layout: &CpuLayout) -> Result<Val<B::V>, String> {
     Ok(match rm {
         Rm::Reg(r) => m.regs[r as usize].clone(),
         Rm::Mem(base, disp) => match &m.regs[base as usize] {
-            Val::Stack(s) => m.stack.get(&(s + i64::from(disp))).cloned().ok_or_else(|| format!("read of unwritten stack slot {}", s + i64::from(disp)))?,
+            Val::Stack(s) => {
+                let o = stack_slot(m, *s, disp, width)?;
+                m.stack.get(&o).cloned().ok_or_else(|| format!("read of unwritten stack slot {o}"))?
+            }
             Val::Cpu(c) => {
                 let o = c + i64::from(disp);
+                if width != 8 {
+                    return Err(format!("{width}-byte access to Cpu64 offset {o}"));
+                }
                 Val::Data(m.cpu.get(&o).cloned().ok_or_else(|| format!("read of Cpu64 offset {o}"))?)
             }
             other => return Err(format!("load through {other:?}")),
@@ -454,17 +480,20 @@ fn read<B: Bv>(_b: &mut B, m: &Machine<B>, rm: Rm, _layout: &CpuLayout) -> Resul
     })
 }
 
-fn write<B: Bv>(m: &mut Machine<B>, rm: Rm, v: Val<B::V>) -> Result<(), String> {
+/// Write `width` bytes to `rm`.
+fn write<B: Bv>(m: &mut Machine<B>, rm: Rm, width: u32, v: Val<B::V>) -> Result<(), String> {
     match rm {
         Rm::Reg(r) => set_reg(m, r, v),
         Rm::Mem(base, disp) => match m.regs[base as usize].clone() {
             Val::Stack(s) => {
-                m.stack.insert(s + i64::from(disp), v);
+                let o = stack_slot(m, s, disp, width)?;
+                m.stack.insert(o, v);
             }
             Val::Cpu(c) => match v {
-                Val::Data(d) => {
+                Val::Data(d) if width == 8 => {
                     m.cpu.insert(c + i64::from(disp), d);
                 }
+                Val::Data(_) => return Err(format!("{width}-byte store to Cpu64 offset {}", c + i64::from(disp))),
                 other => return Err(format!("store of {other:?} into Cpu64")),
             },
             other => return Err(format!("store through {other:?}")),
@@ -494,16 +523,17 @@ where
 {
     match insn {
         Insn::Mov { w, dst, src } => {
-            let v = read(b, m, src, layout)?;
+            let width = if w { 8 } else { 4 };
+            let v = read(b, m, src, width, layout)?;
             let v = if w { v } else { Val::Data({ let d = data(v)?; b.zext(&d, 32) }) };
-            write(m, dst, v)?;
+            write(m, dst, width, v)?;
         }
-        Insn::MovImm { dst, imm } => {
+        Insn::MovImm { w, dst, imm } => {
             let k = b.konst(imm);
-            write(m, dst, Val::Data(k))?;
+            write(m, dst, if w { 8 } else { 4 }, Val::Data(k))?;
         }
         Insn::Alu { w, op, dst, src } => {
-            let rhs = data(read(b, m, src, layout)?)?;
+            let rhs = data(read(b, m, src, if w { 8 } else { 4 }, layout)?)?;
             alu(b, m, w, op, dst, rhs, layout)?;
         }
         Insn::AluImm { w, op, dst, imm } => {
@@ -521,21 +551,22 @@ where
             alu(b, m, w, op, dst, rhs, layout)?;
         }
         Insn::Test { w, a, b: rb } => {
-            let x = data(read(b, m, a, layout)?)?;
-            let y = data(read(b, m, rb, layout)?)?;
+            let width = if w { 8 } else { 4 };
+            let x = data(read(b, m, a, width, layout)?)?;
+            let y = data(read(b, m, rb, width, layout)?)?;
             let (x, y) = if w { (x, y) } else { (b.zext(&x, 32), b.zext(&y, 32)) };
             m.flags = Flags::Test(x, y);
         }
         Insn::Imul { w, dst, src } => {
             let x = data(m.regs[dst as usize].clone())?;
-            let y = data(read(b, m, src, layout)?)?;
+            let y = data(read(b, m, src, if w { 8 } else { 4 }, layout)?)?;
             let r = b.mul(&x, &y);
             let r = if w { r } else { b.zext(&r, 32) };
             m.flags = Flags::None;
             set_reg(m, dst, Val::Data(r));
         }
         Insn::Shift { w, op, dst, count } => {
-            let x = data(read(b, m, dst, layout)?)?;
+            let x = data(read(b, m, dst, if w { 8 } else { 4 }, layout)?)?;
             let bits = if w { 6 } else { 5 };
             let n = match count {
                 Some(c) => b.konst(u64::from(c) & ((1 << bits) - 1)),
@@ -565,7 +596,7 @@ where
                 _ => return Err(format!("unsupported shift /{op}")),
             };
             m.flags = Flags::None;
-            write(m, dst, Val::Data(r))?;
+            write(m, dst, if w { 8 } else { 4 }, Val::Data(r))?;
         }
         Insn::Cdqe => {
             let x = data(m.regs[RAX as usize].clone())?;
@@ -589,7 +620,7 @@ where
             let v = match (src, &m.al_bit) {
                 (Rm::Reg(RAX), Some(bit)) => bit.clone(),
                 _ => {
-                    let x = data(read(b, m, src, layout)?)?;
+                    let x = data(read(b, m, src, 1, layout)?)?;
                     b.zext(&x, 8)
                 }
             };
@@ -605,7 +636,8 @@ fn alu<B: Bv>(b: &mut B, m: &mut Machine<B>, w: bool, op: u8, dst: Rm, rhs: B::V
 where
     B::V: std::fmt::Debug,
 {
-    let lhs = data(read(b, m, dst, layout)?)?;
+    let width = if w { 8 } else { 4 };
+    let lhs = data(read(b, m, dst, width, layout)?)?;
     if op == 7 {
         let (l, r) = if w { (lhs, rhs) } else { (b.zext(&lhs, 32), b.zext(&rhs, 32)) };
         m.flags = Flags::Cmp(l, r);
@@ -621,7 +653,7 @@ where
     };
     let r = if w { r } else { b.zext(&r, 32) };
     m.flags = Flags::None;
-    write(m, dst, Val::Data(r))
+    write(m, dst, width, Val::Data(r))
 }
 
 /// The conditions under which one path of the native code has the IR
@@ -689,6 +721,31 @@ mod tests {
     use crate::random::{Rng, random_block};
     use crate::{Candidate, stages};
     use risky_jit::{BackendKind, ExecMem, STOP_NEXT_BLOCK};
+
+    /// A store outside the allocated frame is rejected even when the
+    /// guest-visible state would be right: here `sub rsp, -120` (the short
+    /// form's sign extension, a bug the emitter once had) moves the stack
+    /// pointer up, so the slot store lands in the caller's frame.
+    #[test]
+    fn stores_outside_the_frame_are_rejected() {
+        let code = [
+            0x48, 0x83, 0xec, 0x88, // sub rsp, -120
+            0x48, 0x89, 0x44, 0x24, 0x18, // mov [rsp + 24], rax
+            0x48, 0x83, 0xc4, 0x88, // add rsp, -120
+            0xc3, // ret
+        ];
+        let x = vec![0u64; 32];
+        let err = run(&mut Concrete, &code, &x, &0, &0).err().expect("rejected");
+        assert!(err.contains("outside the frame"), "{err}");
+
+        let ok = [
+            0x48, 0x83, 0xec, 0x28, // sub rsp, 40
+            0x48, 0x89, 0x44, 0x24, 0x18, // mov [rsp + 24], rax
+            0x48, 0x83, 0xc4, 0x28, // add rsp, 40
+            0xc3, // ret
+        ];
+        assert!(run(&mut Concrete, &ok, &x, &0, &0).is_ok(), "a store inside the frame is accepted");
+    }
 
     /// The decoder and the symbolic execution agree with the processor:
     /// running the emitted code natively gives the effect of the path whose
