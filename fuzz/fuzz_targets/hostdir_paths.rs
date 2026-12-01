@@ -171,7 +171,16 @@ fuzz_target!(|ops: Vec<Op>| {
                 Op::Read { fd } => match fd_at(*fd, &side.fds) {
                     Some(fd) => {
                         let mut buf = [0u8; 64];
-                        side.fs.read(fd, &mut buf).map(|n| buf[..n].to_vec()).map_err(drop)
+                        side.fs
+                            .read(fd, &mut buf)
+                            .map(|n| {
+                                // Only file contents: other results (a
+                                // listing's names) may legally contain the
+                                // marker, since generated names can.
+                                assert!(!buf[..n].windows(SECRET.len()).any(|w| w == SECRET), "read the secret");
+                                buf[..n].to_vec()
+                            })
+                            .map_err(drop)
                     }
                     None => Err(()),
                 },
@@ -208,9 +217,6 @@ fuzz_target!(|ops: Vec<Op>| {
                     None => Err(()),
                 },
             };
-            if let Ok(data) = &r {
-                assert!(!data.windows(SECRET.len()).any(|w| w == SECRET), "read the secret");
-            }
             results.push(r);
         }
         assert_eq!(results[0], results[1], "kernel and path-check modes disagree on {op:?}");
