@@ -109,9 +109,16 @@ impl Decoder<'_> {
             return Ok((reg, Rm::Reg(rm | ((rex & 1) << 3)), false));
         }
         let base = if rm == 4 {
+            // Only `[base + disp]` through a SIB byte: no index (index 100
+            // with REX.X clear; with REX.X set it selects r12), no scale,
+            // and a base register. Anything else would give an effective
+            // address the operand does not model.
             let sib = self.byte()?;
-            if sib & 0x3f != 0x24 {
-                return Err(format!("unsupported SIB {sib:#04x}"));
+            if sib & 0xf8 != 0x20 || rex & 2 != 0 {
+                return Err(format!("unsupported SIB {sib:#04x} (REX {rex:#04x}): an indexed operand"));
+            }
+            if sib & 7 != 4 {
+                return Err(format!("unsupported SIB base {sib:#04x}"));
             }
             4 | ((rex & 1) << 3)
         } else if rm == 5 && md == 0 {
@@ -731,6 +738,21 @@ mod tests {
     use crate::random::{Rng, random_block};
     use crate::{Candidate, stages};
     use risky_jit::{BackendKind, ExecMem, STOP_NEXT_BLOCK};
+
+    /// Indexed memory operands are outside the modeled subset. In particular
+    /// SIB `0x24` with REX.X set is `[rsp + r12 + disp]`, not `[rsp + disp]`.
+    #[test]
+    fn indexed_memory_operands_are_rejected() {
+        // mov rax, [rsp + 8]
+        assert!(decode(&[0x48, 0x8b, 0x44, 0x24, 0x08], 0).is_ok());
+        // mov rax, [rsp + r12 + 8] (REX.W | REX.X)
+        let err = decode(&[0x4a, 0x8b, 0x44, 0x24, 0x08], 0).expect_err("rejected");
+        assert!(err.contains("indexed"), "{err}");
+        // mov rax, [rsp + rcx*2 + 8]
+        assert!(decode(&[0x48, 0x8b, 0x44, 0x4c, 0x08], 0).is_err());
+        // A scale with no index is also outside the subset.
+        assert!(decode(&[0x48, 0x8b, 0x44, 0x64, 0x08], 0).is_err());
+    }
 
     /// A store outside the allocated frame is rejected even when the
     /// guest-visible state would be right: here `sub rsp, -120` (the short
