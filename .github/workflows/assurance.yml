@@ -65,13 +65,13 @@ jobs:
         run: bash scripts/sail-equiv.sh --check
 
   sail-proofs:
-    name: Interpreter against Sail (shard ${{ matrix.shard }}/4)
+    name: Interpreter against Sail (shard ${{ matrix.shard }}/8)
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust and Kani
@@ -80,8 +80,9 @@ jobs:
           cargo install --locked kani-verifier --version 0.68.0
           cargo kani setup
       - name: Prove every form in this shard
-        # Each proof needs about 3 GB, so two run at a time.
-        run: bash scripts/sail-equiv.sh --kani -j 2 --shard ${{ matrix.shard }}/4
+        # A proof can need about 6 GB; two at a time exhausted the runner's
+        # memory, so they run one at a time.
+        run: bash scripts/sail-equiv.sh --kani -j 1 --shard ${{ matrix.shard }}/8
 
   miri:
     name: Miri
