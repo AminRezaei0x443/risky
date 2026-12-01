@@ -282,16 +282,21 @@ fn narrow(sample: Instr, instr: Instr) -> (Instr, bool) {
     )
 }
 
-fn trap_matches(trap: &Trap, sail: SailResult) -> bool {
+/// Whether Risky's `trap`, raised by the instruction at `pc`, is the one
+/// Sail's `sail` result describes: the same kind, address, and instruction.
+fn trap_matches(trap: &Trap, sail: SailResult, pc: u64) -> bool {
     match (sail, trap) {
-        (SailResult::MemoryException(a, Exception::LoadAddrAlign), Trap::MisalignedLoad { addr, .. }) => a == *addr,
-        (SailResult::MemoryException(a, Exception::SamoAddrAlign), Trap::MisalignedStore { addr, .. }) => a == *addr,
-        (SailResult::MemoryException(a, Exception::LoadAccessFault), Trap::LoadFault { addr, .. }) => a == *addr,
-        (SailResult::MemoryException(a, Exception::SamoAccessFault), Trap::StoreFault { addr, .. }) => a == *addr,
-        (SailResult::Illegal, Trap::IllegalInstruction { .. }) => true,
+        (SailResult::MemoryException(a, Exception::LoadAddrAlign), &Trap::MisalignedLoad { pc: p, addr })
+        | (SailResult::MemoryException(a, Exception::SamoAddrAlign), &Trap::MisalignedStore { pc: p, addr })
+        | (SailResult::MemoryException(a, Exception::LoadAccessFault), &Trap::LoadFault { pc: p, addr })
+        | (SailResult::MemoryException(a, Exception::SamoAccessFault), &Trap::StoreFault { pc: p, addr }) => {
+            a == addr && p == pc
+        }
+        (SailResult::Illegal, &Trap::IllegalInstruction { pc: p, .. }) => p == pc,
         // This model's `EBREAK` returns `Memory_Exception(PC, E_Breakpoint)`.
-        (SailResult::MemoryException(a, Exception::Breakpoint), Trap::Breakpoint { pc }) => a == *pc,
-        (SailResult::Trap, Trap::EnvCall { .. } | Trap::Breakpoint { .. }) => true,
+        (SailResult::MemoryException(a, Exception::Breakpoint), &Trap::Breakpoint { pc: p }) => a == pc && p == pc,
+        // `Trap(..)` comes only from `ECALL` among the covered instructions.
+        (SailResult::Trap, &Trap::EnvCall { pc: p }) => p == pc,
         _ => false,
     }
 }
@@ -447,7 +452,7 @@ impl<'f> Prepared<'f> {
                 let StepOutcome::Trapped(trap) = outcome else {
                     panic!("{}: Sail returns {other:?}, Risky retired", form.name);
                 };
-                require!(trap_matches(trap, other), "{}: Sail {other:?}, Risky {trap:?}", form.name);
+                require!(trap_matches(trap, other, self.pc), "{}: Sail {other:?}, Risky {trap:?}", form.name);
                 require_eq!(log.n_writes, 0, "{}: Risky wrote memory before trapping", form.name);
                 for i in 1..32 {
                     require_eq!(cpu.x(i as u8), self.x[i], "{}: x{i} changed by a trapping instruction", form.name);

@@ -33,8 +33,9 @@ contents. Most multiplications and divisions are proved for bounded operands
    are disjoint), and it must agree with Risky:
    - **Retire:** the same integer registers, next PC, and sequence of memory
      reads and writes (address, size, and stored value).
-   - **Exception:** the same trap, at the same address, with no change to
-     registers or memory.
+   - **Exception:** the same trap, for the same instruction (its PC) and
+     address, with no change to registers or memory. Sail's `Trap(..)`,
+     which only `ECALL` returns here, must be Risky's `EnvCall`.
 
 `cargo test -p risky-sail-equiv` runs the same checks on 20,000
 pseudo-random inputs per form (2,000 in debug builds), biased toward
