@@ -156,3 +156,38 @@ fn mprotect_revokes_execute_access_on_every_engine() {
         assert_eq!(s1, 0, "{engine}: the loop completed before the mprotect");
     });
 }
+
+/// Text split by `mprotect` into a read-execute page and an execute-only
+/// page, both executable but now two regions, with a 4-byte instruction
+/// that starts two bytes before the boundary.
+fn split_text_program() -> Vec<u32> {
+    let mut code = vec![
+        0x0e20_0893, // li a7, 226 (mprotect)
+        0x0001_1537, // lui a0, 0x11 (the second page)
+        0x0000_15b7, // lui a1, 0x1 (4096)
+        0x0040_0613, // li a2, 4 (PROT_EXEC)
+        0x0000_0073, // ecall
+    ];
+    code.resize(0x3ff, 0x0000_0013); // nops up to 0x10ffc
+    code.push(0x0513_0001); // c.nop; low half of `addi a0, a0, 1` at 0x10ffe
+    code.push(0x9002_0015); // its high half; c.ebreak at 0x11002
+    code
+}
+
+/// `ContigArena` serves a fetch from one region only, so the reference
+/// engine faults on the instruction crossing into the execute-only page.
+/// The fast and JIT engines must fault there too, although both pages are
+/// executable.
+#[test]
+fn fetch_across_a_split_region_faults_on_every_engine() {
+    let module = Module::from_elf(elf(&split_text_program()), &ModuleConfig::new()).unwrap();
+    for engine in engines() {
+        let cfg = RuntimeConfig { engine, ..RuntimeConfig::default() };
+        let mut rt = Runtime::instantiate(&module, cfg).unwrap();
+        let outcome = rt.run_engine();
+        assert!(
+            matches!(outcome, RunOutcome::Trapped(Trap::InstructionFault { pc }) if pc == BASE + 0xffe),
+            "{engine:?}: {outcome:?}"
+        );
+    }
+}

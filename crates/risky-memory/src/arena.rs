@@ -276,26 +276,15 @@ impl ContigArena {
         self.perm_generation = self.perm_generation.wrapping_add(1);
     }
 
-    /// Whether every byte of `[addr, addr + len)` lies in regions with
-    /// [`Perm::X`]; see [`GuestMemory::is_executable`].
+    /// Whether every instruction fetch inside `[addr, addr + len)`
+    /// succeeds; see [`GuestMemory::is_executable`]. A fetch is served only
+    /// from a single region, so the range must lie inside one region with
+    /// [`Perm::X`]: an instruction crossing into an adjacent region faults
+    /// even if both are executable.
     #[must_use]
     pub fn is_executable(&self, addr: u64, len: u64) -> bool {
         let Some(end) = addr.checked_add(len) else { return false };
-        let mut at = addr;
-        // Regions are sorted by start and do not overlap.
-        for r in &self.regions {
-            if at >= end {
-                break;
-            }
-            if r.end <= at {
-                continue;
-            }
-            if r.start > at || !r.perm.contains(Perm::X) {
-                return false;
-            }
-            at = r.end;
-        }
-        at >= end
+        self.regions.iter().any(|r| r.start <= addr && end <= r.end && r.perm.contains(Perm::X))
     }
 
     /// Recompute the JIT inline-access fast region — picks the largest
@@ -863,6 +852,12 @@ mod tests {
         assert!(!a.is_executable(0x1000, 0x2000));
         a.protect_range(0x2000, 0x1000, Perm::RX).unwrap();
         assert!(a.is_executable(0x1000, 0x2000), "regranted");
+        // Executable on both sides, but split into two regions: a fetch
+        // across the boundary faults, so the range is not executable.
+        a.protect_range(0x2000, 0x1000, Perm::X).unwrap();
+        assert!(a.fetch_u32(0x1ffe).is_err(), "a fetch is served from one region");
+        assert!(!a.is_executable(0x1000, 0x2000));
+        assert!(a.is_executable(0x1000, 0x1000) && a.is_executable(0x2000, 0x1000));
     }
 
     #[test]

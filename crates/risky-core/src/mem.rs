@@ -217,9 +217,11 @@ pub trait GuestMemory {
         0
     }
 
-    /// Whether every byte of `[addr, addr + len)` is mapped with
-    /// [`Perm::X`], so instruction fetches from it succeed. The default is
-    /// `true`, for memories that do not track permissions (see
+    /// Whether every instruction fetch inside `[addr, addr + len)`
+    /// succeeds, following this memory's own fetch rules (for example, a
+    /// memory that serves a fetch only from a single region must answer
+    /// `false` for a range spanning two). The default is `true`, for memories
+    /// that do not track permissions (see
     /// [`protect_range`](Self::protect_range)).
     fn is_executable(&self, addr: u64, len: u64) -> bool {
         let _ = (addr, len);
