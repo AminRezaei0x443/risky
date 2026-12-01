@@ -70,9 +70,9 @@ For every path, Z3 checks that the code does what the IR block does:
 - `cpu.instret` grows by the instruction count.
 - The stack pointer and the `cpu` and memory arguments are restored, and
   nothing else in `Cpu64` changes.
-- Every stack access is a 64-bit access inside the frame the code
+- Every stack access is an aligned 64-bit access inside the frame the code
   allocated: between the stack pointer and the return address, never in
-  the caller's frame.
+  the caller's frame. The stack pointer changes only by 64-bit arithmetic.
 - The code links to the block for the next PC only while the link budget
   allows; the budget then drops by one. Otherwise it returns
   `STOP_NEXT_BLOCK`.

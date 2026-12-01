@@ -13,9 +13,10 @@
 //! hold the IR block's registers, `cpu.pc` its next PC, `cpu.instret` grows
 //! by the block's instruction count, the stack pointer and the argument
 //! registers are restored, and nothing else in `Cpu64` changes except the
-//! link budget. Every stack access must be a 64-bit access inside the frame
-//! the code allocated (between the stack pointer and the return address),
-//! and every `Cpu64` access a 64-bit one. A linked exit must go to the link site for the next PC, and
+//! link budget. Every stack access must be an aligned 64-bit access inside
+//! the frame the code allocated (between the stack pointer and the return
+//! address), the stack pointer may change only by 64-bit arithmetic, and
+//! every `Cpu64` access must be a 64-bit one. A linked exit must go to the link site for the next PC, and
 //! only while the budget allows it (the budget decreases by one); otherwise
 //! the code returns `STOP_NEXT_BLOCK`.
 
@@ -442,15 +443,19 @@ fn cond<B: Bv>(b: &mut B, f: &Flags<B::V>, cc: u8) -> Result<B::B, String> {
 }
 
 /// The frame offset of a stack access `[stack + s + disp]` of `width`
-/// bytes. It must be a 64-bit access inside the frame the code allocated:
-/// from the current stack pointer up to, but not including, the return
-/// address at offset 0. Anything else (the caller's frame, below the stack
-/// pointer, a partial slot) is an error.
+/// bytes. It must be an aligned 64-bit access inside the frame the code
+/// allocated: from the current stack pointer up to, but not including, the
+/// return address at offset 0. Slots are modeled by offset, so alignment
+/// keeps them from overlapping. Anything else (the caller's frame, below
+/// the stack pointer, a partial or misaligned slot) is an error.
 fn stack_slot<B: Bv>(m: &Machine<B>, s: i64, disp: i32, width: u32) -> Result<i64, String> {
     let o = s + i64::from(disp);
     let Val::Stack(sp) = m.regs[RSP as usize] else { return Err("rsp is not the stack pointer".into()) };
     if width != 8 {
         return Err(format!("{width}-byte stack access at frame offset {o}"));
+    }
+    if o % 8 != 0 {
+        return Err(format!("misaligned stack access at frame offset {o}"));
     }
     if o < sp || o + i64::from(width) > 0 {
         return Err(format!("stack access at frame offset {o} outside the frame [{sp}, 0)"));
@@ -539,6 +544,11 @@ where
         Insn::AluImm { w, op, dst, imm } => {
             // The frame: `sub rsp, n` / `add rsp, n`.
             if dst == Rm::Reg(RSP) {
+                // A 32-bit operation on esp clears the upper half of rsp,
+                // which the frame model does not represent.
+                if !w {
+                    return Err("32-bit stack pointer arithmetic".into());
+                }
                 let Val::Stack(sp) = m.regs[RSP as usize] else { return Err("rsp is not the stack pointer".into()) };
                 m.regs[RSP as usize] = Val::Stack(match op {
                     0 => sp + imm,
@@ -737,6 +747,20 @@ mod tests {
         let x = vec![0u64; 32];
         let err = run(&mut Concrete, &code, &x, &0, &0).err().expect("rejected");
         assert!(err.contains("outside the frame"), "{err}");
+
+        // A 32-bit adjustment of esp, and a misaligned slot, are rejected.
+        let esp = [
+            0x83, 0xec, 0x28, // sub esp, 40
+            0xc3,
+        ];
+        assert!(run(&mut Concrete, &esp, &x, &0, &0).err().expect("rejected").contains("32-bit stack pointer"));
+        let misaligned = [
+            0x48, 0x83, 0xec, 0x28, // sub rsp, 40
+            0x48, 0x89, 0x44, 0x24, 0x14, // mov [rsp + 20], rax
+            0x48, 0x83, 0xc4, 0x28, // add rsp, 40
+            0xc3,
+        ];
+        assert!(run(&mut Concrete, &misaligned, &x, &0, &0).err().expect("rejected").contains("misaligned"));
 
         let ok = [
             0x48, 0x83, 0xec, 0x28, // sub rsp, 40
