@@ -24,13 +24,16 @@ mod tests {
     #[test]
     fn every_form_matches_on_random_inputs() {
         let samples = if cfg!(debug_assertions) { 2_000 } else { 20_000 };
+        let mut min_accepted = usize::MAX;
         for (k, (name, check)) in FORMS.iter().enumerate() {
             let source = Random::new(0x5eed_0000 + k as u64);
             let accepted = (0..samples).filter(|_| check(&source)).count();
+            min_accepted = min_accepted.min(accepted);
             // Memory forms reject addresses outside RAM; the rest of the
             // samples must still exercise them.
             assert!(accepted >= samples / 20, "{name}: only {accepted} of {samples} samples accepted");
         }
+        eprintln!("fewest samples accepted for a form: {min_accepted} of {samples}");
     }
 }
 

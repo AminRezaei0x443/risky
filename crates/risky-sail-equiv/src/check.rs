@@ -497,7 +497,7 @@ impl Source for Random {
             1 => u64::MAX,
             2 => r >> 59,
             3 => 1u64 << (r >> 58),
-            4 => 0x8000_0000 + ((r >> 20) & 0xffff_fff8),
+            4 => 0x8000_0000 + ((r >> 20) & 0x7fff_fff8),
             _ => self.next(),
         };
         u128::from(v) | (u128::from(self.next()) << 64)
