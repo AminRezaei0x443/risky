@@ -18,6 +18,10 @@
   LLVM-exception), with a fast path for round-to-nearest-even. `risky-core` no
   longer depends on `libm`. FP-heavy guests run about 10 to 20% slower than
   in 0.9.1.
+- The on-disk JIT cache ABI is now 3, because the floating-point helper takes
+  the rounding mode in its operation tag. Cache files from earlier versions
+  are ignored and their blocks recompiled; they would otherwise round every
+  operation to nearest even.
 
 ### Breaking API changes
 
