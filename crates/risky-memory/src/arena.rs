@@ -148,6 +148,9 @@ pub struct ContigArena {
     base: u64,
     bytes: Vec<u8>,
     regions: Vec<Region>,
+    /// Changes with every region-table change; see
+    /// [`GuestMemory::perm_generation`].
+    perm_generation: u64,
     /// Index of the most recently matched region, or `u32::MAX` if no
     /// successful lookup is cached. Tried first on every access — most
     /// hot loops touch one or two regions, so this turns the per-access
@@ -254,6 +257,7 @@ impl ContigArena {
             base,
             bytes,
             regions: Vec::new(),
+            perm_generation: 0,
             last_region: Cell::new(u32::MAX),
             jit_fast_base: 0,
             jit_fast_size: 0,
@@ -264,10 +268,34 @@ impl ContigArena {
         }
     }
 
+    /// Called after every change to the region table.
     #[inline]
     fn invalidate_cache(&mut self) {
         self.last_region.set(u32::MAX);
         self.recompute_jit_fast_region();
+        self.perm_generation = self.perm_generation.wrapping_add(1);
+    }
+
+    /// Whether every byte of `[addr, addr + len)` lies in regions with
+    /// [`Perm::X`]; see [`GuestMemory::is_executable`].
+    #[must_use]
+    pub fn is_executable(&self, addr: u64, len: u64) -> bool {
+        let Some(end) = addr.checked_add(len) else { return false };
+        let mut at = addr;
+        // Regions are sorted by start and do not overlap.
+        for r in &self.regions {
+            if at >= end {
+                break;
+            }
+            if r.end <= at {
+                continue;
+            }
+            if r.start > at || !r.perm.contains(Perm::X) {
+                return false;
+            }
+            at = r.end;
+        }
+        at >= end
     }
 
     /// Recompute the JIT inline-access fast region — picks the largest
@@ -526,6 +554,7 @@ impl ContigArena {
             regions: snap.regions.iter()
                 .map(|(s, e, p)| Region { start: *s, end: *e, perm: *p })
                 .collect(),
+            perm_generation: 0,
             last_region: Cell::new(u32::MAX),
             jit_fast_base: 0,
             jit_fast_size: 0,
@@ -711,6 +740,14 @@ impl GuestMemory for ContigArena {
         ContigArena::protect_range(self, addr, len, perm)
     }
 
+    fn perm_generation(&self) -> u64 {
+        self.perm_generation
+    }
+
+    fn is_executable(&self, addr: u64, len: u64) -> bool {
+        ContigArena::is_executable(self, addr, len)
+    }
+
     fn zero_range(&mut self, addr: u64, len: u64) -> Result<(), MemFault> {
         ContigArena::zero_range(self, addr, len)
     }
@@ -809,6 +846,23 @@ mod tests {
                 assert!(span_ok(a.jit_load_base, a.jit_load_size, Perm::R));
             }
         }
+    }
+
+    #[test]
+    fn is_executable_follows_permission_changes() {
+        let mut a = ContigArena::new(0x1000, 0x4000);
+        a.map(0x1000, 0x2000, Perm::RX).unwrap();
+        a.map(0x3000, 0x1000, Perm::RW).unwrap();
+        let g0 = GuestMemory::perm_generation(&a);
+        assert!(a.is_executable(0x1000, 0x2000));
+        assert!(!a.is_executable(0x1000, 0x2001), "the third page is not executable");
+        assert!(!a.is_executable(0x4000, 1), "unmapped");
+        a.protect_range(0x2000, 0x1000, Perm::R).unwrap();
+        assert_ne!(GuestMemory::perm_generation(&a), g0);
+        assert!(a.is_executable(0x1000, 0x1000));
+        assert!(!a.is_executable(0x1000, 0x2000));
+        a.protect_range(0x2000, 0x1000, Perm::RX).unwrap();
+        assert!(a.is_executable(0x1000, 0x2000), "regranted");
     }
 
     #[test]

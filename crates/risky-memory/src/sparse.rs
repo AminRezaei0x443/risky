@@ -134,6 +134,8 @@ pub struct SparsePages {
     last_page: Cell<u64>,
     /// Mutation counter bumped on every `map`, `protect`, and `unmap`.
     generation: u32,
+    /// The same, without wrapping: [`GuestMemory::perm_generation`].
+    perm_generation: u64,
 
     // ---- JIT inline page-walk cache.
     //
@@ -182,6 +184,7 @@ impl SparsePages {
             pages: BTreeMap::new(),
             last_page: Cell::new(NO_PAGE),
             generation: 0,
+            perm_generation: 0,
             jit_page_num: Cell::new(NO_PAGE),
             jit_page_host: Cell::new(core::ptr::null()),
             jit_page_perm: Cell::new(0),
@@ -206,10 +209,28 @@ impl SparsePages {
             pages: self.pages.clone(), // clones the map; each Page clones its Arc (shares bytes)
             last_page: Cell::new(NO_PAGE),
             generation: self.generation,
+            perm_generation: self.perm_generation,
             jit_page_num: Cell::new(NO_PAGE),
             jit_page_host: Cell::new(core::ptr::null()),
             jit_page_perm: Cell::new(0),
         }
+    }
+
+    /// Whether every page overlapping `[addr, addr + len)` is mapped with
+    /// [`Perm::X`]; see [`GuestMemory::is_executable`].
+    #[must_use]
+    pub fn is_executable(&self, addr: u64, len: u64) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let Some(end) = addr.checked_add(len) else { return false };
+        let (first, last) = (addr >> PAGE_BITS, (end - 1) >> PAGE_BITS);
+        // The table holds only mapped pages, so a range with more pages than
+        // the table cannot be fully mapped.
+        if last - first >= self.pages.len() as u64 {
+            return false;
+        }
+        (first..=last).all(|pn| self.pages.get(&pn).is_some_and(|p| p.perm.contains(Perm::X)))
     }
 
     /// Number of mapped pages.
@@ -298,6 +319,7 @@ impl SparsePages {
         let first_page = addr >> PAGE_BITS;
         let last_page = (end - 1) >> PAGE_BITS;
         self.generation = self.generation.wrapping_add(1);
+        self.perm_generation += 1;
         for pn in first_page..=last_page {
             let entry = self.pages.entry(pn).or_insert_with(|| Page::fresh(perm));
             entry.perm = perm;
@@ -330,6 +352,7 @@ impl SparsePages {
             self.pages.remove(&pn);
         }
         self.generation = self.generation.wrapping_add(1);
+        self.perm_generation += 1;
         self.last_page.set(NO_PAGE);
         self.invalidate_jit_page_cache();
         Ok(())
@@ -368,6 +391,7 @@ impl SparsePages {
             }
         }
         self.generation = self.generation.wrapping_add(1);
+        self.perm_generation += 1;
         for pn in first_page..=last_page {
             let p = self.pages.get_mut(&pn).unwrap();
             p.perm = perm;
@@ -635,6 +659,14 @@ impl GuestMemory for SparsePages {
         SparsePages::protect(self, addr, len, perm)
     }
 
+    fn perm_generation(&self) -> u64 {
+        self.perm_generation
+    }
+
+    fn is_executable(&self, addr: u64, len: u64) -> bool {
+        SparsePages::is_executable(self, addr, len)
+    }
+
     fn zero_range(&mut self, addr: u64, len: u64) -> Result<(), MemFault> {
         SparsePages::zero_range(self, addr, len)
     }
@@ -673,6 +705,22 @@ impl LoaderMemory for SparsePages {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn is_executable_follows_permission_changes() {
+        let mut m = SparsePages::new();
+        m.map(0x1000, 0x2000, Perm::RX).unwrap();
+        let g0 = m.perm_generation();
+        assert!(m.is_executable(0x1000, 0x2000));
+        assert!(!m.is_executable(0x1000, 0x2001), "the third page is unmapped");
+        m.protect(0x2000, 0x1000, Perm::R).unwrap();
+        assert_ne!(m.perm_generation(), g0);
+        assert!(!m.is_executable(0x1000, 0x2000));
+        m.unmap(0x2000, 0x1000).unwrap();
+        assert!(!m.is_executable(0x2000, 1));
+        assert!(m.is_executable(0x1000, 0x1000));
+    }
+
     use super::*;
 
     #[test]

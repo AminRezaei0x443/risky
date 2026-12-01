@@ -136,3 +136,38 @@ fn madvise_dontneed_zeroes() {
     assert_eq!(call(&mut h, &mut mem, nr::MADVISE, [a + 1, 1, 4, 0, 0, 0]), -EINVAL);
     assert_eq!(call(&mut h, &mut mem, nr::MADVISE, [TOP, 1, 4, 0, 0, 0]), -ENOMEM);
 }
+
+/// `ContigArena` whose permission changes fail, as the arena's do when a
+/// split would exceed its region limit.
+struct RejectsProtect<'a>(&'a mut ContigArena);
+
+impl GuestMemory for RejectsProtect<'_> {
+    fn read_u8(&self, a: u64) -> Result<u8, MemFault> { self.0.read_u8(a) }
+    fn read_u16(&self, a: u64) -> Result<u16, MemFault> { self.0.read_u16(a) }
+    fn read_u32(&self, a: u64) -> Result<u32, MemFault> { self.0.read_u32(a) }
+    fn read_u64(&self, a: u64) -> Result<u64, MemFault> { self.0.read_u64(a) }
+    fn write_u8(&mut self, a: u64, v: u8) -> Result<(), MemFault> { self.0.write_u8(a, v) }
+    fn write_u16(&mut self, a: u64, v: u16) -> Result<(), MemFault> { self.0.write_u16(a, v) }
+    fn write_u32(&mut self, a: u64, v: u32) -> Result<(), MemFault> { self.0.write_u32(a, v) }
+    fn write_u64(&mut self, a: u64, v: u64) -> Result<(), MemFault> { self.0.write_u64(a, v) }
+    fn fetch_u16(&self, a: u64) -> Result<u16, MemFault> { self.0.fetch_u16(a) }
+    fn fetch_u32(&self, a: u64) -> Result<u32, MemFault> { self.0.fetch_u32(a) }
+    fn protect_range(&mut self, addr: u64, len: u64, _perm: Perm) -> Result<(), MemFault> {
+        Err(MemFault::OutOfBounds { addr, len })
+    }
+}
+
+/// A `munmap` whose permission change the memory rejects fails with ENOMEM
+/// and changes nothing: the pages stay accessible and the allocator does
+/// not reuse them.
+#[test]
+fn munmap_that_cannot_change_permissions_fails_and_changes_nothing() {
+    let (mut h, mut mem) = setup();
+    let a = mmap(&mut h, &mut mem, PAGE, R | W) as u64;
+    mem.write_u64(a, 0x55).unwrap();
+    let r = call(&mut h, &mut RejectsProtect(&mut mem), nr::MUNMAP, [a, PAGE, 0, 0, 0, 0]);
+    assert_eq!(r, -ENOMEM);
+    assert_eq!(mem.read_u64(a).unwrap(), 0x55, "the page is still mapped and unchanged");
+    let b = mmap(&mut h, &mut mem, PAGE, R | W) as u64;
+    assert_ne!(b, a, "the failed munmap did not return the page to the allocator");
+}

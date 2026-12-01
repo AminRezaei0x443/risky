@@ -1143,6 +1143,8 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
         let mut state = self.limit_state.clone();
         let pre = self.predecoded.clone();
         let has_tohost = self.tohost_addr.is_some();
+        let mut checked_generation = None;
+        let mut use_slots = true;
         loop {
             if let Some(name) = state.check(&self.cfg.limits) {
                 self.finalize_run_state(&state);
@@ -1158,6 +1160,17 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                 return RunOutcome::TestSignal { raw: v };
             }
 
+            // Pre-decoded slots skip the fetch's permission check. If any
+            // pre-decoded code is no longer executable (the guest removed
+            // `PROT_EXEC`), fetch through memory like the reference
+            // interpreter until it is again. Permissions change only between
+            // batches (system calls end a batch).
+            let generation = self.mem.perm_generation();
+            if checked_generation != Some(generation) {
+                checked_generation = Some(generation);
+                use_slots = pre.executable_in(&self.mem);
+            }
+
             // Inner batch: run up to BATCH instructions without rechecking
             // limits or tohost.
             let batch_end = state.retired + BATCH;
@@ -1166,7 +1179,8 @@ impl<H: SyscallHandler, M: LoaderMemory> Runtime<H, M> {
                     break StepOutcome::Ok;
                 }
                 let pc = self.cpu.pc;
-                let (outcome, retired) = if let Some(slot) = pre.slot(pc) {
+                let slot = if use_slots { pre.slot(pc) } else { None };
+                let (outcome, retired) = if let Some(slot) = slot {
                     // Fused slots (length == 8) represent two original
                     // RISC-V instructions; count both for instret/limit
                     // accounting so the count matches the reference interp.

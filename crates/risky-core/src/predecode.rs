@@ -243,6 +243,13 @@ impl Predecoded {
         self.regions.push(region);
     }
 
+    /// Whether every region is executable in `mem`. When it is not, a
+    /// pre-decoded slot may describe an instruction whose fetch faults, so
+    /// engines must fetch through memory instead.
+    pub fn executable_in<M: crate::GuestMemory + ?Sized>(&self, mem: &M) -> bool {
+        self.regions.iter().all(|r| mem.is_executable(r.base_pc, r.end_pc() - r.base_pc))
+    }
+
     /// Return the slot for the instruction starting at `pc`.
     ///
     /// Only the first region that contains `pc` is consulted: if that region

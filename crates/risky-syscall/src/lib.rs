@@ -909,10 +909,11 @@ impl LinuxLike {
         // Revoke access to the handed-out part, `[mmap_top, mmap_ceiling)`.
         let lo = addr.max(self.mmap_top);
         let hi = addr.saturating_add(aligned_len).min(self.mmap_ceiling);
-        if lo < hi {
-            // A memory that cannot change permissions keeps the range
-            // accessible; there is nothing better to do here.
-            let _ = mem.protect_range(lo, hi - lo, Perm::NONE);
+        // A memory that rejects the change (the arena's region limit) fails
+        // the call before any allocator state changes, as Linux fails
+        // `munmap` with ENOMEM when the mapping count would be exceeded.
+        if lo < hi && mem.protect_range(lo, hi - lo, Perm::NONE).is_err() {
+            return -ENOMEM;
         }
         // LIFO reclaim: if the freed region is the most recent allocation
         // (`addr == mmap_top`), bump mmap_top back up. Out-of-order frees

@@ -161,6 +161,10 @@ fn mmap_and_munmap_reject_overflowing_lengths() {
 
     let mut h = quiet();
     h.configure(0x10_0000, 0x20_0000, 0x30_0000, 0x40_0000);
+    // Guest memory covering the mmap region, as in a runtime: munmap
+    // changes the pages' permissions.
+    let mut mem = ContigArena::new(0x10_0000, 0x30_0000);
+    mem.map(0x10_0000, 0x30_0000, Perm::RW).unwrap();
     // Rounding u64::MAX up to a page used to overflow.
     assert_eq!(call(&mut h, &mut mem, nr::MMAP, [0, u64::MAX, 3, 0x22, u64::MAX, 0]), -ENOMEM);
     assert_eq!(call(&mut h, &mut mem, nr::MUNMAP, [0x40_0000, u64::MAX, 0, 0, 0, 0]), -EINVAL);

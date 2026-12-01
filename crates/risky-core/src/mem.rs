@@ -206,6 +206,26 @@ pub trait GuestMemory {
         Ok(())
     }
 
+    /// A number that changes whenever mappings or permissions change.
+    ///
+    /// Engines that run pre-decoded or compiled code do not check each
+    /// fetch against page permissions. They use this to notice a change and
+    /// then check with [`is_executable`](Self::is_executable) that the code
+    /// is still executable. The default is a constant 0, for memories whose
+    /// permissions never change.
+    fn perm_generation(&self) -> u64 {
+        0
+    }
+
+    /// Whether every byte of `[addr, addr + len)` is mapped with
+    /// [`Perm::X`], so instruction fetches from it succeed. The default is
+    /// `true`, for memories that do not track permissions (see
+    /// [`protect_range`](Self::protect_range)).
+    fn is_executable(&self, addr: u64, len: u64) -> bool {
+        let _ = (addr, len);
+        true
+    }
+
     /// Set every byte of `[addr, addr + len)` to zero whatever its
     /// permissions, as the kernel does for a fresh anonymous mapping.
     /// `len == 0` does nothing.

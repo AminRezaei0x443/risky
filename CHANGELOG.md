@@ -28,7 +28,12 @@
 - `mmap` applies its `prot`, and memory it hands out again reads as zero.
   `munmap` makes the unmapped range inaccessible, `mprotect` changes
   permissions anywhere in guest memory, and `madvise(MADV_DONTNEED)` zeroes.
-  Code the JIT compiled before such a change observes it.
+  Code the JIT compiled before such a change observes it, for data accesses
+  and for execution: once any pre-decoded code is no longer executable, the
+  fast interpreter and the JIT fetch through memory, as the reference
+  interpreter does, until it is executable again. A `munmap` whose
+  permission change the memory rejects returns `ENOMEM` and changes
+  nothing.
 - `getrandom` and `AT_RANDOM` take their bytes from `LinuxLike::entropy`:
   `Zeros` (the default, reproducible), `OsEntropy`, or `Seeded`.
 - The loader checks that argv, envp, and auxv fit in the stack and returns
@@ -46,8 +51,9 @@
   the `op_id` of `jit_fp_step`.
 - `SyscallHandler::host_alloc` and `host_free` take the guest memory, and
   `SyscallHandler::at_random` is new.
-- `GuestMemory` has two new provided methods, `protect_range` and
-  `zero_range`.
+- `GuestMemory` has four new provided methods: `protect_range`,
+  `zero_range`, `perm_generation`, and `is_executable`. `Predecoded` has
+  `executable_in`.
 - `LoadOptions::at_random` is new, and `LoadError::StackTooSmall` is a new
   variant.
 

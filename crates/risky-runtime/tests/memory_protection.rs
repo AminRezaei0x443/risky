@@ -116,3 +116,43 @@ fn munmap_revokes_access_on_every_engine() {
         );
     });
 }
+
+/// Code on the text's second page, called 100 times (so the fast
+/// interpreter and the JIT have cached it), then made read-only with
+/// `mprotect` and called again.
+fn exec_revocation_program() -> Vec<u32> {
+    let mut code = vec![
+        0x0640_0493, // li s1, 100
+        0x0001_1437, // lui s0, 0x11 (func, on the second page)
+        0x0004_00e7, // loop: jalr ra, 0(s0)
+        0xfff4_8493, // addi s1, s1, -1
+        0xfe04_9ce3, // bnez s1, loop
+        0x0e20_0893, // li a7, 226 (mprotect)
+        0x0004_0513, // mv a0, s0
+        0x0000_15b7, // lui a1, 0x1 (4096)
+        0x0010_0613, // li a2, 1 (PROT_READ)
+        0x0000_0073, // ecall
+        0x0004_00e7, // jalr ra, 0(s0): the fetch at func faults
+        0x0010_0073, // ebreak
+    ];
+    code.resize(0x400, 0x0000_0013); // nops up to the second page
+    code.extend([
+        0x0015_0513, // func: addi a0, a0, 1
+        0x0000_8067, // ret
+    ]);
+    code
+}
+
+/// Removing execute permission from code every engine has already run
+/// makes the next fetch from it fault, as in the reference interpreter.
+#[test]
+fn mprotect_revokes_execute_access_on_every_engine() {
+    let func = BASE + 0x1000;
+    each_engine(&exec_revocation_program(), |engine, outcome, _, s1, _| {
+        assert!(
+            matches!(outcome, RunOutcome::Trapped(Trap::InstructionFault { pc }) if pc == func),
+            "{engine}: {outcome:?}"
+        );
+        assert_eq!(s1, 0, "{engine}: the loop completed before the mprotect");
+    });
+}
