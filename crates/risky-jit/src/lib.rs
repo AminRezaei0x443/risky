@@ -166,6 +166,64 @@ pub fn helper_fingerprint() -> u64 {
     h
 }
 
+/// A fingerprint of the data layout that compiled code depends on.
+///
+/// Generated code reads and writes `Cpu64`, `IbcEntry`, `ContigArena`, and
+/// `SparsePages` fields at offsets fixed when it is compiled. The
+/// fingerprint hashes those types' sizes and the offsets of every field the
+/// code generators use. Persisted native code (the runtime's on-disk block
+/// cache and AOT images) records it and is rejected when it differs, so code
+/// compiled against another layout is never run, whatever the version
+/// numbers say.
+#[must_use]
+pub fn layout_fingerprint() -> u64 {
+    use core::mem::{offset_of, size_of};
+    use risky_core::Cpu64;
+    use risky_core::cpu::IbcEntry;
+    use risky_memory::{ContigArena, SparsePages};
+    let parts = [
+        size_of::<Cpu64>(),
+        offset_of!(Cpu64, xregs),
+        offset_of!(Cpu64, fregs),
+        offset_of!(Cpu64, pc),
+        offset_of!(Cpu64, instret),
+        offset_of!(Cpu64, jit_fault),
+        offset_of!(Cpu64, jit_reservation_granule),
+        offset_of!(Cpu64, jit_link_budget),
+        offset_of!(Cpu64, ibc),
+        offset_of!(Cpu64, resident_ibc),
+        offset_of!(Cpu64, jit_ibc_hits),
+        offset_of!(Cpu64, jit_ibc_misses),
+        offset_of!(Cpu64, jit_ibc_budget_exits),
+        offset_of!(Cpu64, jit_edge_from),
+        offset_of!(Cpu64, jit_edge_to),
+        offset_of!(Cpu64, jit_edge_seq),
+        size_of::<IbcEntry>(),
+        offset_of!(IbcEntry, target_pc),
+        offset_of!(IbcEntry, entry),
+        risky_core::cpu::IBC_SIZE,
+        size_of::<ContigArena>(),
+        offset_of!(ContigArena, jit_fast_base),
+        offset_of!(ContigArena, jit_fast_size),
+        offset_of!(ContigArena, jit_fast_host_ptr),
+        offset_of!(ContigArena, jit_load_base),
+        offset_of!(ContigArena, jit_load_size),
+        offset_of!(ContigArena, jit_load_host_ptr),
+        size_of::<SparsePages>(),
+        offset_of!(SparsePages, jit_page_num),
+        offset_of!(SparsePages, jit_page_host),
+        offset_of!(SparsePages, jit_page_perm),
+    ];
+    // FNV-1a over the little-endian values.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for p in parts {
+        for b in (p as u64).to_le_bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
 /// Host instruction set this crate was built for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostIsa {

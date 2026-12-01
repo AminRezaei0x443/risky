@@ -29,7 +29,13 @@ use std::time::Instant;
 use thiserror::Error;
 
 const AOT_MAGIC: &[u8; 8] = b"RSKAOT01";
-const AOT_ABI: &str = "risky-aot-x86_64-v2-cranelift-0.116";
+/// The ABI an artifact must record to load: a version (3: the
+/// `ContigArena` fields generated code reads moved) and the layout
+/// fingerprint of the data compiled code accesses, so an image compiled
+/// against another layout is rejected.
+fn aot_abi() -> String {
+    format!("risky-aot-x86_64-v3-cranelift-0.116-layout-{:016x}", risky_jit::layout_fingerprint())
+}
 const MAX_AOT_ARTIFACT_BYTES: usize = 512 * 1024 * 1024;
 const MAX_AOT_PC_SPAN_BYTES: u64 = 64 * 1024 * 1024;
 const MISSING_FUNCTION: u32 = u32::MAX;
@@ -432,7 +438,7 @@ pub fn compile_module(
     report.compile_ms = started.elapsed().as_secs_f64() * 1_000.0;
     Ok((
         AotArtifact {
-            abi: AOT_ABI.to_string(),
+            abi: aot_abi(),
             module_hash: module_hash(&module.bytes),
             functions,
         },
@@ -488,7 +494,7 @@ impl AotArtifact {
         }
         let artifact: Self =
             postcard::from_bytes(payload).map_err(|_| AotError::InvalidArtifact)?;
-        if artifact.abi != AOT_ABI || artifact.module_hash != module_hash(module_bytes) {
+        if artifact.abi != aot_abi() || artifact.module_hash != module_hash(module_bytes) {
             return Err(AotError::InvalidArtifact);
         }
         validate_artifact(&artifact)?;
@@ -1014,7 +1020,7 @@ mod coverage_tests {
     fn artifact_roundtrip_is_module_keyed_and_checksum_protected() {
         let module = b"exact guest bytes";
         let artifact = AotArtifact {
-            abi: AOT_ABI.to_string(),
+            abi: aot_abi(),
             module_hash: module_hash(module),
             functions: Vec::new(),
         };
@@ -1032,6 +1038,19 @@ mod coverage_tests {
             AotArtifact::from_bytes(&corrupt, module),
             Err(AotError::InvalidArtifact)
         ));
+    }
+
+    /// Images from an older ABI, or compiled against another data layout,
+    /// are rejected.
+    #[test]
+    fn artifacts_with_another_abi_or_layout_are_rejected() {
+        let module = b"exact guest bytes";
+        let other_layout = aot_abi().replace(&format!("{:016x}", risky_jit::layout_fingerprint()), "0000000000000000");
+        for abi in ["risky-aot-x86_64-v2-cranelift-0.116".to_string(), other_layout] {
+            let artifact = AotArtifact { abi: abi.clone(), module_hash: module_hash(module), functions: Vec::new() };
+            let encoded = artifact.to_bytes().unwrap();
+            assert!(matches!(AotArtifact::from_bytes(&encoded, module), Err(AotError::InvalidArtifact)), "{abi}");
+        }
     }
 
     #[test]
@@ -1059,7 +1078,7 @@ mod coverage_tests {
         function.start_pc = 0x1010;
         let compiled = compile_aot_function(&function).unwrap();
         let artifact = AotArtifact {
-            abi: AOT_ABI.to_string(),
+            abi: aot_abi(),
             module_hash: module_hash(b"guest"),
             functions: vec![AotFunctionBlob {
                 name: "secondary".to_string(),

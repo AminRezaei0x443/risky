@@ -34,6 +34,12 @@
   interpreter does, until it is executable again. A `munmap` whose
   permission change the memory rejects returns `ENOMEM` and changes
   nothing.
+- Persisted native code is tied to the data layout it was compiled
+  against. `risky_jit::layout_fingerprint` hashes the sizes and field
+  offsets generated code uses; the on-disk JIT cache (format 4, ABI 4)
+  and AOT images (ABI v3) record it and are rejected when it differs. This
+  release moves `ContigArena`'s native-access fields, so caches and images
+  from earlier versions are recompiled instead of reading the wrong fields.
 - `getrandom` and `AT_RANDOM` take their bytes from `LinuxLike::entropy`:
   `Zeros` (the default, reproducible), `OsEntropy`, or `Seeded`.
 - The loader checks that argv, envp, and auxv fit in the stack and returns
@@ -63,7 +69,7 @@
   code that jumps to unmapped or unrelated addresses. Cached blocks call
   helpers through absolute addresses, which differ between processes under
   address-space layout randomization, but a file written by one process was
-  loaded by any other. The cache format (3) now records a fingerprint of
+  loaded by any other. The cache header now records a fingerprint of
   the helper addresses, `risky_jit::helper_fingerprint`, and a file whose
   fingerprint differs is recompiled. In practice a cache is now reused only
   within the process that wrote it; recording relocations so files can be

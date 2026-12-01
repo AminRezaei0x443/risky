@@ -43,13 +43,17 @@ const CACHE_MAGIC: &[u8; 8] = b"RSKJITC1";
 /// helper addresses the cached code embeds. It is not part of the file name:
 /// it changes with every process under address-space randomization, and a
 /// mismatch only means the file is recompiled and rewritten.
-const CACHE_FORMAT_VERSION: u32 = 3;
+/// 4: the header also records [`risky_jit::layout_fingerprint`], which the
+/// file name carries too.
+const CACHE_FORMAT_VERSION: u32 = 4;
 /// Version of the contract between cached machine code and the running
 /// process: helper calling conventions and the `Cpu64` layout. Bump it
 /// whenever cached code would behave differently in a new build. 3: the
 /// floating-point helper takes the rounding mode in its operation tag, so
-/// older blocks (with zero there) would round to nearest even.
-const JIT_CACHE_ABI_VERSION: u32 = 3;
+/// older blocks (with zero there) would round to nearest even. 4: the
+/// `ContigArena` fields generated code reads moved. Layout changes are also
+/// caught by the layout fingerprint in the header and file name.
+const JIT_CACHE_ABI_VERSION: u32 = 4;
 const JIT_CACHE_VERSION: &str = concat!("risky-jit/", env!("CARGO_PKG_VERSION"));
 static CACHE_STORE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -564,10 +568,11 @@ impl OnDiskCache {
     ) -> Self {
         let module_hash = module_sha256(module_bytes);
         let name = format!(
-            "risky-jit-v{CACHE_FORMAT_VERSION}-{}-{}-{}-abi{JIT_CACHE_ABI_VERSION}-{}.rjc",
+            "risky-jit-v{CACHE_FORMAT_VERSION}-{}-{}-{}-abi{JIT_CACHE_ABI_VERSION}-l{:016x}-{}.rjc",
             host_arch(),
             std::env::consts::OS,
             backend_tag(backend),
+            risky_jit::layout_fingerprint(),
             hex32(&module_hash),
         );
         Self {
@@ -656,6 +661,7 @@ fn encode_cache_file(module_hash: &[u8; 32], blocks: &[CachedBlock]) -> Vec<u8> 
     put_u32(&mut out, CACHE_FORMAT_VERSION);
     put_u32(&mut out, JIT_CACHE_ABI_VERSION);
     put_u64(&mut out, risky_jit::helper_fingerprint());
+    put_u64(&mut out, risky_jit::layout_fingerprint());
     put_str(&mut out, host_arch());
     put_str(&mut out, std::env::consts::OS);
     put_str(&mut out, JIT_CACHE_VERSION);
@@ -696,6 +702,9 @@ fn decode_cache_file(bytes: &[u8], module_hash: &[u8; 32]) -> Option<Vec<CachedB
     // Cached code calls helpers through absolute addresses: reuse it only
     // where every one of them is still correct.
     if cur.u64()? != risky_jit::helper_fingerprint() {
+        return None;
+    }
+    if cur.u64()? != risky_jit::layout_fingerprint() {
         return None;
     }
     if cur.string()? != host_arch() {
@@ -869,16 +878,38 @@ mod tests {
         assert_eq!(blocks[0].start_pc, 0x1000);
     }
 
-    /// A cache written before the floating-point helper took the rounding
-    /// mode (ABI 2) is rejected, so its blocks are recompiled.
+    /// Caches written with an older ABI (2: before the floating-point
+    /// helper took the rounding mode; 3: before the arena fields moved) are
+    /// rejected, so their blocks are recompiled.
     #[test]
     fn cache_files_with_an_older_abi_are_rejected() {
         let hash = [7u8; 32];
+        for old in [2u32, 3] {
+            let mut bytes = encode_cache_file(&hash, &[block()]);
+            let abi = CACHE_MAGIC.len() + 4;
+            assert_eq!(bytes[abi..abi + 4], JIT_CACHE_ABI_VERSION.to_le_bytes());
+            bytes[abi..abi + 4].copy_from_slice(&old.to_le_bytes());
+            assert!(decode_cache_file(&bytes, &hash).is_none(), "ABI {old}");
+        }
+    }
+
+    /// A cache compiled against another data layout is rejected even with
+    /// the current ABI number, and is looked for under another name.
+    #[test]
+    fn cache_files_from_another_layout_are_rejected() {
+        let hash = [7u8; 32];
         let mut bytes = encode_cache_file(&hash, &[block()]);
-        let abi = CACHE_MAGIC.len() + 4;
-        assert_eq!(bytes[abi..abi + 4], JIT_CACHE_ABI_VERSION.to_le_bytes());
-        bytes[abi..abi + 4].copy_from_slice(&2u32.to_le_bytes());
+        let fp = CACHE_MAGIC.len() + 16;
+        assert_eq!(bytes[fp..fp + 8], risky_jit::layout_fingerprint().to_le_bytes());
+        bytes[fp] ^= 1;
         assert!(decode_cache_file(&bytes, &hash).is_none());
+        // Older formats (2: no fingerprint; 3: helper fingerprint only) are
+        // rejected as well.
+        for format in [2u32, 3] {
+            let mut old = encode_cache_file(&hash, &[block()]);
+            old[CACHE_MAGIC.len()..CACHE_MAGIC.len() + 4].copy_from_slice(&format.to_le_bytes());
+            assert!(decode_cache_file(&old, &hash).is_none(), "format {format}");
+        }
     }
 
     #[test]
@@ -887,6 +918,7 @@ mod tests {
         let cache = OnDiskCache::new(&dir, &Arc::from(&b"module"[..]), risky_jit::BackendKind::ContigArena);
         let name = cache.path.file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.contains(&format!("-abi{JIT_CACHE_ABI_VERSION}-")), "{name}");
+        assert!(name.contains(&format!("-l{:016x}-", risky_jit::layout_fingerprint())), "{name}");
     }
 
     /// A cache written where the helpers had other addresses (another
