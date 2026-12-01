@@ -44,8 +44,8 @@ if [ "$mode" = kani ]; then
     cd "$root"
     cargo kani -p risky-sail-equiv --only-codegen
     # One process per proof, so each result is reported with its name. Most
-    # take one to seven minutes and `fence` about 26; the timeout catches a
-    # change that makes a proof blow up.
+    # take one to seven minutes; the timeout catches a change that makes a
+    # proof blow up.
     logs=$(mktemp -d)
     trap 'rm -rf "$logs"' EXIT
     export logs

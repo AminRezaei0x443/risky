@@ -45,11 +45,14 @@ and a wrong `REMU` result.
 
 ## Scope
 
-277 forms. Each instruction is checked with three register patterns:
+278 forms. Each instruction is checked with three register patterns:
 distinct registers (`rd = x1, rs1 = x2, rs2 = x3`), `rd = x0`, and all
 registers equal (`x5`).
 
-- **RV64I**, including `ECALL`, `EBREAK`, `FENCE`, `FENCE.TSO`, and `FENCE.I`.
+- **RV64I**, including `ECALL`, `EBREAK`, `FENCE`, `FENCE.TSO`, and
+  `FENCE.I`. `FENCE` is checked for every `pred` (with `succ` = rw) and
+  every `succ` (with `pred` = rw), as two forms. With both fields symbolic,
+  the proof needs more memory than a CI runner has.
 - **M.** `MUL` and `MULW` are proved for all values. The other
   multiplications, divisions, and remainders are proved for bounded
   operands. Kani's SAT backend cannot prove two 64-bit (or 32-bit)
@@ -151,5 +154,5 @@ The script downloads and builds the pinned tools into `.local/toolchains`
 are given in binary. Isla's output is cached in `.local/sail-equiv-cache`, keyed
 by the model, the configuration, and the opcode. Without the cache, a full
 regeneration takes about ten minutes. The proofs take two minutes each on
-average, up to seven for the AMOs and 26 for `FENCE`, and about 6 GB of
-memory at most. The Assurance workflow runs `--check` and every proof.
+average, up to seven for the AMOs, and about 6 GB of memory at most. CI
+runs them one at a time in eight shards. The Assurance workflow runs `--check` and every proof.

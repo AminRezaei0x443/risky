@@ -9559,14 +9559,13 @@ pub fn check_ebreak<S: Assume>(s: &S) -> bool {
     p.finish(held, env.as_ref());
     true
 }
-fn fence_t0<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
+fn fence_pred_t0<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
     let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !v97 { return None; }
+    let v96 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
+    if !v96 { return None; }
     if !((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128)) { return None; }
-    let v107 = ((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128));
-    if !v107 { return None; }
+    let v106 = ((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128));
+    if !v106 { return None; }
     if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
     if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
     if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
@@ -9583,30 +9582,19 @@ fn fence_t0<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
     if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
     if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
     if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    let v183 = ((((v0 >> 0) & 0x3) == 0x1u128));
-    if !v183 { return None; }
-    let v186 = (!((((v1 >> 0) & 0x3) == 0x1u128)));
-    if !v186 { return None; }
+    let v182 = ((((v0 >> 0) & 0x3) == 0x1u128));
+    if !v182 { return None; }
     if !((((v0 >> 0) & 0x3) == 0x1u128)) { return None; }
-    let v191 = (!((((v1 >> 0) & 0x3) == 0x3u128)));
-    if !v191 { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x1u128)) { return None; }
-    let v200 = (!((((v1 >> 0) & 0x3) == 0x2u128)));
-    if !v200 { return None; }
-    if !(!(!((((v1 >> 0) & 0x3) == 0x0u128)))) { return None; }
     e.result(SailResult::Retire);
     Some(())
 }
-fn fence_t1<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
+fn fence_pred_t1<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
     let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !v97 { return None; }
+    let v96 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
+    if !v96 { return None; }
     if !((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128)) { return None; }
-    let v107 = ((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128));
-    if !v107 { return None; }
+    let v106 = ((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128));
+    if !v106 { return None; }
     if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
     if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
     if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
@@ -9623,165 +9611,47 @@ fn fence_t1<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
     if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
     if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
     if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    let v183 = ((((v0 >> 0) & 0x3) == 0x1u128));
-    if !v183 { return None; }
-    let v186 = (!((((v1 >> 0) & 0x3) == 0x1u128)));
-    if !v186 { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x1u128)) { return None; }
-    let v191 = (!((((v1 >> 0) & 0x3) == 0x3u128)));
-    if !v191 { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x1u128)) { return None; }
-    let v200 = (!((((v1 >> 0) & 0x3) == 0x2u128)));
-    if !(!v200) { return None; }
-    e.result(SailResult::Retire);
-    Some(())
-}
-fn fence_t2<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
-    let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !v97 { return None; }
-    if !((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128)) { return None; }
-    let v107 = ((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128));
-    if !v107 { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    let v183 = ((((v0 >> 0) & 0x3) == 0x1u128));
-    if !v183 { return None; }
-    let v186 = (!((((v1 >> 0) & 0x3) == 0x1u128)));
-    if !v186 { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x1u128)) { return None; }
-    let v191 = (!((((v1 >> 0) & 0x3) == 0x3u128)));
-    if !(!v191) { return None; }
-    e.result(SailResult::Retire);
-    Some(())
-}
-fn fence_t3<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
-    let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !v97 { return None; }
-    if !((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128)) { return None; }
-    let v107 = ((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128));
-    if !v107 { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    let v183 = ((((v0 >> 0) & 0x3) == 0x1u128));
-    if !v183 { return None; }
-    let v186 = (!((((v1 >> 0) & 0x3) == 0x1u128)));
-    if !(!v186) { return None; }
-    e.result(SailResult::Retire);
-    Some(())
-}
-fn fence_t4<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
-    let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !v97 { return None; }
-    if !((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128)) { return None; }
-    let v107 = ((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128));
-    if !v107 { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    let v183 = ((((v0 >> 0) & 0x3) == 0x1u128));
-    if !(!v183) { return None; }
+    let v182 = ((((v0 >> 0) & 0x3) == 0x1u128));
+    if !(!v182) { return None; }
     if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
     if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
     if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
     if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    let v194 = (!((((v1 >> 0) & 0x3) == 0x0u128)));
-    if !v194 { return None; }
     if !(!(!((((v0 >> 0) & 0x3) == 0x0u128)))) { return None; }
     e.result(SailResult::Retire);
     Some(())
 }
-fn fence_t5<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
+fn fence_pred_t2<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
     let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !v97 { return None; }
+    let v96 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
+    if !v96 { return None; }
     if !((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128)) { return None; }
-    let v107 = ((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128));
-    if !v107 { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128)) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    let v183 = ((((v0 >> 0) & 0x3) == 0x1u128));
-    if !(!v183) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    let v194 = (!((((v1 >> 0) & 0x3) == 0x0u128)));
-    if !(!v194) { return None; }
+    let v106 = ((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128));
+    if !(!v106) { return None; }
+    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
+    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
+    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
+    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
+    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
+    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
+    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
+    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
+    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
+    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
+    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
+    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
+    let v174 = ((((v0 >> 0) & 0x3) == 0x3u128));
+    if !v174 { return None; }
     e.result(SailResult::Retire);
     Some(())
 }
-fn fence_t6<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
+fn fence_pred_t3<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
     let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !v97 { return None; }
+    let v96 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
+    if !v96 { return None; }
     if !((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128)) { return None; }
-    let v107 = ((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128));
-    if !(!v107) { return None; }
+    let v106 = ((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128));
+    if !(!v106) { return None; }
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
@@ -9794,264 +9664,16 @@ fn fence_t6<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    let v175 = ((((v0 >> 0) & 0x3) == 0x3u128));
-    if !v175 { return None; }
-    let v178 = (!((((v1 >> 0) & 0x3) == 0x3u128)));
-    if !v178 { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x3u128)) { return None; }
-    let v187 = (!((((v1 >> 0) & 0x3) == 0x1u128)));
-    if !v187 { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x3u128)) { return None; }
-    let v196 = (!((((v1 >> 0) & 0x3) == 0x2u128)));
-    if !v196 { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    if !(!(!((((v1 >> 0) & 0x3) == 0x0u128)))) { return None; }
+    let v174 = ((((v0 >> 0) & 0x3) == 0x3u128));
+    if !(!v174) { return None; }
+    if !((((v0 >> 0) & 0x3) == 0x2u128)) { return None; }
     e.result(SailResult::Retire);
     Some(())
 }
-fn fence_t7<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
+fn fence_pred_t4<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
     let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !v97 { return None; }
-    if !((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128)) { return None; }
-    let v107 = ((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128));
-    if !(!v107) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    let v175 = ((((v0 >> 0) & 0x3) == 0x3u128));
-    if !v175 { return None; }
-    let v178 = (!((((v1 >> 0) & 0x3) == 0x3u128)));
-    if !v178 { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x3u128)) { return None; }
-    let v187 = (!((((v1 >> 0) & 0x3) == 0x1u128)));
-    if !v187 { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x3u128)) { return None; }
-    let v196 = (!((((v1 >> 0) & 0x3) == 0x2u128)));
-    if !(!v196) { return None; }
-    e.result(SailResult::Retire);
-    Some(())
-}
-fn fence_t8<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
-    let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !v97 { return None; }
-    if !((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128)) { return None; }
-    let v107 = ((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128));
-    if !(!v107) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    let v175 = ((((v0 >> 0) & 0x3) == 0x3u128));
-    if !v175 { return None; }
-    let v178 = (!((((v1 >> 0) & 0x3) == 0x3u128)));
-    if !v178 { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x3u128)) { return None; }
-    let v187 = (!((((v1 >> 0) & 0x3) == 0x1u128)));
-    if !(!v187) { return None; }
-    e.result(SailResult::Retire);
-    Some(())
-}
-fn fence_t9<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
-    let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !v97 { return None; }
-    if !((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128)) { return None; }
-    let v107 = ((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128));
-    if !(!v107) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    let v175 = ((((v0 >> 0) & 0x3) == 0x3u128));
-    if !v175 { return None; }
-    let v178 = (!((((v1 >> 0) & 0x3) == 0x3u128)));
-    if !(!v178) { return None; }
-    e.result(SailResult::Retire);
-    Some(())
-}
-fn fence_t10<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
-    let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !v97 { return None; }
-    if !((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128)) { return None; }
-    let v107 = ((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128));
-    if !(!v107) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    let v175 = ((((v0 >> 0) & 0x3) == 0x3u128));
-    if !(!v175) { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x2u128)) { return None; }
-    let v180 = (!((((v1 >> 0) & 0x3) == 0x3u128)));
-    if !v180 { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x2u128)) { return None; }
-    let v185 = (!((((v1 >> 0) & 0x3) == 0x2u128)));
-    if !v185 { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x2u128)) { return None; }
-    let v198 = (!((((v1 >> 0) & 0x3) == 0x1u128)));
-    if !v198 { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    if !(!(!((((v1 >> 0) & 0x3) == 0x0u128)))) { return None; }
-    e.result(SailResult::Retire);
-    Some(())
-}
-fn fence_t11<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
-    let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !v97 { return None; }
-    if !((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128)) { return None; }
-    let v107 = ((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128));
-    if !(!v107) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    let v175 = ((((v0 >> 0) & 0x3) == 0x3u128));
-    if !(!v175) { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x2u128)) { return None; }
-    let v180 = (!((((v1 >> 0) & 0x3) == 0x3u128)));
-    if !v180 { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x2u128)) { return None; }
-    let v185 = (!((((v1 >> 0) & 0x3) == 0x2u128)));
-    if !v185 { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x2u128)) { return None; }
-    let v198 = (!((((v1 >> 0) & 0x3) == 0x1u128)));
-    if !(!v198) { return None; }
-    e.result(SailResult::Retire);
-    Some(())
-}
-fn fence_t12<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
-    let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !v97 { return None; }
-    if !((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128)) { return None; }
-    let v107 = ((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128));
-    if !(!v107) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    let v175 = ((((v0 >> 0) & 0x3) == 0x3u128));
-    if !(!v175) { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x2u128)) { return None; }
-    let v180 = (!((((v1 >> 0) & 0x3) == 0x3u128)));
-    if !v180 { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x2u128)) { return None; }
-    let v185 = (!((((v1 >> 0) & 0x3) == 0x2u128)));
-    if !(!v185) { return None; }
-    e.result(SailResult::Retire);
-    Some(())
-}
-fn fence_t13<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
-    let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !v97 { return None; }
-    if !((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128)) { return None; }
-    let v107 = ((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128));
-    if !(!v107) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    let v175 = ((((v0 >> 0) & 0x3) == 0x3u128));
-    if !(!v175) { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x2u128)) { return None; }
-    let v180 = (!((((v1 >> 0) & 0x3) == 0x3u128)));
-    if !(!v180) { return None; }
-    e.result(SailResult::Retire);
-    Some(())
-}
-fn fence_t14<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
-    let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !(!v97) { return None; }
+    let v96 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
+    if !(!v96) { return None; }
     if !(!((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128))) { return None; }
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
@@ -10066,31 +9688,15 @@ fn fence_t14<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    let v175 = ((((v0 >> 0) & 0x3) == 0x3u128));
-    if !v175 { return None; }
-    let v178 = (!((((v1 >> 0) & 0x3) == 0x3u128)));
-    if !v178 { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x3u128)) { return None; }
-    let v187 = (!((((v1 >> 0) & 0x3) == 0x1u128)));
-    if !v187 { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x3u128)) { return None; }
-    let v196 = (!((((v1 >> 0) & 0x3) == 0x2u128)));
-    if !v196 { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    if !(!(!((((v1 >> 0) & 0x3) == 0x0u128)))) { return None; }
+    let v174 = ((((v0 >> 0) & 0x3) == 0x3u128));
+    if !v174 { return None; }
     e.result(SailResult::Retire);
     Some(())
 }
-fn fence_t15<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
+fn fence_pred_t5<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
     let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !(!v97) { return None; }
+    let v96 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
+    if !(!v96) { return None; }
     if !(!((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128))) { return None; }
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
@@ -10105,28 +9711,17 @@ fn fence_t15<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    let v175 = ((((v0 >> 0) & 0x3) == 0x3u128));
-    if !v175 { return None; }
-    let v178 = (!((((v1 >> 0) & 0x3) == 0x3u128)));
-    if !v178 { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x3u128)) { return None; }
-    let v187 = (!((((v1 >> 0) & 0x3) == 0x1u128)));
-    if !v187 { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x3u128)) { return None; }
-    let v196 = (!((((v1 >> 0) & 0x3) == 0x2u128)));
-    if !(!v196) { return None; }
+    let v174 = ((((v0 >> 0) & 0x3) == 0x3u128));
+    if !(!v174) { return None; }
+    let v176 = ((((v0 >> 0) & 0x3) == 0x2u128));
+    if !v176 { return None; }
     e.result(SailResult::Retire);
     Some(())
 }
-fn fence_t16<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
+fn fence_pred_t6<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
     let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !(!v97) { return None; }
+    let v96 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
+    if !(!v96) { return None; }
     if !(!((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128))) { return None; }
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
@@ -10141,227 +9736,22 @@ fn fence_t16<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    let v175 = ((((v0 >> 0) & 0x3) == 0x3u128));
-    if !v175 { return None; }
-    let v178 = (!((((v1 >> 0) & 0x3) == 0x3u128)));
-    if !v178 { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x3u128)) { return None; }
-    let v187 = (!((((v1 >> 0) & 0x3) == 0x1u128)));
-    if !(!v187) { return None; }
-    e.result(SailResult::Retire);
-    Some(())
-}
-fn fence_t17<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
-    let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !(!v97) { return None; }
-    if !(!((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    let v175 = ((((v0 >> 0) & 0x3) == 0x3u128));
-    if !v175 { return None; }
-    let v178 = (!((((v1 >> 0) & 0x3) == 0x3u128)));
-    if !(!v178) { return None; }
-    e.result(SailResult::Retire);
-    Some(())
-}
-fn fence_t18<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
-    let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !(!v97) { return None; }
-    if !(!((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    let v175 = ((((v0 >> 0) & 0x3) == 0x3u128));
-    if !(!v175) { return None; }
-    let v177 = ((((v0 >> 0) & 0x3) == 0x2u128));
-    if !v177 { return None; }
-    let v180 = (!((((v1 >> 0) & 0x3) == 0x3u128)));
-    if !v180 { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x2u128)) { return None; }
-    let v185 = (!((((v1 >> 0) & 0x3) == 0x2u128)));
-    if !v185 { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x2u128)) { return None; }
-    let v198 = (!((((v1 >> 0) & 0x3) == 0x1u128)));
-    if !v198 { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    if !(!(!((((v1 >> 0) & 0x3) == 0x0u128)))) { return None; }
-    e.result(SailResult::Retire);
-    Some(())
-}
-fn fence_t19<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
-    let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !(!v97) { return None; }
-    if !(!((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    let v175 = ((((v0 >> 0) & 0x3) == 0x3u128));
-    if !(!v175) { return None; }
-    let v177 = ((((v0 >> 0) & 0x3) == 0x2u128));
-    if !v177 { return None; }
-    let v180 = (!((((v1 >> 0) & 0x3) == 0x3u128)));
-    if !v180 { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x2u128)) { return None; }
-    let v185 = (!((((v1 >> 0) & 0x3) == 0x2u128)));
-    if !v185 { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x2u128)) { return None; }
-    let v198 = (!((((v1 >> 0) & 0x3) == 0x1u128)));
-    if !(!v198) { return None; }
-    e.result(SailResult::Retire);
-    Some(())
-}
-fn fence_t20<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
-    let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !(!v97) { return None; }
-    if !(!((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    let v175 = ((((v0 >> 0) & 0x3) == 0x3u128));
-    if !(!v175) { return None; }
-    let v177 = ((((v0 >> 0) & 0x3) == 0x2u128));
-    if !v177 { return None; }
-    let v180 = (!((((v1 >> 0) & 0x3) == 0x3u128)));
-    if !v180 { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x2u128)) { return None; }
-    let v185 = (!((((v1 >> 0) & 0x3) == 0x2u128)));
-    if !(!v185) { return None; }
-    e.result(SailResult::Retire);
-    Some(())
-}
-fn fence_t21<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
-    let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !(!v97) { return None; }
-    if !(!((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    let v175 = ((((v0 >> 0) & 0x3) == 0x3u128));
-    if !(!v175) { return None; }
-    let v177 = ((((v0 >> 0) & 0x3) == 0x2u128));
-    if !v177 { return None; }
-    let v180 = (!((((v1 >> 0) & 0x3) == 0x3u128)));
-    if !(!v180) { return None; }
-    e.result(SailResult::Retire);
-    Some(())
-}
-fn fence_t22<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
-    let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !(!v97) { return None; }
-    if !(!((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    let v175 = ((((v0 >> 0) & 0x3) == 0x3u128));
-    if !(!v175) { return None; }
-    let v177 = ((((v0 >> 0) & 0x3) == 0x2u128));
-    if !(!v177) { return None; }
+    let v174 = ((((v0 >> 0) & 0x3) == 0x3u128));
+    if !(!v174) { return None; }
+    let v176 = ((((v0 >> 0) & 0x3) == 0x2u128));
+    if !(!v176) { return None; }
     if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
     if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    let v183 = ((((v0 >> 0) & 0x3) == 0x1u128));
-    if !v183 { return None; }
-    let v186 = (!((((v1 >> 0) & 0x3) == 0x1u128)));
-    if !v186 { return None; }
+    let v182 = ((((v0 >> 0) & 0x3) == 0x1u128));
+    if !v182 { return None; }
     if !((((v0 >> 0) & 0x3) == 0x1u128)) { return None; }
-    let v191 = (!((((v1 >> 0) & 0x3) == 0x3u128)));
-    if !v191 { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x1u128)) { return None; }
-    let v200 = (!((((v1 >> 0) & 0x3) == 0x2u128)));
-    if !v200 { return None; }
-    if !(!(!((((v1 >> 0) & 0x3) == 0x0u128)))) { return None; }
     e.result(SailResult::Retire);
     Some(())
 }
-fn fence_t23<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
+fn fence_pred_t7<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
     let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !(!v97) { return None; }
+    let v96 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
+    if !(!v96) { return None; }
     if !(!((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128))) { return None; }
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
@@ -10376,203 +9766,92 @@ fn fence_t23<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
     if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    let v175 = ((((v0 >> 0) & 0x3) == 0x3u128));
-    if !(!v175) { return None; }
-    let v177 = ((((v0 >> 0) & 0x3) == 0x2u128));
-    if !(!v177) { return None; }
+    let v174 = ((((v0 >> 0) & 0x3) == 0x3u128));
+    if !(!v174) { return None; }
+    let v176 = ((((v0 >> 0) & 0x3) == 0x2u128));
+    if !(!v176) { return None; }
     if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
     if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    let v183 = ((((v0 >> 0) & 0x3) == 0x1u128));
-    if !v183 { return None; }
-    let v186 = (!((((v1 >> 0) & 0x3) == 0x1u128)));
-    if !v186 { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x1u128)) { return None; }
-    let v191 = (!((((v1 >> 0) & 0x3) == 0x3u128)));
-    if !v191 { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x1u128)) { return None; }
-    let v200 = (!((((v1 >> 0) & 0x3) == 0x2u128)));
-    if !(!v200) { return None; }
-    e.result(SailResult::Retire);
-    Some(())
-}
-fn fence_t24<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
-    let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !(!v97) { return None; }
-    if !(!((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    let v175 = ((((v0 >> 0) & 0x3) == 0x3u128));
-    if !(!v175) { return None; }
-    let v177 = ((((v0 >> 0) & 0x3) == 0x2u128));
-    if !(!v177) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    let v183 = ((((v0 >> 0) & 0x3) == 0x1u128));
-    if !v183 { return None; }
-    let v186 = (!((((v1 >> 0) & 0x3) == 0x1u128)));
-    if !v186 { return None; }
-    if !((((v0 >> 0) & 0x3) == 0x1u128)) { return None; }
-    let v191 = (!((((v1 >> 0) & 0x3) == 0x3u128)));
-    if !(!v191) { return None; }
-    e.result(SailResult::Retire);
-    Some(())
-}
-fn fence_t25<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
-    let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !(!v97) { return None; }
-    if !(!((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    let v175 = ((((v0 >> 0) & 0x3) == 0x3u128));
-    if !(!v175) { return None; }
-    let v177 = ((((v0 >> 0) & 0x3) == 0x2u128));
-    if !(!v177) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    let v183 = ((((v0 >> 0) & 0x3) == 0x1u128));
-    if !v183 { return None; }
-    let v186 = (!((((v1 >> 0) & 0x3) == 0x1u128)));
-    if !(!v186) { return None; }
-    e.result(SailResult::Retire);
-    Some(())
-}
-fn fence_t26<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
-    let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !(!v97) { return None; }
-    if !(!((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    let v175 = ((((v0 >> 0) & 0x3) == 0x3u128));
-    if !(!v175) { return None; }
-    let v177 = ((((v0 >> 0) & 0x3) == 0x2u128));
-    if !(!v177) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    let v183 = ((((v0 >> 0) & 0x3) == 0x1u128));
-    if !(!v183) { return None; }
+    let v182 = ((((v0 >> 0) & 0x3) == 0x1u128));
+    if !(!v182) { return None; }
     if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
     if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
     if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
     if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    let v194 = (!((((v1 >> 0) & 0x3) == 0x0u128)));
-    if !v194 { return None; }
     if !(!(!((((v0 >> 0) & 0x3) == 0x0u128)))) { return None; }
     e.result(SailResult::Retire);
     Some(())
 }
-fn fence_t27<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
-    let v0 = e.seg(0);
-    let v1 = e.seg(1);
-    let v97 = ((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128));
-    if !(!v97) { return None; }
-    if !(!((((0x0u128 << 2) | ((v0 >> 2) & 0x3)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    if !(!((((0x0u128 << 3) | ((v0 >> 1) & 0x7)) == 0x0u128))) { return None; }
-    let v175 = ((((v0 >> 0) & 0x3) == 0x3u128));
-    if !(!v175) { return None; }
-    let v177 = ((((v0 >> 0) & 0x3) == 0x2u128));
-    if !(!v177) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    let v183 = ((((v0 >> 0) & 0x3) == 0x1u128));
-    if !(!v183) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x3u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x2u128))) { return None; }
-    if !(!((((v0 >> 0) & 0x3) == 0x1u128))) { return None; }
-    let v194 = (!((((v1 >> 0) & 0x3) == 0x0u128)));
-    if !(!v194) { return None; }
-    e.result(SailResult::Retire);
-    Some(())
-}
-const FENCE: Form = Form { name: "fence", fixed: 0xf, bits: 32, length: 4, fields: &[("pred", 4, 24), ("succ", 4, 20)], access: 0, bounded: 0 };
-/// `fence`: Risky against the 28 Sail path(s). `false` if the
+const FENCE_PRED: Form = Form { name: "fence_pred", fixed: 0x30000f, bits: 32, length: 4, fields: &[("pred", 4, 24)], access: 0, bounded: 0 };
+/// `fence_pred`: Risky against the 8 Sail path(s). `false` if the
 /// source rejected the inputs (see [`Prepared::new`]).
-pub fn check_fence<S: Assume>(s: &S) -> bool {
-    let Some(p) = Prepared::new(&FENCE, s) else { return false };
+pub fn check_fence_pred<S: Assume>(s: &S) -> bool {
+    let Some(p) = Prepared::new(&FENCE_PRED, s) else { return false };
     let rv = p.read_values();
     let mut held = 0;
     let mut env = None;
-    { let mut e = p.env(s, &rv); if fence_t0(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t1(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t2(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t3(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t4(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t5(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t6(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t7(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t8(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t9(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t10(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t11(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t12(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t13(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t14(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t15(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t16(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t17(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t18(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t19(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t20(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t21(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t22(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t23(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t24(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t25(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t26(&mut e).is_some() { held += 1; env = Some(e); } }
-    { let mut e = p.env(s, &rv); if fence_t27(&mut e).is_some() { held += 1; env = Some(e); } }
+    { let mut e = p.env(s, &rv); if fence_pred_t0(&mut e).is_some() { held += 1; env = Some(e); } }
+    { let mut e = p.env(s, &rv); if fence_pred_t1(&mut e).is_some() { held += 1; env = Some(e); } }
+    { let mut e = p.env(s, &rv); if fence_pred_t2(&mut e).is_some() { held += 1; env = Some(e); } }
+    { let mut e = p.env(s, &rv); if fence_pred_t3(&mut e).is_some() { held += 1; env = Some(e); } }
+    { let mut e = p.env(s, &rv); if fence_pred_t4(&mut e).is_some() { held += 1; env = Some(e); } }
+    { let mut e = p.env(s, &rv); if fence_pred_t5(&mut e).is_some() { held += 1; env = Some(e); } }
+    { let mut e = p.env(s, &rv); if fence_pred_t6(&mut e).is_some() { held += 1; env = Some(e); } }
+    { let mut e = p.env(s, &rv); if fence_pred_t7(&mut e).is_some() { held += 1; env = Some(e); } }
+    p.finish(held, env.as_ref());
+    true
+}
+fn fence_succ_t0<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
+    let v0 = e.seg(0);
+    let v95 = (!((((v0 >> 0) & 0x3) == 0x3u128)));
+    if !v95 { return None; }
+    let v98 = (!((((v0 >> 0) & 0x3) == 0x1u128)));
+    if !v98 { return None; }
+    let v101 = (!((((v0 >> 0) & 0x3) == 0x2u128)));
+    if !v101 { return None; }
+    if !(!(!((((v0 >> 0) & 0x3) == 0x0u128)))) { return None; }
+    e.result(SailResult::Retire);
+    Some(())
+}
+fn fence_succ_t1<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
+    let v0 = e.seg(0);
+    let v95 = (!((((v0 >> 0) & 0x3) == 0x3u128)));
+    if !v95 { return None; }
+    let v98 = (!((((v0 >> 0) & 0x3) == 0x1u128)));
+    if !v98 { return None; }
+    let v101 = (!((((v0 >> 0) & 0x3) == 0x2u128)));
+    if !(!v101) { return None; }
+    e.result(SailResult::Retire);
+    Some(())
+}
+fn fence_succ_t2<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
+    let v0 = e.seg(0);
+    let v95 = (!((((v0 >> 0) & 0x3) == 0x3u128)));
+    if !v95 { return None; }
+    let v98 = (!((((v0 >> 0) & 0x3) == 0x1u128)));
+    if !(!v98) { return None; }
+    e.result(SailResult::Retire);
+    Some(())
+}
+fn fence_succ_t3<S: Source>(e: &mut Env<'_, S>) -> Option<()> {
+    let v0 = e.seg(0);
+    let v95 = (!((((v0 >> 0) & 0x3) == 0x3u128)));
+    if !(!v95) { return None; }
+    e.result(SailResult::Retire);
+    Some(())
+}
+const FENCE_SUCC: Form = Form { name: "fence_succ", fixed: 0x300000f, bits: 32, length: 4, fields: &[("succ", 4, 20)], access: 0, bounded: 0 };
+/// `fence_succ`: Risky against the 4 Sail path(s). `false` if the
+/// source rejected the inputs (see [`Prepared::new`]).
+pub fn check_fence_succ<S: Assume>(s: &S) -> bool {
+    let Some(p) = Prepared::new(&FENCE_SUCC, s) else { return false };
+    let rv = p.read_values();
+    let mut held = 0;
+    let mut env = None;
+    { let mut e = p.env(s, &rv); if fence_succ_t0(&mut e).is_some() { held += 1; env = Some(e); } }
+    { let mut e = p.env(s, &rv); if fence_succ_t1(&mut e).is_some() { held += 1; env = Some(e); } }
+    { let mut e = p.env(s, &rv); if fence_succ_t2(&mut e).is_some() { held += 1; env = Some(e); } }
+    { let mut e = p.env(s, &rv); if fence_succ_t3(&mut e).is_some() { held += 1; env = Some(e); } }
     p.finish(held, env.as_ref());
     true
 }
@@ -22750,7 +22029,8 @@ pub static FORMS: &[(&str, fn(&crate::check::Random) -> bool)] = &[
     ("sraw_alias", check_sraw_alias::<crate::check::Random>),
     ("ecall", check_ecall::<crate::check::Random>),
     ("ebreak", check_ebreak::<crate::check::Random>),
-    ("fence", check_fence::<crate::check::Random>),
+    ("fence_pred", check_fence_pred::<crate::check::Random>),
+    ("fence_succ", check_fence_succ::<crate::check::Random>),
     ("fence.tso", check_fence_tso::<crate::check::Random>),
     ("fence.i", check_fence_i::<crate::check::Random>),
     ("mul", check_mul::<crate::check::Random>),
@@ -23334,7 +22614,10 @@ mod proofs {
     fn ebreak() { check_ebreak(&Symbolic); }
     #[kani::proof]
     #[kani::unwind(34)]
-    fn fence() { check_fence(&Symbolic); }
+    fn fence_pred() { check_fence_pred(&Symbolic); }
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn fence_succ() { check_fence_succ(&Symbolic); }
     #[kani::proof]
     #[kani::unwind(34)]
     fn fence_tso() { check_fence_tso(&Symbolic); }

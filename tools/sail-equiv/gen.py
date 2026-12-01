@@ -86,7 +86,11 @@ INSTRUCTIONS = [
     ("sraw", "0100000 " + R + " 101 {rd} 0111011", 4, "alu"),
     ("ecall", "000000000000 00000 000 00000 1110011", 4, "system"),
     ("ebreak", "000000000001 00000 000 00000 1110011", 4, "system"),
-    ("fence", "0000 pred:4 succ:4 00000 000 00000 0001111", 4, "alu"),
+    # FENCE with every `pred` (and `succ` = rw), and every `succ` (and `pred`
+    # = rw). Both fields symbolic at once give 28 paths, a proof that needs
+    # more memory than a CI runner has.
+    ("fence_pred", "0000 pred:4 0011 00000 000 00000 0001111", 4, "alu"),
+    ("fence_succ", "0000 0011 succ:4 00000 000 00000 0001111", 4, "alu"),
     ("fence.tso", "1000 0011 0011 00000 000 00000 0001111", 4, "alu"),
     ("fence.i", "000000000000 00000 001 00000 0001111", 4, "alu"),
     # M

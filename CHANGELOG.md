@@ -82,7 +82,7 @@
 ### Verification
 
 - Kani proves that the reference interpreter matches the Sail RISC-V model
-  for 277 instruction forms covering RV64I, M, the AMOs, and the integer C
+  for 278 instruction forms covering RV64I, M, the AMOs, and the integer C
   instructions. Proofs range over all immediates, register values,
   instruction addresses, and memory contents; `MULH*`, division, and
   remainder are proved for operands bounded to 8-bit and boundary values. The specifications are
