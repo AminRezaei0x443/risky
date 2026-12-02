@@ -8,9 +8,10 @@
 //! For each ELF it writes `<corpus>/risky_image/<name>.risky`, then runs the
 //! program on the JIT with an on-disk cache and writes each cache file to
 //! `<corpus>/jit_cache/<name>-<n>.rjc`, prefixed with the 32-byte module
-//! hash the `jit_cache` target reads first.
+//! hash the `jit_cache` target reads first. Every cache file must pass the
+//! target's round-trip check, and the run fails if none was written.
 
-use risky_runtime::{Engine, Limits, Module, ModuleConfig, Runtime, RuntimeConfig};
+use risky_runtime::{jit_cache_fuzzing, Engine, Limits, Module, ModuleConfig, Runtime, RuntimeConfig};
 use std::path::{Path, PathBuf};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -20,10 +21,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let caches = corpus.join("jit_cache");
     std::fs::create_dir_all(&images)?;
     std::fs::create_dir_all(&caches)?;
+    let mut total = 0;
     for elf in args {
         let name = Path::new(&elf).file_name().ok_or("bad path")?.to_string_lossy().into_owned();
         let bytes = std::fs::read(&elf)?;
         std::fs::write(images.join(format!("{name}.risky")), Module::from_elf(bytes.clone(), &ModuleConfig::new())?.to_risky())?;
+        let hash = jit_cache_fuzzing::module_hash(&bytes);
 
         let dir = std::env::temp_dir().join(format!("risky-fuzz-seeds-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -38,26 +41,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut n = 0;
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let file = std::fs::read(entry.path())?;
-            if let Some(hash) = module_hash(&file) {
-                let mut seed = hash.to_vec();
-                seed.extend_from_slice(&file);
-                std::fs::write(caches.join(format!("{name}-{n}.rjc")), seed)?;
-                n += 1;
+            // A file the runtime just wrote must decode and re-encode to
+            // itself; anything else means this tool and the format disagree.
+            if jit_cache_fuzzing::cache_round_trip(&file, &hash).as_deref() != Some(&file[..]) {
+                return Err(format!("{name}: cache file {} does not round-trip", entry.path().display()).into());
             }
+            let mut seed = hash.to_vec();
+            seed.extend_from_slice(&file);
+            std::fs::write(caches.join(format!("{name}-{n}.rjc")), seed)?;
+            n += 1;
         }
         let _ = std::fs::remove_dir_all(&dir);
         eprintln!("{name}: {n} cache file(s)");
+        total += n;
+    }
+    if total == 0 {
+        return Err("no JIT cache seeds were written".into());
     }
     Ok(())
-}
-
-/// The module hash stored in a cache file's header: after the 8-byte magic,
-/// two `u32` versions, and three `u16`-length-prefixed strings.
-fn module_hash(file: &[u8]) -> Option<&[u8]> {
-    let mut pos = 16;
-    for _ in 0..3 {
-        let len = u16::from_le_bytes(file.get(pos..pos + 2)?.try_into().ok()?) as usize;
-        pos += 2 + len;
-    }
-    file.get(pos..pos + 32)
 }

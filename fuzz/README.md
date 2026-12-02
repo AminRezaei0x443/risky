@@ -68,7 +68,10 @@ how quickly a target gets past its first checks:
 - `capsule_decode` starts from one validly signed capsule.
 - `risky_image` and `jit_cache` start from `.risky` images and JIT cache
   files that the runtime writes for the fixtures
-  (`crates/risky-runtime/examples/fuzz_seeds.rs`).
+  (`crates/risky-runtime/examples/fuzz_seeds.rs`). The generator checks that
+  every cache file passes the target's round-trip check and fails if it
+  writes none. The target ignores the helper fingerprint in the header,
+  which changes from process to process, so the seeds stay valid.
 - `sparse_ops`, `syscall_args`, and `hostdir_paths` decode any byte string
   into a structured sequence of operations, and start empty.
 - `arena_ops` interprets each 12-byte chunk as an operation, so any byte

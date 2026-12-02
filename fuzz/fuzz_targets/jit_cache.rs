@@ -10,7 +10,9 @@ use libfuzzer_sys::fuzz_target;
 use risky_runtime::jit_cache_fuzzing::cache_round_trip;
 
 // The first 32 bytes are the module hash the cache is checked against, so
-// real cache files (see `scripts/seed-fuzz.sh`) can be used as seeds.
+// real cache files (see `scripts/seed-fuzz.sh`) can be used as seeds. The
+// header's helper fingerprint is taken to be this process's, so seeds
+// written by another process still reach the block records.
 fuzz_target!(|data: &[u8]| {
     let Some((hash, file)) = data.split_first_chunk::<32>() else {
         return;
