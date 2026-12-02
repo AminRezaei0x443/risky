@@ -146,6 +146,26 @@ pub mod trace;
 
 pub use execmem::{ExecError, ExecMem};
 
+/// A fingerprint of the helper addresses in this process.
+///
+/// Generated code calls the functions in [`helpers`] through absolute
+/// addresses embedded in the machine code. Those addresses change from one
+/// process to the next under address-space layout randomization, and from
+/// one build to the next. Persisted native code records this fingerprint and
+/// is rejected when it differs, so code is reused only where every embedded
+/// helper address is still correct.
+#[must_use]
+pub fn helper_fingerprint() -> u64 {
+    // FNV-1a over the little-endian addresses.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for a in helpers::all_addresses() {
+        for b in (a as u64).to_le_bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
 /// Host instruction set this crate was built for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostIsa {

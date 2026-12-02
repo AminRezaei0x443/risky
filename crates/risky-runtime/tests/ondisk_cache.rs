@@ -204,3 +204,59 @@ fn ondisk_cache_treats_corrupt_file_as_miss() {
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+/// Like [`loop_elf`], but each iteration runs `amoadd.w`, which the JIT
+/// compiles to a call through a helper's absolute address.
+fn helper_loop_elf() -> Vec<u8> {
+    let prog = [
+        0x00000513, // addi x10, x0, 0
+        0x00a00293, // addi x5, x0, 10
+        0x00150513, // loop: addi x10, x10, 1
+        0x0051232f, // amoadd.w x6, x5, (x2)
+        0xfff28293, // addi x5, x5, -1
+        0xfe029ae3, // bne x5, x0, loop
+        0x05d00893, // addi x17, x0, 93
+        0x00000073, // ecall
+    ];
+    build_elf(&prog)
+}
+
+const WRITER_ENV: &str = "RISKY_TEST_CACHE_WRITER_DIR";
+const CROSS_PROCESS_TEST: &str = "cache_written_by_another_process_never_runs_stale_helper_addresses";
+
+/// A cache file written by another process records that process's helper
+/// addresses, which differ under address-space randomization. The reader
+/// must not run its blocks unless the addresses are the same; either way
+/// the program runs correctly.
+#[cfg(feature = "jit")]
+#[test]
+fn cache_written_by_another_process_never_runs_stale_helper_addresses() {
+    let bytes = helper_loop_elf();
+    if let Some(dir) = std::env::var_os(WRITER_ENV) {
+        // The writer: compile the program and persist its blocks.
+        let module = Module::from_elf(bytes, &ModuleConfig::new().with_ondisk_cache_dir(&dir)).unwrap();
+        run_jit_loop(&module);
+        return;
+    }
+    let cache_dir = temp_cache_dir();
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([CROSS_PROCESS_TEST, "--exact", "--test-threads=1", "--quiet"])
+        .env(WRITER_ENV, &cache_dir)
+        .status()
+        .unwrap();
+    assert!(status.success(), "writer process failed");
+    let file = std::fs::read(only_cache_file(&cache_dir)).unwrap();
+    // magic (8), format (4), ABI (4), then the writer's helper fingerprint.
+    let writer_helpers = u64::from_le_bytes(file[16..24].try_into().unwrap());
+    let same_addresses = writer_helpers == risky_jit::helper_fingerprint();
+
+    let module = Module::from_elf(bytes, &ModuleConfig::new().with_ondisk_cache_dir(&cache_dir)).unwrap();
+    assert_eq!(
+        !module.jit_stats().is_empty(),
+        same_addresses,
+        "cached blocks are loaded exactly when the helper addresses match"
+    );
+    run_jit_loop(&module);
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
