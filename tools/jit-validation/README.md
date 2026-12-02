@@ -59,7 +59,8 @@ The decoder accepts exactly the subset of x86-64 that backend produces, and
 anything else is an error. It then executes the code symbolically:
 
 - **State:** the host registers, the stack frame, the `Cpu64` fields the
-  code touches, and the flags of the last comparison.
+  code touches, and the flags of the last comparison. A 32-bit comparison
+  keeps its width: conditions see the order of the 32-bit values.
 - **Paths:** each conditional jump forks the execution. Every path ends in
   a `ret` or a `jmp rax` through a link-pool word.
 

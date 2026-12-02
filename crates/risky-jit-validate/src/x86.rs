@@ -255,6 +255,9 @@ const RSI: u8 = 6;
 const RDI: u8 = 7;
 
 /// Flags as the operands of the last `cmp` (`a - b`) or `test` (`a & b`).
+/// A 32-bit `cmp` stores its operands sign-extended to 64 bits: that keeps
+/// equality, signed order, and unsigned order of the 32-bit values, so every
+/// condition can compare the 64-bit operands.
 #[derive(Clone)]
 enum Flags<V> {
     None,
@@ -656,7 +659,10 @@ where
     let width = if w { 8 } else { 4 };
     let lhs = data(read(b, m, dst, width, layout)?)?;
     if op == 7 {
-        let (l, r) = if w { (lhs, rhs) } else { (b.zext(&lhs, 32), b.zext(&rhs, 32)) };
+        // Sign extension, not zero extension: a signed condition on a
+        // 32-bit compare (`cmp eax, 0; setl` with eax = -1) must see the
+        // sign of the 32-bit value. See `Flags`.
+        let (l, r) = if w { (lhs, rhs) } else { (b.sext(&lhs, 32), b.sext(&rhs, 32)) };
         m.flags = Flags::Cmp(l, r);
         return Ok(());
     }
@@ -752,6 +758,38 @@ mod tests {
         assert!(decode(&[0x48, 0x8b, 0x44, 0x4c, 0x08], 0).is_err());
         // A scale with no index is also outside the subset.
         assert!(decode(&[0x48, 0x8b, 0x44, 0x64, 0x08], 0).is_err());
+    }
+
+    /// Conditions after a 32-bit `cmp` follow the 32-bit values: signed
+    /// ones see the sign bit (bit 31), unsigned ones ignore it.
+    #[test]
+    fn conditions_after_a_32_bit_cmp_use_32_bit_order() {
+        const SETL: u8 = 0x9c;
+        const SETB: u8 = 0x92;
+        const SETE: u8 = 0x94;
+        let cases: [(u32, i8, u8, u64); 8] = [
+            (u32::MAX, 0, SETL, 1), // -1 < 0
+            (u32::MAX, 0, SETB, 0), // 0xffff_ffff < 0 unsigned is false
+            (1, -1, SETL, 0),
+            (1, -1, SETB, 1), // 1 < 0xffff_ffff unsigned
+            (0x8000_0000, 1, SETL, 1),
+            (0x7fff_ffff, -1, SETL, 0),
+            (5, 5, SETE, 1),
+            (u32::MAX, -1, SETE, 1),
+        ];
+        let x = vec![0u64; 32];
+        for (eax, imm, cc, want) in cases {
+            let mut code = vec![0xb8]; // mov eax, imm32
+            code.extend_from_slice(&eax.to_le_bytes());
+            code.extend_from_slice(&[0x83, 0xf8, imm as u8]); // cmp eax, imm8
+            code.extend_from_slice(&[0x0f, cc, 0xc0]); // setcc al
+            code.extend_from_slice(&[0x0f, 0xb6, 0xc0]); // movzx eax, al
+            code.push(0xc3); // ret
+            let ends = run(&mut Concrete, &code, &x, &0, &0).unwrap();
+            assert_eq!(ends.len(), 1);
+            let Exit::Return(got) = ends[0].exit else { panic!("not a return") };
+            assert_eq!(got, want, "eax {eax:#x}, imm {imm}, cc {cc:#x}");
+        }
     }
 
     /// A store outside the allocated frame is rejected even when the
