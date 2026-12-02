@@ -31,6 +31,12 @@ pub struct ModuleConfig {
     /// Unreadable, stale, or invalid files are treated as misses and write
     /// errors are ignored. `SparsePages` blocks are never persisted.
     ///
+    /// Cached code calls the runtime's helpers through absolute addresses,
+    /// so a file is used only by a process whose helpers have the same
+    /// addresses as the writer's. Under address-space layout randomization
+    /// that is normally only the writing process itself; other processes
+    /// recompile and rewrite the file.
+    ///
     /// The cache holds native code that is executed after loading. Its
     /// checks detect corruption and mismatches, not tampering: only use a
     /// directory that untrusted parties cannot write.

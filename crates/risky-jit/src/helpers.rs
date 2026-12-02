@@ -1358,3 +1358,58 @@ fn _force_keep() {
         addr_fp_step_sparse as *const () as usize, addr_csr_step_sparse as *const () as usize,
     );
 }
+
+/// Every helper address native code may embed, in a fixed order: the values
+/// of all the `addr_*` functions above. See
+/// [`helper_fingerprint`](crate::helper_fingerprint).
+#[must_use]
+pub fn all_addresses() -> [usize; 34] {
+    [
+        addr_load_u8(),
+        addr_load_u16(),
+        addr_load_u32(),
+        addr_load_u64(),
+        addr_store_u8(),
+        addr_store_u16(),
+        addr_store_u32(),
+        addr_store_u64(),
+        addr_load_u8_sparse(),
+        addr_load_u16_sparse(),
+        addr_load_u32_sparse(),
+        addr_load_u64_sparse(),
+        addr_store_u8_sparse(),
+        addr_store_u16_sparse(),
+        addr_store_u32_sparse(),
+        addr_store_u64_sparse(),
+        addr_lr_w(),
+        addr_lr_d(),
+        addr_sc_w(),
+        addr_sc_d(),
+        addr_amo_w(),
+        addr_amo_d(),
+        addr_lr_w_sparse(),
+        addr_lr_d_sparse(),
+        addr_sc_w_sparse(),
+        addr_sc_d_sparse(),
+        addr_amo_w_sparse(),
+        addr_amo_d_sparse(),
+        addr_fp_step(),
+        addr_fp_step_sparse(),
+        addr_csr_step(),
+        addr_csr_step_sparse(),
+        addr_mret(),
+        addr_sret(),
+    ]
+}
+
+#[cfg(test)]
+mod address_list_tests {
+    /// `all_addresses` lists every `addr_*` function, so a new helper
+    /// cannot be left out of the fingerprint.
+    #[test]
+    fn all_addresses_covers_every_helper_address() {
+        let source = include_str!("helpers.rs");
+        let defined = source.matches(concat!("pub fn ", "addr_")).count();
+        assert_eq!(defined, super::all_addresses().len());
+    }
+}

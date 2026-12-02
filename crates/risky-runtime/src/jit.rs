@@ -39,7 +39,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 const CACHE_MAGIC: &[u8; 8] = b"RSKJITC1";
-const CACHE_FORMAT_VERSION: u32 = 2;
+/// 3: the header records [`risky_jit::helper_fingerprint`], the absolute
+/// helper addresses the cached code embeds. It is not part of the file name:
+/// it changes with every process under address-space randomization, and a
+/// mismatch only means the file is recompiled and rewritten.
+const CACHE_FORMAT_VERSION: u32 = 3;
 const JIT_CACHE_ABI_VERSION: u32 = 2;
 const JIT_CACHE_VERSION: &str = concat!("risky-jit/", env!("CARGO_PKG_VERSION"));
 static CACHE_STORE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -646,6 +650,7 @@ fn encode_cache_file(module_hash: &[u8; 32], blocks: &[CachedBlock]) -> Vec<u8> 
     out.extend_from_slice(CACHE_MAGIC);
     put_u32(&mut out, CACHE_FORMAT_VERSION);
     put_u32(&mut out, JIT_CACHE_ABI_VERSION);
+    put_u64(&mut out, risky_jit::helper_fingerprint());
     put_str(&mut out, host_arch());
     put_str(&mut out, std::env::consts::OS);
     put_str(&mut out, JIT_CACHE_VERSION);
@@ -681,6 +686,11 @@ fn decode_cache_file(bytes: &[u8], module_hash: &[u8; 32]) -> Option<Vec<CachedB
         return None;
     }
     if cur.u32()? != JIT_CACHE_ABI_VERSION {
+        return None;
+    }
+    // Cached code calls helpers through absolute addresses: reuse it only
+    // where every one of them is still correct.
+    if cur.u64()? != risky_jit::helper_fingerprint() {
         return None;
     }
     if cur.string()? != host_arch() {
@@ -827,5 +837,45 @@ fn backend_tag(backend: risky_jit::BackendKind) -> &'static str {
     match backend {
         risky_jit::BackendKind::ContigArena => "contig",
         risky_jit::BackendKind::SparsePages => "sparse",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block() -> CachedBlock {
+        CachedBlock {
+            start_pc: 0x1000,
+            end_pc: 0x1008,
+            instr_count: 2,
+            code_bytes: Arc::from(&[0xc3u8][..]),
+            link_sites: Vec::new(),
+            linked_entry_offset: None,
+        }
+    }
+
+    #[test]
+    fn cache_files_round_trip() {
+        let hash = [7u8; 32];
+        let bytes = encode_cache_file(&hash, &[block()]);
+        let blocks = decode_cache_file(&bytes, &hash).expect("current header decodes");
+        assert_eq!(blocks.len(), 1);
+    }
+
+    /// A cache written where the helpers had other addresses (another
+    /// process, under address-space randomization, or another build) is
+    /// rejected, and so is the older format without the fingerprint.
+    #[test]
+    fn cache_files_with_other_helper_addresses_are_rejected() {
+        let hash = [7u8; 32];
+        let mut bytes = encode_cache_file(&hash, &[block()]);
+        let fp = CACHE_MAGIC.len() + 8;
+        assert_eq!(bytes[fp..fp + 8], risky_jit::helper_fingerprint().to_le_bytes());
+        bytes[fp] ^= 1;
+        assert!(decode_cache_file(&bytes, &hash).is_none());
+        let mut old = encode_cache_file(&hash, &[block()]);
+        old[CACHE_MAGIC.len()..CACHE_MAGIC.len() + 4].copy_from_slice(&2u32.to_le_bytes());
+        assert!(decode_cache_file(&old, &hash).is_none());
     }
 }
