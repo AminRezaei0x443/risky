@@ -1,0 +1,13 @@
+# Probe cases where Risky's LinuxLike intentionally differs from RV64 Linux
+# (the probe runs as PID 1, so Linux reports root). Checked exactly by
+# crates/risky-runtime/tests/linux_diff.rs: a listed case that starts
+# matching Linux fails the test until its line is removed.
+# Columns (tab-separated): case, reason.
+getuid	The guest always runs as uid 1000, not as root.
+geteuid	The guest always runs as uid 1000, not as root.
+getgid	The guest always runs as gid 1000, not as root.
+getegid	The guest always runs as gid 1000, not as root.
+prlimit64.nofile.values	prlimit64 reports RLIM_INFINITY for every resource and ignores new limits; file descriptors are bounded per mount by HostDirFs::max_open_files instead.
+rseq.null	rseq is not implemented and returns ENOSYS, which makes glibc skip restartable-sequence registration.
+mmap.file_bad_fd	File-backed mmap is not supported and returns ENOSYS before the descriptor is looked at.
+openat.bad_pointer	The capability mediator checks the path before the handler runs and denies a path it cannot read with EPERM; Linux reports EFAULT.

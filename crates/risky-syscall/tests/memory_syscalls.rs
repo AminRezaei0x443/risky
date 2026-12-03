@@ -83,10 +83,10 @@ fn mmap_applies_prot() {
     let x = mmap(&mut h, &mut mem, PAGE, R | X) as u64;
     assert_eq!(mem.fetch_u32(x), Ok(0));
     assert!(denied(mem.fetch_u32(wo)));
-    // Unknown prot bits are rejected and allocate nothing.
-    let top = h.mmap_top;
-    assert_eq!(mmap(&mut h, &mut mem, PAGE, 8), -EINVAL);
-    assert_eq!(h.mmap_top, top);
+    // As on Linux, mmap ignores prot bits it does not know.
+    let other = mmap(&mut h, &mut mem, PAGE, 0x10 | R) as u64;
+    assert_eq!(mem.read_u8(other), Ok(0));
+    assert!(denied(mem.write_u8(other, 1)));
 }
 
 #[test]
@@ -106,6 +106,9 @@ fn mprotect_changes_permissions_anywhere_mapped() {
     assert_eq!(call(&mut h, &mut mem, nr::MPROTECT, [TOP, PAGE, R, 0, 0, 0]), -ENOMEM);
     assert_eq!(call(&mut h, &mut mem, nr::MPROTECT, [a + 1, PAGE, R, 0, 0, 0]), -EINVAL);
     assert_eq!(call(&mut h, &mut mem, nr::MPROTECT, [a, PAGE, 0x10, 0, 0, 0]), -EINVAL);
+    // PROT_SEM is accepted and has no effect.
+    assert_eq!(call(&mut h, &mut mem, nr::MPROTECT, [a + 2 * PAGE, PAGE, 0x8 | R, 0, 0, 0]), 0);
+    assert!(denied(mem.write_u8(a + 2 * PAGE, 1)));
     assert_eq!(call(&mut h, &mut mem, nr::MPROTECT, [a, u64::MAX, R, 0, 0, 0]), -ENOMEM);
     // Restoring the permissions makes the table one region again.
     assert_eq!(call(&mut h, &mut mem, nr::MPROTECT, [FLOOR, TOP - FLOOR, R | W, 0, 0, 0]), 0);
@@ -117,6 +120,7 @@ fn munmap_needs_an_aligned_address_and_leaves_other_memory_alone() {
     let (mut h, mut mem) = setup();
     let a = mmap(&mut h, &mut mem, PAGE, R | W) as u64;
     assert_eq!(call(&mut h, &mut mem, nr::MUNMAP, [a + 8, PAGE, 0, 0, 0, 0]), -EINVAL);
+    assert_eq!(call(&mut h, &mut mem, nr::MUNMAP, [a, 0, 0, 0, 0, 0]), -EINVAL);
     // Memory that mmap has not handed out stays as the embedder mapped it.
     assert_eq!(call(&mut h, &mut mem, nr::MUNMAP, [FLOOR, PAGE, 0, 0, 0, 0]), 0);
     mem.write_u8(FLOOR, 1).unwrap();
@@ -130,6 +134,7 @@ fn madvise_dontneed_zeroes() {
     mem.write_u64(a, 7).unwrap();
     mem.write_u64(a + PAGE, 7).unwrap();
     assert_eq!(call(&mut h, &mut mem, nr::MADVISE, [a, 1, 0, 0, 0, 0]), 0); // MADV_NORMAL
+    assert_eq!(call(&mut h, &mut mem, nr::MADVISE, [a, 1, 999, 0, 0, 0]), -EINVAL);
     assert_eq!(mem.read_u64(a), Ok(7));
     assert_eq!(call(&mut h, &mut mem, nr::MADVISE, [a, 1, 4, 0, 0, 0]), 0); // MADV_DONTNEED
     assert_eq!((mem.read_u64(a), mem.read_u64(a + PAGE)), (Ok(0), Ok(7)));

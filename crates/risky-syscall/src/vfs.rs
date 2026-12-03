@@ -250,14 +250,13 @@ pub struct InMemory {
     /// Active open files indexed by guest fd. Guest fds we hand out are
     /// 3.., to avoid collision with stdio (0/1/2).
     open: HashMap<i32, OpenFile>,
-    /// Next fd to hand out.
-    next_fd: i32,
 }
 
 impl InMemory {
-    /// Create a backend with no files that hands out fds from 3.
+    /// Create a backend with no files. Each `openat` returns the lowest fd
+    /// of 3 or more that is not open, as Linux does.
     pub fn new() -> Self {
-        Self { files: HashMap::new(), open: HashMap::new(), next_fd: 3 }
+        Self { files: HashMap::new(), open: HashMap::new() }
     }
 
     /// Add a file at `path` with contents `bytes`, replacing any existing
@@ -269,10 +268,14 @@ impl InMemory {
     }
 
     fn alloc_fd(&mut self) -> Result<i32, VfsError> {
-        let fd = self.next_fd;
-        self.next_fd = fd.checked_add(1).ok_or(VfsError::TooManyFiles)?;
-        Ok(fd)
+        lowest_free_fd(&self.open)
     }
+}
+
+/// The lowest fd of 3 or more that is not a key of `open`: the number
+/// Linux gives a new descriptor when 0 to 2 are taken.
+pub(crate) fn lowest_free_fd<V>(open: &HashMap<i32, V>) -> Result<i32, VfsError> {
+    (3..=i32::MAX).find(|fd| !open.contains_key(fd)).ok_or(VfsError::TooManyFiles)
 }
 
 impl Default for InMemory {
@@ -461,11 +464,16 @@ mod tests {
     }
 
     #[test]
-    fn inmemory_fd_exhaustion_is_an_error() {
+    fn inmemory_reuses_the_lowest_free_fd() {
         let mut fs = InMemory::new();
         fs.insert("/f", b"x".to_vec());
-        fs.next_fd = i32::MAX;
-        assert!(matches!(fs.openat(AT_FDCWD, b"/f", O_RDONLY, 0), Err(VfsError::TooManyFiles)));
+        let fds: Vec<i32> = (0..3).map(|_| fs.openat(AT_FDCWD, b"/f", O_RDONLY, 0).unwrap()).collect();
+        assert_eq!(fds, [3, 4, 5]);
+        fs.close(4).unwrap();
+        fs.close(3).unwrap();
+        assert_eq!(fs.openat(AT_FDCWD, b"/f", O_RDONLY, 0).unwrap(), 3);
+        assert_eq!(fs.openat(AT_FDCWD, b"/f", O_RDONLY, 0).unwrap(), 4);
+        assert_eq!(fs.openat(AT_FDCWD, b"/f", O_RDONLY, 0).unwrap(), 6);
     }
 
     #[test]

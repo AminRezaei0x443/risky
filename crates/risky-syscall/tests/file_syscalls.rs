@@ -137,7 +137,7 @@ fn getdents64_and_unlinkat_through_dispatch() {
         off += reclen;
     }
     names.sort();
-    assert_eq!(names, vec!["a", "b"]);
+    assert_eq!(names, vec![".", "..", "a", "b"]);
 
     // unlinkat(AT_FDCWD, "/d/a")
     put_str(&mut mem, path, "/d/a");

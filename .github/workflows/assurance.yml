@@ -23,6 +23,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check every configuration against its expected result
         run: bash scripts/check-tla.sh
+      - name: Check the replayed traces match the model
+        run: bash scripts/tla-traces.sh --check
 
   kani:
     name: Kani proof harnesses

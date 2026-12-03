@@ -91,9 +91,8 @@ pub use risky_core::host::{
 ///   break to `addr` if `brk_base <= addr <= brk_max` and otherwise leaves
 ///   it unchanged; either way it returns the current break.
 /// - `mmap` (222): returns `-ENOSYS` for file mappings (`fd != -1` without
-///   `MAP_ANONYMOUS`), `-EINVAL` for `MAP_FIXED` with a nonzero address, a
-///   zero length, or `prot` bits other than `PROT_READ`, `PROT_WRITE`, and
-///   `PROT_EXEC`, and `-ENOMEM` if the length cannot be rounded up to 4 KiB
+///   `MAP_ANONYMOUS`), `-EINVAL` for `MAP_FIXED` with a nonzero address or a
+///   zero length, and `-ENOMEM` if the length cannot be rounded up to 4 KiB
 ///   in 64 bits or the rounded length would move
 ///   [`mmap_top`](Self::mmap_top) below [`mmap_floor`](Self::mmap_floor) or
 ///   below 0. Otherwise it lowers `mmap_top` by the rounded length and
@@ -101,11 +100,13 @@ pub use risky_core::host::{
 ///   [`GuestMemory::zero_range`], so it reads as zero even if an earlier
 ///   mapping or a stray guest store left data there, and gets the
 ///   permissions `prot` asks for, with
-///   `PROT_WRITE` implying `PROT_READ` as on RISC-V Linux. The address hint
+///   `PROT_WRITE` implying `PROT_READ` as on RISC-V Linux; other `prot` bits
+///   are ignored, as Linux does. The address hint
 ///   and `offset` are ignored. If zeroing or setting permissions fails,
 ///   `mmap` returns `-ENOMEM` and `mmap_top` is unchanged.
-/// - `munmap` (215): returns `-EINVAL` if `addr` is not 4 KiB aligned or
-///   `len` cannot be rounded up to 4 KiB in 64 bits, and 0 otherwise. The
+/// - `munmap` (215): returns `-EINVAL` if `addr` is not 4 KiB aligned, `len`
+///   is 0, or `len` cannot be rounded up to 4 KiB in 64 bits, and 0
+///   otherwise. The
 ///   part of the range that `mmap` has handed out becomes inaccessible
 ///   ([`Perm::NONE`](risky_core::Perm::NONE)). If `addr == mmap_top`, it also
 ///   raises `mmap_top` by `len` rounded up to 4 KiB, but not above the
@@ -113,7 +114,8 @@ pub use risky_core::host::{
 ///   is reclaimed only in LIFO order. Ranges outside the handed-out part of
 ///   the mmap region are left as they are.
 /// - `mprotect` (226): returns `-EINVAL` if `addr` is not 4 KiB aligned or
-///   `prot` has bits other than `PROT_READ`, `PROT_WRITE`, and `PROT_EXEC`,
+///   `prot` has bits other than `PROT_READ`, `PROT_WRITE`, `PROT_EXEC`, and
+///   `PROT_SEM` (which has no effect),
 ///   and `-ENOMEM` if the rounded length overflows or
 ///   [`GuestMemory::protect_range`] fails, for example because part of the
 ///   range is unmapped. Otherwise it gives every page of the range the
@@ -122,8 +124,8 @@ pub use risky_core::host::{
 /// - `madvise` (233): with `MADV_DONTNEED` (4), zeroes the 4 KiB-rounded
 ///   range with [`GuestMemory::zero_range`], as Linux does for private
 ///   anonymous memory, returning `-EINVAL` for an unaligned `addr` and
-///   `-ENOMEM` if the range is not mapped. Other advice returns 0 and does
-///   nothing.
+///   `-ENOMEM` if the range is not mapped. Other advice that Linux 6.12
+///   accepts returns 0 and does nothing; unknown advice returns `-EINVAL`.
 ///
 /// A [`GuestMemory`] that does not override
 /// [`protect_range`](GuestMemory::protect_range) ignores the permission
@@ -143,18 +145,22 @@ pub use risky_core::host::{
 ///   byte was copied. Other fds: up to 1 MiB is read from the guest
 ///   (`-EFAULT` if any of it is unreadable, with nothing written) and
 ///   passed to [`VirtualFs::write`], which may write fewer bytes.
-/// - `writev` (66): fds 1 and 2 only, others return `-EBADF`. More than
-///   1024 iovecs, or an iovec length above `i64::MAX`, returns `-EINVAL`;
-///   an unreadable iovec array returns `-EFAULT`. Both are checked before
-///   anything is written. The buffers are then written like `write`, up to
-///   `0x7fff_f000` bytes in total, and the call returns the total; a fault
-///   in a buffer stops the call and returns the bytes written so far
-///   (`-EFAULT` if none).
+/// - `writev` (66): more than 1024 iovecs, or an iovec length above
+///   `i64::MAX`, returns `-EINVAL`; an unreadable iovec array returns
+///   `-EFAULT`. Both are checked before anything is written. fd 0 then
+///   returns `-EBADF`. For fds 1 and 2 the buffers are written like `write`,
+///   up to `0x7fff_f000` bytes in total, and the call returns the total; a
+///   fault in a buffer stops the call and returns the bytes written so far
+///   (`-EFAULT` if none). Other fds get one `write` per buffer, stopping
+///   after a short write or an error (whose errno is returned only if
+///   nothing was written).
 /// - `read` (63): fd 0 returns `-EAGAIN`. Other fds read up to
 ///   `min(count, 1 MiB)` bytes with [`VirtualFs::read`] and copy them to the
 ///   guest. If the copy faults, `-EFAULT` is returned after the file offset
 ///   has advanced.
-/// - `readv` (65): returns `-EAGAIN` without reading.
+/// - `readv` (65): checks the iovec array like `writev`, then does one
+///   `read` per buffer, stopping after a short read or an error (whose errno
+///   is returned only if nothing was read), and returns the total.
 /// - `openat` (56): reads a NUL-terminated path of at most 4095 bytes
 ///   (longer returns `-EINVAL`) and passes `dirfd`, the path, `flags`, and
 ///   `mode` to [`VirtualFs::openat`].
@@ -174,7 +180,9 @@ pub use risky_core::host::{
 ///   are ignored.
 /// - `getdents64` (61): returns `linux_dirent64` records (`d_ino` is always
 ///   1; `d_off` counts entries returned so far on this fd) for as many
-///   entries as fit in `count` bytes, and the number of bytes written.
+///   entries as fit in `count` bytes, and the number of bytes written. A
+///   listing from the start (after `open` or a rewinding `lseek`) begins
+///   with `.` and `..`, as on Linux.
 ///   Entries from [`VirtualFs::readdir`] that do not fit are kept per fd and
 ///   returned by the next call, so none are lost; the list is fetched again
 ///   only when no entries are pending, and an empty list returns 0. A
@@ -192,8 +200,10 @@ pub use risky_core::host::{
 ///
 /// # Time, identity, and other stubs
 ///
-/// - `clock_gettime` (113): writes a zero `timespec` for every clock and
-///   returns 0, even if the write faults.
+/// - `clock_gettime` (113): returns `-EINVAL` for a clock id Linux does not
+///   have (above 11, or 10); otherwise writes a zero `timespec` and returns
+///   0, even if the write faults. Negative ids (CPU-time clocks) are
+///   accepted.
 /// - `gettimeofday` (169): writes a zero `timeval` if `tv` is nonzero,
 ///   ignores `tz`, and returns 0, even if the write faults.
 /// - `getrandom` (278): writes `min(len, 32 MiB - 1)` bytes from
@@ -205,12 +215,18 @@ pub use risky_core::host::{
 /// - `getpid` (172), `gettid` (178): return 1. `getuid`, `geteuid`,
 ///   `getgid`, `getegid` (174-177): return 1000.
 /// - `set_tid_address` (96): returns 1 and does not record the address.
-/// - `set_robust_list` (99), `rt_sigaction` (134), `rt_sigprocmask` (135),
-///   `sigaltstack` (132): return 0 without writing old-value buffers. No
-///   signals are delivered.
+/// - `rt_sigaction` (134) and `rt_sigprocmask` (135): return `-EINVAL` if
+///   the sigset size is not 8, otherwise 0. `set_robust_list` (99): returns
+///   `-EINVAL` if the length is not 24, otherwise 0. `sigaltstack` (132):
+///   returns 0. None of them writes old-value buffers or records anything,
+///   and no signals are delivered.
 /// - `prlimit64` (261): if `old_limit` is nonzero, writes `RLIM_INFINITY`
 ///   to both fields (faults ignored); ignores `new_limit`; returns 0.
-/// - `futex` (98): returns `-EAGAIN`. `rseq` (293): returns `-ENOSYS`.
+/// - `futex` (98): `FUTEX_WAKE` returns 0 (there are no waiters).
+///   `FUTEX_WAIT` returns `-EAGAIN` whether or not the word matches, since
+///   in a single-threaded guest nothing could wake the caller, or `-EFAULT`
+///   if the word is unreadable. Other operations return `-ENOSYS`. `rseq`
+///   (293): returns `-ENOSYS`.
 /// - Any other number returns `-ENOSYS` and is counted in
 ///   [`unknown_counts`](Self::unknown_counts).
 pub struct LinuxLike {
@@ -493,7 +509,7 @@ impl SyscallHandler for LinuxLike {
             nr::CLOSE => self.sys_close(args[0] as i32),
             nr::LSEEK => self.sys_lseek(args[0] as i32, args[1] as i64, args[2] as i32),
             nr::READ => self.sys_read(mem, args[0] as i32, args[1], args[2]),
-            nr::READV => -EAGAIN,
+            nr::READV => self.sys_readv(mem, args[0] as i32, args[1], args[2]),
 
             // Process-identity
             nr::GETPID | nr::GETTID => 1,
@@ -502,13 +518,15 @@ impl SyscallHandler for LinuxLike {
 
             // libc startup compatibility stubs (accept and ignore)
             nr::SET_TID_ADDRESS => 1,
-            nr::SET_ROBUST_LIST => 0,
+            // The list is never walked: there is one thread and no exit hooks.
+            nr::SET_ROBUST_LIST => if args[1] == 24 { 0 } else { -EINVAL },
             nr::RSEQ => -ENOSYS,
             nr::PRLIMIT64 => self.sys_prlimit64(mem, args[0], args[1], args[2], args[3]),
-            nr::RT_SIGACTION => 0,
-            nr::RT_SIGPROCMASK => 0,
+            // Signals are never delivered; only the sigset size is checked.
+            nr::RT_SIGACTION => if args[3] == 8 { 0 } else { -EINVAL },
+            nr::RT_SIGPROCMASK => if args[3] == 8 { 0 } else { -EINVAL },
             nr::SIGALTSTACK => 0,
-            nr::FUTEX => -EAGAIN,
+            nr::FUTEX => sys_futex(mem, args[0], args[1], args[2]),
 
             other => {
                 *self.unknown_counts.entry(other).or_insert(0) += 1;
@@ -684,12 +702,20 @@ impl LinuxLike {
                 Ok(e) => e,
                 Err(e) => return vfs_errno(e),
             };
-            if entries.is_empty() {
-                self.dir_cursors.remove(&fd);
+            let cursor = self.dir_cursors.entry(fd).or_default();
+            // A listing from the start begins with `.` and `..`, as on Linux.
+            if cursor.pos == 0 {
+                for name in [".", ".."] {
+                    cursor.pending.push_back(vfs_v2::DirEntry { name: name.into(), d_type: vfs_v2::DT_DIR });
+                }
+            }
+            cursor.pending.extend(entries);
+            if cursor.pending.is_empty() {
+                // End of directory. Keep the cursor (now past `.` and `..`)
+                // until a rewind or close, so later calls also return 0
+                // instead of starting over.
                 return 0;
             }
-            let cursor = self.dir_cursors.entry(fd).or_default();
-            cursor.pending.extend(entries);
         }
         let cursor = self.dir_cursors.get_mut(&fd).expect("cursor filled above");
         let mut out = Vec::<u8>::new();
@@ -767,27 +793,31 @@ impl LinuxLike {
     }
 
     fn sys_writev(&mut self, mem: &mut dyn GuestMemory, fd: u64, iov: u64, iovcnt: u64) -> i64 {
-        if fd != 1 && fd != 2 {
+        // Read and check the whole iovec array before writing anything.
+        let iovs = match read_iovecs(mem, iov, iovcnt) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if fd == 0 {
             return -EBADF;
         }
-        if iovcnt > UIO_MAXIOV {
-            return -EINVAL;
-        }
-        // Read and check the whole iovec array before writing anything.
-        let mut iovs = Vec::with_capacity(iovcnt as usize);
-        for i in 0..iovcnt {
-            let Some(entry) = iov.checked_add(i * 16) else {
-                return -EFAULT;
-            };
-            let base = mem.read_u64(entry);
-            let len = entry.checked_add(8).map(|a| mem.read_u64(a));
-            let (Ok(base), Some(Ok(len))) = (base, len) else {
-                return -EFAULT;
-            };
-            if len > i64::MAX as u64 {
-                return -EINVAL;
+        if fd > 2 {
+            // Files: one VirtualFs write per buffer. A write covers at most
+            // VFS_IO_MAX bytes, so stop at the first buffer not written in
+            // full: going on would skip the rest of it, and the count would
+            // describe bytes other than the ones written.
+            let mut total = 0i64;
+            for (base, len) in iovs {
+                let r = self.sys_write(mem, fd, base, len.min(VFS_IO_MAX));
+                if r < 0 {
+                    return if total == 0 { r } else { total };
+                }
+                total += r;
+                if (r as u64) < len {
+                    break;
+                }
             }
-            iovs.push((base, len));
+            return total;
         }
         let mut total = 0u64;
         for (base, len) in iovs {
@@ -860,9 +890,8 @@ impl LinuxLike {
             // specific address; the arena doesn't track that).
             return -EINVAL;
         }
-        let Some(perm) = prot_perm(prot as u64) else {
-            return -EINVAL;
-        };
+        // Linux's mmap ignores `prot` bits it does not know.
+        let perm = prot_perm(prot as u64 & 7).expect("three bits");
         // `length` comes from the guest: a length that cannot be rounded up
         // to a page, or that does not fit below `mmap_top`, is ENOMEM.
         let Some(aligned_len) = length.checked_next_multiple_of(PAGE) else {
@@ -890,7 +919,7 @@ impl LinuxLike {
     }
 
     fn sys_munmap(&mut self, mem: &mut dyn GuestMemory, addr: u64, len: u64) -> i64 {
-        if !addr.is_multiple_of(PAGE) {
+        if !addr.is_multiple_of(PAGE) || len == 0 {
             return -EINVAL;
         }
         let Some(aligned_len) = len.checked_next_multiple_of(PAGE) else {
@@ -923,7 +952,13 @@ impl LinuxLike {
         0
     }
 
-    fn sys_clock_gettime(&mut self, mem: &mut dyn GuestMemory, _clock_id: u64, tp: u64) -> i64 {
+    fn sys_clock_gettime(&mut self, mem: &mut dyn GuestMemory, clock_id: u64, tp: u64) -> i64 {
+        // Linux's clocks are 0 to 11 except 10 (CLOCK_SGI_CYCLE, removed).
+        // Negative ids name per-process and per-thread CPU clocks.
+        let id = clock_id as i32;
+        if id >= 0 && (id > 11 || id == 10) {
+            return -EINVAL;
+        }
         // Deterministic: always return zero. Embedders override via custom handler.
         let _ = write_guest(mem, tp, &[0u8; 16]);
         0
@@ -1024,6 +1059,31 @@ impl LinuxLike {
         }
     }
 
+    fn sys_readv(&mut self, mem: &mut dyn GuestMemory, fd: i32, iov: u64, iovcnt: u64) -> i64 {
+        let iovs = match read_iovecs(mem, iov, iovcnt) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        // One read per buffer, stopping at a short read, as for a file.
+        let mut total = 0i64;
+        for (base, len) in iovs {
+            if len == 0 {
+                continue;
+            }
+            let r = self.sys_read(mem, fd, base, len);
+            if r < 0 {
+                return if total == 0 { r } else { total };
+            }
+            total += r;
+            // Stop at the first buffer not filled: a read covers at most
+            // VFS_IO_MAX bytes (see `sys_writev`).
+            if (r as u64) < len {
+                break;
+            }
+        }
+        total
+    }
+
     fn sys_read(&mut self, mem: &mut dyn GuestMemory, fd: i32, buf_ptr: u64, count: u64) -> i64 {
         if fd == 0 {
             // Stdin is not connected to the host.
@@ -1078,19 +1138,63 @@ struct DirCursor {
     pos: u64,
 }
 
-/// Read `len` guest bytes at `addr`. The caller bounds `len`.
-/// Guest permissions for an `mmap`/`mprotect` `prot`, or `None` if it has
-/// bits other than `PROT_READ` (1), `PROT_WRITE` (2), and `PROT_EXEC` (4).
-/// RISC-V has no write-only pages, so `PROT_WRITE` implies `PROT_READ`.
+/// Guest permissions for an `mprotect` `prot`, or `None` if it has bits
+/// other than `PROT_READ` (1), `PROT_WRITE` (2), `PROT_EXEC` (4), and
+/// `PROT_SEM` (8, no effect), as Linux checks. RISC-V has no write-only
+/// pages, so `PROT_WRITE` implies `PROT_READ`.
 fn prot_perm(prot: u64) -> Option<Perm> {
-    if prot & !7 != 0 {
+    if prot & !0xf != 0 {
         return None;
     }
-    let mut bits = prot as u8;
+    let mut bits = (prot & 7) as u8;
     if bits & 2 != 0 {
         bits |= 1;
     }
     Some(Perm(bits))
+}
+
+/// The `(base, len)` pairs of a guest iovec array, checked as Linux does:
+/// more than [`UIO_MAXIOV`] entries or a length above `i64::MAX` is
+/// `-EINVAL`, an unreadable array `-EFAULT`.
+fn read_iovecs(mem: &mut dyn GuestMemory, iov: u64, iovcnt: u64) -> Result<Vec<(u64, u64)>, i64> {
+    if iovcnt > UIO_MAXIOV {
+        return Err(-EINVAL);
+    }
+    let mut iovs = Vec::with_capacity(iovcnt as usize);
+    for i in 0..iovcnt {
+        let entry = iov.checked_add(i * 16).ok_or(-EFAULT)?;
+        let base = mem.read_u64(entry);
+        let len = entry.checked_add(8).map(|a| mem.read_u64(a));
+        let (Ok(base), Some(Ok(len))) = (base, len) else {
+            return Err(-EFAULT);
+        };
+        if len > i64::MAX as u64 {
+            return Err(-EINVAL);
+        }
+        iovs.push((base, len));
+    }
+    Ok(iovs)
+}
+
+/// `futex` for a single-threaded guest: `FUTEX_WAKE` wakes nobody and
+/// returns 0; `FUTEX_WAIT` returns `-EAGAIN` when the word differs from the
+/// expected value (as Linux) and also when it matches, since no other thread
+/// could ever wake the caller. Other operations return `-ENOSYS`.
+fn sys_futex(mem: &mut dyn GuestMemory, uaddr: u64, op: u64, val: u64) -> i64 {
+    const FUTEX_WAIT: u64 = 0;
+    const FUTEX_WAKE: u64 = 1;
+    const FUTEX_CMD_MASK: u64 = !(128 | 256); // PRIVATE_FLAG, CLOCK_REALTIME
+    match op & FUTEX_CMD_MASK {
+        FUTEX_WAKE => 0,
+        FUTEX_WAIT => match mem.read_u32(uaddr) {
+            Ok(_) => -EAGAIN,
+            Err(_) => -EFAULT,
+        },
+        _ => {
+            let _ = val;
+            -ENOSYS
+        }
+    }
 }
 
 fn sys_mprotect(mem: &mut dyn GuestMemory, addr: u64, len: u64, prot: u64) -> i64 {
@@ -1111,6 +1215,11 @@ fn sys_mprotect(mem: &mut dyn GuestMemory, addr: u64, len: u64, prot: u64) -> i6
 
 fn sys_madvise(mem: &mut dyn GuestMemory, addr: u64, len: u64, advice: u64) -> i64 {
     const MADV_DONTNEED: u64 = 4;
+    // Advice values Linux 6.12 accepts; others are EINVAL.
+    let known = matches!(advice, 0..=4 | 8..=25 | 100 | 101);
+    if !known {
+        return -EINVAL;
+    }
     if advice != MADV_DONTNEED {
         return 0;
     }
@@ -1126,6 +1235,7 @@ fn sys_madvise(mem: &mut dyn GuestMemory, addr: u64, len: u64, advice: u64) -> i
     }
 }
 
+/// Read `len` guest bytes at `addr`. The caller bounds `len`.
 fn read_bytes(mem: &mut dyn GuestMemory, addr: u64, len: usize) -> Result<Vec<u8>, ()> {
     let mut out = Vec::with_capacity(len);
     for i in 0..len as u64 {

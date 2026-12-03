@@ -246,6 +246,7 @@ fn getdents64_returns_every_entry_across_small_buffers() {
             p += reclen;
         }
     }
+    want.extend([".".to_string(), "..".to_string()]);
     got.sort();
     want.sort();
     assert_eq!(got, want, "entries were dropped between getdents64 calls");
@@ -280,5 +281,90 @@ fn unlinkat_passes_at_removedir_through_dispatch() {
     let rc = call(&mut h, &mut mem, nr::UNLINKAT, [path[0], path[1], AT_REMOVEDIR as u64, 0, 0, 0]);
     assert_eq!(rc, 0);
     assert!(!root.join("d").exists());
+    std::fs::remove_dir_all(&root).ok();
+}
+
+const MIB: u64 = 1 << 20;
+const IO_MEM: u64 = 0x10_0000;
+const IO_PATH: u64 = IO_MEM;
+const IO_IOV: u64 = IO_MEM + 0x1000;
+const IO_BUF1: u64 = IO_MEM + 0x10_0000; // 2 MiB
+const IO_BUF2: u64 = IO_MEM + 0x40_0000; // 16 bytes
+
+/// Guest memory with the path `/f` and a two-entry iovec array: a 2 MiB
+/// buffer, then a 16-byte one, both filled with 0xee.
+fn vectored_io_memory() -> ContigArena {
+    let mut mem = ContigArena::new(IO_MEM, 0x80_0000);
+    mem.map(IO_MEM, 0x80_0000, Perm::RW).unwrap();
+    put(&mut mem, IO_PATH, b"/f\0");
+    for (k, (base, len)) in [(IO_BUF1, 2 * MIB), (IO_BUF2, 16)].into_iter().enumerate() {
+        mem.write_u64(IO_IOV + 16 * k as u64, base).unwrap();
+        mem.write_u64(IO_IOV + 16 * k as u64 + 8, len).unwrap();
+    }
+    mem.write_bytes_unchecked(IO_BUF1, &vec![0xee; 2 * MIB as usize]).unwrap();
+    mem.write_bytes_unchecked(IO_BUF2, &[0xee; 16]).unwrap();
+    mem
+}
+
+/// A file transfer covers at most 1 MiB per buffer. `writev` must not go on
+/// to the next buffer after writing only part of one: the count would then
+/// describe bytes other than those written.
+#[test]
+fn writev_stops_at_a_partly_written_buffer() {
+    let root = scratch("writev-partial");
+    let mut h = quiet().with_vfs(HostDirFs::new(&root).unwrap().writable(true));
+    let mut mem = vectored_io_memory();
+    mem.write_bytes_unchecked(IO_BUF2, b"SECOND-BUFFER!!!").unwrap();
+    let fd = call(&mut h, &mut mem, nr::OPENAT, [AT_FDCWD as u64, IO_PATH, 0x41, 0o644, 0, 0]); // O_WRONLY | O_CREAT
+    assert!(fd >= 3, "{fd}");
+    let n = call(&mut h, &mut mem, nr::WRITEV, [fd as u64, IO_IOV, 2, 0, 0, 0]);
+    assert_eq!(n, MIB as i64);
+    let file = std::fs::read(root.join("f")).unwrap();
+    assert_eq!(file.len() as u64, MIB);
+    assert!(file.iter().all(|&b| b == 0xee), "only the first buffer's first MiB was written");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// The same for `readv`: after filling 1 MiB of the first buffer it stops,
+/// leaving the rest of it and the second buffer untouched.
+#[test]
+fn readv_stops_at_a_partly_filled_buffer() {
+    let root = scratch("readv-partial");
+    let data: Vec<u8> = (0..3 * MIB).map(|i| (i % 251) as u8).collect();
+    std::fs::write(root.join("f"), &data).unwrap();
+    let mut h = quiet().with_vfs(HostDirFs::new(&root).unwrap());
+    let mut mem = vectored_io_memory();
+    let fd = call(&mut h, &mut mem, nr::OPENAT, [AT_FDCWD as u64, IO_PATH, 0, 0, 0, 0]);
+    assert!(fd >= 3, "{fd}");
+    let n = call(&mut h, &mut mem, nr::READV, [fd as u64, IO_IOV, 2, 0, 0, 0]);
+    assert_eq!(n, MIB as i64);
+    let buf1 = mem.read_bytes_unchecked(IO_BUF1, 2 * MIB as usize).unwrap();
+    assert_eq!(&buf1[..MIB as usize], &data[..MIB as usize]);
+    assert!(buf1[MIB as usize..].iter().all(|&b| b == 0xee), "the rest of the first buffer is untouched");
+    assert_eq!(mem.read_bytes_unchecked(IO_BUF2, 16).unwrap(), &[0xee; 16], "the second buffer is untouched");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// After the end of a directory, `getdents64` keeps returning 0 until the
+/// descriptor is rewound, as on Linux; it does not start over with `.` and
+/// `..`.
+#[test]
+fn getdents64_stays_at_the_end_until_rewound() {
+    let root = scratch("getdents-eof");
+    std::fs::create_dir_all(root.join("d")).unwrap();
+    std::fs::write(root.join("d/x"), b"").unwrap();
+    let mut h = quiet().with_vfs(HostDirFs::new(&root).unwrap());
+    let mut mem = ContigArena::new(0x1000, 0x2000);
+    mem.map(0x1000, 0x2000, Perm::RW).unwrap();
+    put(&mut mem, 0x1000, b"/d\0");
+    let fd = call(&mut h, &mut mem, nr::OPENAT, [AT_FDCWD as u64, 0x1000, 0x1_0000, 0, 0, 0]); // O_DIRECTORY
+    assert!(fd >= 3, "{fd}");
+    let first = call(&mut h, &mut mem, nr::GETDENTS64, [fd as u64, 0x2000, 0x1000, 0, 0, 0]);
+    assert!(first > 0, "`.`, `..`, and `x`");
+    for _ in 0..2 {
+        assert_eq!(call(&mut h, &mut mem, nr::GETDENTS64, [fd as u64, 0x2000, 0x1000, 0, 0, 0]), 0);
+    }
+    assert_eq!(call(&mut h, &mut mem, nr::LSEEK, [fd as u64, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut h, &mut mem, nr::GETDENTS64, [fd as u64, 0x2000, 0x1000, 0, 0, 0]), first, "a rewind lists the directory again");
     std::fs::remove_dir_all(&root).ok();
 }

@@ -249,7 +249,7 @@ The default build includes both interpreters and a deny-all host interface. Opti
 - [x] riscv-tests and riscv-arch-test against the Sail model on every engine
 - [x] Fuzzing, Kani proofs, TLA+ models, and Miri in CI
 - [ ] Prove the reference interpreter matches Sail, instruction by instruction
-- [ ] Contracts for every system call, checked against real Linux
+- [x] Contracts for every system call, checked against real Linux
 - [ ] Validate JIT output against the reference semantics
 - [ ] Independent security audit, then a stable 1.0
 
@@ -268,6 +268,7 @@ Details are in the [assurance roadmap](SECURITY.md#roadmap).
 | [SECURITY.md](SECURITY.md) | Trust boundary, what is enforced, known limitations, and verification status |
 | [BENCHMARKS.md](BENCHMARKS.md) | Measurements and comparisons with microVMs and other emulators |
 | [docs/isa-profile.md](docs/isa-profile.md) | Exactly which parts of RISC-V are implemented |
+| [docs/syscalls.md](docs/syscalls.md) | What each system call does for the guest and the host, compared with RV64 Linux |
 | [docs.rs/risky-runtime](https://docs.rs/risky-runtime) | API reference |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to propose and contribute changes |
 
