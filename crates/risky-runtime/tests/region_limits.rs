@@ -170,7 +170,12 @@ fn alternating_loop_forms_region_and_stops_on_exact_fuel() {
     }
     risky_jit::trace::reset_stats();
     let mut background_config = config;
-    background_config.limits.instruction_limit = 5_000_003;
+    // The background compile is only picked up while this run lasts, and
+    // until it is installed the baseline JIT runs, which may overshoot the
+    // limit (see `Limits`). Five million instructions take the baseline JIT
+    // a few milliseconds, less than a Cranelift compile, so the run is long
+    // enough for the compile to finish well before the limit.
+    background_config.limits.instruction_limit = 1_000_000_003;
     let mut background = Runtime::instantiate(&module, background_config).unwrap();
     background.cpu_mut().jit_edge_to = background.cpu().pc;
     background.cpu_mut().jit_edge_seq = 1;
@@ -178,7 +183,7 @@ fn alternating_loop_forms_region_and_stops_on_exact_fuel() {
         background.run_jit(),
         RunOutcome::LimitReached("instruction_limit")
     ));
-    assert_eq!(background.cpu().instret, 5_000_003);
+    assert_eq!(background.cpu().instret, 1_000_000_003);
     let background_stats = risky_jit::trace::stats();
     assert_eq!(
         background_stats.background_queued, 1,

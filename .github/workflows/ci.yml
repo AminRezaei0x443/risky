@@ -111,6 +111,8 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test --locked --workspace --all-features --no-run
+      - name: Cranelift tier tests (regions, traces, AOT, region cache)
+        run: cargo test --locked -p risky-runtime --features linux,cranelift
       - name: All-feature documentation
         env:
           RUSTDOCFLAGS: -Dwarnings
