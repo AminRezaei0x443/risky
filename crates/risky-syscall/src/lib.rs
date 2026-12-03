@@ -21,8 +21,8 @@
 //! default returns zero bytes so runs are reproducible. `brk` and `mmap` only hand out addresses inside regions
 //! set with [`LinuxLike::configure`], which the embedder must map read-write
 //! in advance. `mmap`, `munmap`, and `mprotect` change permissions inside
-//! those mappings with [`GuestMemory::protect_range`], and memory that
-//! `mmap` hands out again is zeroed first.
+//! those mappings with [`GuestMemory::protect_range`], and `mmap` zeroes the
+//! memory it returns.
 //!
 //! # Example
 //!
@@ -97,10 +97,10 @@ pub use risky_core::host::{
 ///   in 64 bits or the rounded length would move
 ///   [`mmap_top`](Self::mmap_top) below [`mmap_floor`](Self::mmap_floor) or
 ///   below 0. Otherwise it lowers `mmap_top` by the rounded length and
-///   returns the new value. The range reads as zero: any part that an
-///   earlier `mmap` handed out is zeroed with [`GuestMemory::zero_range`]
-///   (the rest has not been handed out and is still as the embedder mapped
-///   it). The range gets the permissions `prot` asks for, with
+///   returns the new value. The range is zeroed with
+///   [`GuestMemory::zero_range`], so it reads as zero even if an earlier
+///   mapping or a stray guest store left data there, and gets the
+///   permissions `prot` asks for, with
 ///   `PROT_WRITE` implying `PROT_READ` as on RISC-V Linux. The address hint
 ///   and `offset` are ignored. If zeroing or setting permissions fails,
 ///   `mmap` returns `-ENOMEM` and `mmap_top` is unchanged.
@@ -257,10 +257,6 @@ pub struct LinuxLike {
     /// `mmap_top` as last set by `configure`; `munmap` never raises
     /// `mmap_top` above it. 0 if `configure` was never called.
     mmap_ceiling: u64,
-    /// Lowest address `mmap` has handed out since `configure`. Memory in
-    /// `[mmap_low_water, mmap_ceiling)` may hold old contents and is zeroed
-    /// when handed out again.
-    mmap_low_water: u64,
     /// Per-fd `getdents64` state: entries read from the VFS but not yet
     /// returned to the guest.
     dir_cursors: std::collections::HashMap<i32, DirCursor>,
@@ -315,7 +311,6 @@ impl LinuxLike {
             vfs: Box::new(vfs::Empty),
             entropy: Box::new(entropy::Zeros),
             mmap_ceiling: 0,
-            mmap_low_water: 0,
             dir_cursors: std::collections::HashMap::new(),
         }
     }
@@ -405,8 +400,8 @@ impl LinuxLike {
     /// allocate downwards from `mmap_top` to `mmap_floor`. The values are not
     /// validated and no memory is mapped: the embedder must map both regions
     /// read-write in guest memory. `brk` only returns addresses; `mmap`,
-    /// `munmap`, and `mprotect` change permissions within the mapping and
-    /// zero reused memory, as described above. The runtime calls this through
+    /// `munmap`, and `mprotect` change permissions within the mapping, and
+    /// `mmap` zeroes what it returns, as described above. The runtime calls this through
     /// [`SyscallHandler::configure_layout`] after loading the ELF image.
     pub fn configure(&mut self, brk_base: u64, brk_max: u64, mmap_floor: u64, mmap_top: u64) {
         self.brk_base = brk_base;
@@ -415,7 +410,6 @@ impl LinuxLike {
         self.mmap_floor = mmap_floor;
         self.mmap_top = mmap_top;
         self.mmap_ceiling = mmap_top;
-        self.mmap_low_water = mmap_top;
     }
 }
 
@@ -883,18 +877,14 @@ impl LinuxLike {
         if new_top < self.mmap_floor {
             return -ENOMEM;
         }
-        let old_top = self.mmap_top;
-        // Memory at or above the low-water mark was handed out before and
-        // may hold old contents (and be inaccessible after `munmap`).
-        let reused_from = new_top.max(self.mmap_low_water);
-        let reused = old_top > reused_from;
-        if reused && mem.zero_range(reused_from, old_top - reused_from).is_err() {
+        // A fresh mapping reads as zero. Every page is zeroed: memory handed
+        // out before may hold old contents, and the guest can also write
+        // memory not yet handed out, which the embedder mapped read-write.
+        // Permissions are always applied, since an earlier `mprotect` can
+        // have changed them too.
+        if mem.zero_range(new_top, aligned_len).is_err() || mem.protect_range(new_top, aligned_len, perm).is_err() {
             return -ENOMEM;
         }
-        if (reused || perm != Perm::RW) && mem.protect_range(new_top, aligned_len, perm).is_err() {
-            return -ENOMEM;
-        }
-        self.mmap_low_water = self.mmap_low_water.min(new_top);
         self.mmap_top = new_top;
         self.mmap_top as i64
     }

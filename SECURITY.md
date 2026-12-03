@@ -204,11 +204,11 @@ linked to it. See [`tools/tla/README.md`](tools/tla/README.md).
 | --- | --- | --- |
 | riscv-tests (pinned) | Pass signals of physical-mode RV64 tests on all three engines | `rv64ui`, `um`, `ua`, `uc`, `uf`, `ud`; `ma_data` skipped because misaligned accesses trap |
 | riscv-arch-test 3.10.0 against Sail RISC-V 0.16 | Full signature memory, word by word, on all three engines | I, M, A, C, F, D, and Zifencei: 1,183 tests. All match except `FENCE.I` on the predecoded interpreter and the JIT, the one entry in an exact list of known deviations |
-| Sail integer signature † | 160 results of 20 RV64IM operations | Boundary and seeded random operands |
+| Sail integer signature | 160 results of 20 RV64IM operations | Boundary and seeded random operands |
 | FP flag vectors | Results and exception flags of individual instructions, with expected values from Sail | Division, conversions, FMA, and conversion bounds |
 | Host FPU oracle | Results and exception flags of every rounding F and D operation against x86 SSE and FMA3 in four rounding modes | Random operands weighted toward subnormals, range edges, and exact cases; RMM is checked by riscv-arch-test only |
 | Differential runner | Outcome, complete trap value, registers, PC, `instret`, `fcsr`, all guest memory, and captured output across engines | riscv-tests and local fixtures |
-| Fuzzing † | Seven targets with models, round trips, or a second implementation as oracles | See [`fuzz/README.md`](fuzz/README.md) for coverage of each target |
+| Fuzzing | Twelve targets with models, round trips, or a second implementation as oracles, run for two minutes each on every pull request and for an hour each night with ClusterFuzzLite | See [`fuzz/README.md`](fuzz/README.md) for coverage of each target |
 | Miri | Undefined behavior in unit tests | `risky-memory`, `risky-core`, and `risky-elf` |
 
 ## Roadmap
@@ -226,8 +226,8 @@ Assurance work proceeds one boundary at a time:
 3. **JIT.** Validate compiled blocks against the reference semantics with an
    SMT solver, starting with integer and checked memory operations, and model
    the code lifecycle (publish, link, invalidate, free) in TLA+.
-4. **Fuzzing.** Add targets for syscall arguments, host directory paths,
-   `SparsePages`, and image decoding, and run all targets continuously.
+4. **Fuzzing.** Fuzz the snapshot, AOT image, and capsule-gateway inputs,
+   and track corpus coverage of each target over time.
 5. **Hardening.** Bound memory and file use per guest beyond file
    descriptors (disk usage, staged buffers), and give `HostDirFs` a
    confinement primitive on hosts without `openat2`.
@@ -267,4 +267,4 @@ mode on 2026-11-30; CI repeats them on native arm runners.
 | Differential runner | rustc 1.98.1 | 8 of 8 suites agree |
 | riscv-arch-test 3.10.0 against Sail 0.16 | Sail RISC-V 0.16 | I 51/51, M 13/13, A 18/18, C 34/34, F 360/360, D 706/706, Zifencei 1/1 reference and 0/1 predecoded and JIT (the one listed deviation) |
 | Sail integer signature † | Sail RISC-V 0.16 | All engines match |
-| Fuzzing, 60 s per target from the seed corpora | cargo-fuzz 0.13.2, nightly-2026-08-21 | No findings. Runs on 2026-11-30: `decode` 30.5M, `engine_diff` 17.5K. Runs at `cf34db7` (†): `elf_parse` 2.7M, `module_from_elf` 1.6M, `elf_load` 35K, `arena_ops` 1.1M, `capsule_decode` 1.2M |
+| Fuzzing, from the seed corpora | cargo-fuzz 0.13.2, nightly-2026-08-21 | Runs on 2026-11-30: `decode` 30.5M and `engine_diff` 17.5K in 60 s; `arena_ops` 1.2M, `jit_cache` 6.9M, `risky_image` 0.36M, `sparse_ops` 0.1M, `syscall_args` 0.1M, and `hostdir_paths` 0.12M in 45 to 180 s. The three bugs `jit_cache`, `risky_image`, and `syscall_args` found are fixed (see [`fuzz/README.md`](fuzz/README.md#findings)); the runs after the fixes found nothing. Runs at `cf34db7` (†): `elf_parse` 2.7M, `module_from_elf` 1.6M, `elf_load` 35K, `capsule_decode` 1.2M |

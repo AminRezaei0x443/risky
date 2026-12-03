@@ -8,11 +8,12 @@ edition = "2021"
 cargo-fuzz = true
 
 [dependencies]
-libfuzzer-sys = "0.4"
+libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
 risky-elf = { path = "../crates/risky-elf", features = ["linux"] }
 risky-core = { path = "../crates/risky-core" }
-risky-runtime = { path = "../crates/risky-runtime", features = ["jit"] }
-risky-memory = { path = "../crates/risky-memory" }
+risky-runtime = { path = "../crates/risky-runtime", features = ["jit", "image-cache", "linux"] }
+risky-syscall = { path = "../crates/risky-syscall" }
+risky-memory = { path = "../crates/risky-memory", features = ["sparse"] }
 risky-capsule = { path = "../crates/risky-capsule" }
 
 [[bin]]
@@ -60,6 +61,41 @@ bench = false
 [[bin]]
 name = "elf_load"
 path = "fuzz_targets/elf_load.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jit_cache"
+path = "fuzz_targets/jit_cache.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "risky_image"
+path = "fuzz_targets/risky_image.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "syscall_args"
+path = "fuzz_targets/syscall_args.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hostdir_paths"
+path = "fuzz_targets/hostdir_paths.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sparse_ops"
+path = "fuzz_targets/sparse_ops.rs"
 test = false
 doc = false
 bench = false

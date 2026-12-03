@@ -2,7 +2,8 @@
 
 The fuzz targets feed generated inputs to the parts of Risky that handle
 untrusted data: guest instructions, guest ELF images, guest memory accesses,
-and signed capsules. Each target checks a stated property on every input, not
+guest system calls and the paths they name, module images and JIT caches
+read from disk, and signed capsules. Each target checks a stated property on every input, not
 only that the code does not panic.
 
 ## Running
@@ -19,7 +20,15 @@ cargo +nightly fuzz run elf_load -- -max_total_time=60
 cargo +nightly fuzz run arena_ops -- -max_total_time=60
 cargo +nightly fuzz run engine_diff -- -max_total_time=60
 cargo +nightly fuzz run capsule_decode -- -max_total_time=60
+cargo +nightly fuzz run sparse_ops -- -max_total_time=60
+cargo +nightly fuzz run syscall_args -- -max_total_time=60
+cargo +nightly fuzz run hostdir_paths -- -max_total_time=60
+cargo +nightly fuzz run jit_cache -- -max_total_time=60
+cargo +nightly fuzz run risky_image -- -max_total_time=60
 ```
+
+Pass `-rss_limit_mb=2048` to catch inputs that make a decoder allocate far
+more than the input describes.
 
 A failing input is saved under `fuzz/artifacts/<target>/`. Rerun it with
 `cargo +nightly fuzz run <target> <file>`. Turn each fixed failure into a
@@ -37,6 +46,11 @@ not committed.
 | `arena_ops` | A sequence of map, protect, read, and write operations, including addresses outside the arena | After every operation the arena agrees with an independent model on success or failure, on every value read, and on every byte of memory, so a rejected write changes nothing and a successful write changes only its own bytes | `ContigArena` bounds and permission checks |
 | `engine_diff` | Random guest code plus one writable data page | When the reference interpreter stops within 4,096 instructions, the predecoded interpreter and the JIT stop with the same outcome (including the complete trap value), registers, PC, `instret`, `fcsr`, and guest memory | Predecode, instruction fusion, `step_fast`, and the baseline JIT, against the reference interpreter |
 | `capsule_decode` | A signed capsule file | Decoding and verification return a typed error; a decoded capsule re-encodes to a stable encoding | `SignedCapsule` decoding and verification |
+| `sparse_ops` | A sequence of map, unmap, protect, zero, read, write, fetch, loader-write, and `cow_clone` operations on low pages and the top page of the address space | Two address spaces (one a copy-on-write clone of the other) each agree with a model on every success or failure, every value read, the set of mapped pages, and every readable byte, so writes never leak between clones | `SparsePages` and its copy-on-write sharing |
+| `syscall_args` | Guest data, syscall numbers, arguments (small integers, data, read-only, heap, and last-mapping addresses, raw values), guest stores, and well-formed `mmap`/`munmap`/`mprotect` calls | Results are values or errnos; the program break and `mmap_top` stay in range; `mmap` returns a page-aligned, zeroed range in the region with the requested permissions; `mprotect` and `munmap` leave exactly the requested access | `LinuxLike::dispatch`, including the memory syscalls and their effect on `ContigArena` |
+| `hostdir_paths` | Guest paths built from `.`, `..`, empty, known, and raw components, with open, stat, unlink, read, write, readdir, and close calls | On a tree with links that escape the root (relative, absolute, to a directory, and a loop): no read returns a secret stored outside the root, and no open, stat, or listing reaches it or its directory (checked by inode, since inputs may create an in-root file of the same name), nothing outside the root changes, and the kernel-confined (`openat2`) and path-checked modes agree on every result | `HostDirFs` in both resolution modes |
+| `jit_cache` | A JIT cache file, after a 32-byte module hash | The decoder rejects the input or decodes blocks that re-encode to exactly the input | The on-disk JIT cache decoder |
+| `risky_image` | A `.risky` module image | A rejected image returns an error; an accepted one gives a module whose own image is accepted and re-encodes identically | `Module::from_risky` and `Module::to_risky` |
 
 ## How inputs are generated
 
@@ -52,6 +66,14 @@ how quickly a target gets past its first checks:
   magic number.
 - `engine_diff` starts from the text sections of real fixtures.
 - `capsule_decode` starts from one validly signed capsule.
+- `risky_image` and `jit_cache` start from `.risky` images and JIT cache
+  files that the runtime writes for the fixtures
+  (`crates/risky-runtime/examples/fuzz_seeds.rs`). The generator checks that
+  every cache file passes the target's round-trip check and fails if it
+  writes none. The target ignores the helper fingerprint in the header,
+  which changes from process to process, so the seeds stay valid.
+- `sparse_ops`, `syscall_args`, and `hostdir_paths` decode any byte string
+  into a structured sequence of operations, and start empty.
 - `arena_ops` interprets each 12-byte chunk as an operation, so any byte
   string is a valid operation sequence.
 - `decode` needs no seeds: four bytes cover the whole input space.
@@ -116,3 +138,32 @@ trigger the case that breaks it.
 
 The compressed decoder also has a deterministic test of all 65,536 encodings
 in `crates/risky-core/tests/rvc_encodings.rs`.
+
+## Continuous fuzzing
+
+Every pull request runs each target for two minutes (the `fuzz` job in
+[`assurance.yml`](../.github/workflows/assurance.yml)). Every night,
+[ClusterFuzzLite](https://google.github.io/clusterfuzzlite/)
+([`cflite.yml`](../.github/workflows/cflite.yml)) builds all targets with
+AddressSanitizer in the image described by
+[`.clusterfuzzlite/`](../.clusterfuzzlite), runs them for an hour starting
+from the corpus the previous runs kept, prunes the corpus, and reports
+crashes as code-scanning alerts. The corpus is stored as workflow
+artifacts, so it grows across runs.
+
+## Findings
+
+Bugs these targets found, each now covered by a regression test in the
+affected crate:
+
+- `jit_cache`: a block or link-site count read from the file sized an
+  allocation directly, so a corrupt cache could make the host allocate about
+  343 GB and abort (`huge_counts_are_rejected_cheaply`).
+- `risky_image`: the executable-segment list in a `.risky` image was not
+  checked against the embedded ELF, so an image could make the predecoded
+  and JIT engines run bytes the loader never maps
+  (`segment_ranges_must_match_the_elf`).
+- `syscall_args`: `mmap` did not apply `PROT_READ | PROT_WRITE` to memory
+  that an earlier `mprotect` had changed before it was handed out
+  (`mmap_applies_prot_to_memory_mprotected_before_it_was_handed_out`), and it
+  did not zero memory that the guest had written before it was handed out.

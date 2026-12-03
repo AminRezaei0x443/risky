@@ -171,3 +171,14 @@ fn munmap_that_cannot_change_permissions_fails_and_changes_nothing() {
     let b = mmap(&mut h, &mut mem, PAGE, R | W) as u64;
     assert_ne!(b, a, "the failed munmap did not return the page to the allocator");
 }
+
+/// Found by the `syscall_args` fuzz target: memory not yet handed out can
+/// be `mprotect`ed (here to RWX), and `mmap` must still apply its own `prot`.
+#[test]
+fn mmap_applies_prot_to_memory_mprotected_before_it_was_handed_out() {
+    let (mut h, mut mem) = setup();
+    assert_eq!(call(&mut h, &mut mem, nr::MPROTECT, [TOP - PAGE, PAGE, R | W | X, 0, 0, 0]), 0);
+    let a = mmap(&mut h, &mut mem, PAGE, R | W) as u64;
+    assert_eq!(a, TOP - PAGE);
+    assert!(denied(mem.fetch_u32(a)), "the page stayed executable");
+}

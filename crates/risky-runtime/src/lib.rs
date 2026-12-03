@@ -303,6 +303,9 @@ pub use risky_syscall::LinuxLike;
 /// Per-block JIT cache statistics returned by [`Module::jit_stats`].
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub use jit::BlockStat;
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[doc(hidden)]
+pub use jit::fuzzing as jit_cache_fuzzing;
 
 #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
 mod tracejit;

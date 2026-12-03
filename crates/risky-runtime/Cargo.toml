@@ -241,3 +241,7 @@ required-features = ["linux"]
 [[example]]
 name = "javascript"
 required-features = ["linux"]
+
+[[example]]
+name = "fuzz_seeds"
+required-features = ["linux", "jit", "image-cache"]

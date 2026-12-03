@@ -720,7 +720,10 @@ fn decode_cache_file(bytes: &[u8], module_hash: &[u8; 32]) -> Option<Vec<CachedB
         return None;
     }
     let count = cur.u32()? as usize;
-    let mut blocks = Vec::with_capacity(count);
+    // The counts come from the file: never reserve more entries than the
+    // remaining bytes could hold (each block header is 36 bytes, each link
+    // site 16), so a corrupt count cannot force a huge allocation.
+    let mut blocks = Vec::with_capacity(count.min(cur.remaining() / 36));
     for _ in 0..count {
         let start_pc = cur.u64()?;
         let end_pc = cur.u64()?;
@@ -737,7 +740,7 @@ fn decode_cache_file(bytes: &[u8], module_hash: &[u8; 32]) -> Option<Vec<CachedB
         }
         let link_count = cur.u32()? as usize;
         let code_bytes: Arc<[u8]> = cur.take(code_len)?.to_vec().into();
-        let mut link_sites = Vec::with_capacity(link_count);
+        let mut link_sites = Vec::with_capacity(link_count.min(cur.remaining() / 16));
         for _ in 0..link_count {
             let pool_offset = usize::try_from(cur.u64()?).ok()?;
             let target_pc = cur.u64()?;
@@ -806,6 +809,10 @@ impl<'a> Cursor<'a> {
 
     fn is_empty(&self) -> bool {
         self.pos == self.bytes.len()
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.pos
     }
 }
 
@@ -921,6 +928,21 @@ mod tests {
         assert!(name.contains(&format!("-l{:016x}-", risky_jit::layout_fingerprint())), "{name}");
     }
 
+    /// The fuzzing hook accepts a file written by another process (another
+    /// helper fingerprint), so corpora stay valid from run to run, and hands
+    /// back exactly its input.
+    #[test]
+    fn fuzzing_round_trip_ignores_the_writers_helper_addresses() {
+        let hash = [7u8; 32];
+        let mut bytes = encode_cache_file(&hash, &[block()]);
+        assert_eq!(fuzzing::cache_round_trip(&bytes, &hash).as_deref(), Some(&bytes[..]));
+        bytes[CACHE_MAGIC.len() + 8] ^= 1;
+        assert!(decode_cache_file(&bytes, &hash).is_none());
+        assert_eq!(fuzzing::cache_round_trip(&bytes, &hash).as_deref(), Some(&bytes[..]));
+        assert!(fuzzing::cache_round_trip(&bytes[..10], &hash).is_none());
+        assert_eq!(fuzzing::module_hash(b"module"), module_sha256(&Arc::from(&b"module"[..])));
+    }
+
     /// A cache written where the helpers had other addresses (another
     /// process, under address-space randomization, or another build) is
     /// rejected, and so is the older format without the fingerprint.
@@ -935,5 +957,61 @@ mod tests {
         let mut old = encode_cache_file(&hash, &[block()]);
         old[CACHE_MAGIC.len()..CACHE_MAGIC.len() + 4].copy_from_slice(&2u32.to_le_bytes());
         assert!(decode_cache_file(&old, &hash).is_none());
+    }
+}
+
+/// Entry points for the fuzz targets in `fuzz/`. Not part of the public API.
+#[doc(hidden)]
+pub mod fuzzing {
+    use std::sync::Arc;
+
+    /// Where the header stores [`risky_jit::helper_fingerprint`]: after the
+    /// magic and the two `u32` versions.
+    const HELPER_FINGERPRINT: std::ops::Range<usize> = super::CACHE_MAGIC.len() + 8..super::CACHE_MAGIC.len() + 16;
+
+    /// Decode `bytes` as a JIT cache file for `module_hash`. If it decodes,
+    /// re-encode the blocks and return the encoding, which must equal
+    /// `bytes`; return `None` if the file is rejected.
+    ///
+    /// The helper fingerprint differs between processes under address-space
+    /// randomization, so a file written by another process (a corpus entry)
+    /// would always be rejected before its blocks are read. The header's
+    /// helper fingerprint is therefore taken to be this process's, and the
+    /// returned encoding carries the input's fingerprint bytes back.
+    #[must_use]
+    pub fn cache_round_trip(bytes: &[u8], module_hash: &[u8; 32]) -> Option<Vec<u8>> {
+        let mut file = bytes.to_vec();
+        let original = file.get(HELPER_FINGERPRINT)?.to_vec();
+        file[HELPER_FINGERPRINT].copy_from_slice(&risky_jit::helper_fingerprint().to_le_bytes());
+        let blocks = super::decode_cache_file(&file, module_hash)?;
+        let mut encoded = super::encode_cache_file(module_hash, &blocks);
+        encoded[HELPER_FINGERPRINT].copy_from_slice(&original);
+        Some(encoded)
+    }
+
+    /// The module hash a cache file is checked against, for a module built
+    /// from the ELF `module_bytes`.
+    #[must_use]
+    pub fn module_hash(module_bytes: &[u8]) -> [u8; 32] {
+        super::module_sha256(&Arc::from(module_bytes))
+    }
+
+    /// A valid cache file for `module_hash` holding one block per entry of
+    /// `blocks`, given as `(start_pc, code, link pool offsets)`. Used to seed
+    /// the fuzz corpus.
+    #[must_use]
+    pub fn cache_file(module_hash: &[u8; 32], blocks: &[(u64, Vec<u8>, Vec<usize>)]) -> Vec<u8> {
+        let blocks: Vec<_> = blocks
+            .iter()
+            .map(|(pc, code, links)| super::CachedBlock {
+                start_pc: *pc,
+                end_pc: pc + 4,
+                instr_count: 1,
+                code_bytes: code.clone().into(),
+                link_sites: links.iter().map(|&pool_offset| super::LinkSite { pool_offset, target_pc: pc + 8 }).collect(),
+                linked_entry_offset: (!code.is_empty()).then_some(0),
+            })
+            .collect();
+        super::encode_cache_file(module_hash, &blocks)
     }
 }
