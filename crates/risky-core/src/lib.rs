@@ -29,6 +29,7 @@ extern crate alloc;
 
 pub mod cpu;
 pub mod decode;
+mod fp;
 pub mod host;
 pub mod interp;
 pub mod mem;

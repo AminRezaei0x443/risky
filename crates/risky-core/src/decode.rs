@@ -39,15 +39,14 @@ use crate::{Cpu64, Trap};
 ///   checks; see [`Cpu64::read_csr`] and [`Cpu64::write_csr`] for the
 ///   registers that are modeled. Writes to read-only counters are discarded
 ///   instead of trapping.
-/// - **Floating point.** The `rm` field is not decoded and `frm` is ignored:
-///   arithmetic rounds to nearest, ties to even, and conversions to integer
-///   round toward zero. Reserved rounding modes do not trap. Single-precision
-///   operands that are not NaN-boxed read as the canonical NaN. NaN results of
-///   arithmetic, square root, min/max, FMA, and `FCVT.S.D`/`FCVT.D.S` are the
-///   canonical NaN. Exception flags accrue into [`Cpu64::fcsr`] as the spec
-///   requires, with two known gaps: double-precision add, subtract, multiply,
-///   and divide never raise UF, and FMA never raises OF or UF (a
-///   double-precision FMA that overflows raises no flags at all).
+/// - **Floating point.** Every rounding mode is implemented, including the
+///   dynamic mode, which reads `frm` when the instruction executes; an `frm`
+///   of 5, 6, or 7 then traps with [`Trap::IllegalInstruction`].
+///   Single-precision operands that are not NaN-boxed read as the canonical
+///   NaN. NaN results of arithmetic, square root, min/max, FMA, and
+///   `FCVT.S.D`/`FCVT.D.S` are the canonical NaN. Exception flags accrue into
+///   [`Cpu64::fcsr`] as the spec requires, with tininess detected after
+///   rounding.
 /// - **Privileged instructions.** `MRET` and `SRET` only jump to `mepc` or
 ///   `sepc`; `WFI`, `FENCE`, and `FENCE.I` do nothing.
 /// - **Fused variants** (`Fused*`) are produced only by
@@ -1001,7 +1000,7 @@ pub enum Instr {
         imm: i64,
     },
 
-    // ---- F: arithmetic. The `rm` field is not retained.
+    // ---- F: arithmetic
     /// `FADD.S`: write `rs1 + rs2` to `rd`.
     FaddS {
         /// Destination floating-point register index.
@@ -1010,6 +1009,9 @@ pub enum Instr {
         rs1: u8,
         /// Second source floating-point register index.
         rs2: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FSUB.S`: write `rs1 - rs2` to `rd`.
     FsubS {
@@ -1019,6 +1021,9 @@ pub enum Instr {
         rs1: u8,
         /// Second source floating-point register index.
         rs2: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FMUL.S`: write `rs1 * rs2` to `rd`.
     FmulS {
@@ -1028,6 +1033,9 @@ pub enum Instr {
         rs1: u8,
         /// Second source floating-point register index.
         rs2: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FDIV.S`: write `rs1 / rs2` to `rd`. A finite non-zero `rs1` divided by zero gives a
     /// correctly signed infinity and sets DZ only.
@@ -1038,6 +1046,9 @@ pub enum Instr {
         rs1: u8,
         /// Second source floating-point register index.
         rs2: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FSQRT.S`: write the square root of `rs1` to `rd`. Inputs less than zero give the canonical
     /// NaN and set NV; `-0.0` gives `-0.0`.
@@ -1046,6 +1057,9 @@ pub enum Instr {
         rd: u8,
         /// Source floating-point register index.
         rs1: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FMIN.S`: write the smaller of `rs1` and `rs2` to `rd`, treating `-0.0` as less than `+0.0`.
     /// If one operand is NaN the other is returned; if both are, the canonical NaN. Signaling NaN
@@ -1082,6 +1096,9 @@ pub enum Instr {
         rs2: u8,
         /// Third source (addend) floating-point register index.
         rs3: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FMSUB.S`: write `rs1 * rs2 - rs3`, rounded once, to `rd`. Sets NV for 0 × ∞ (even when the
     /// addend is a quiet NaN) and for ∞ − ∞ in the addition.
@@ -1094,6 +1111,9 @@ pub enum Instr {
         rs2: u8,
         /// Third source (addend) floating-point register index.
         rs3: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FNMSUB.S`: write `-(rs1 * rs2) + rs3`, rounded once, to `rd`. Sets NV for 0 × ∞ (even when
     /// the addend is a quiet NaN) and for ∞ − ∞ in the addition.
@@ -1106,6 +1126,9 @@ pub enum Instr {
         rs2: u8,
         /// Third source (addend) floating-point register index.
         rs3: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FNMADD.S`: write `-(rs1 * rs2) - rs3`, rounded once, to `rd`. Sets NV for 0 × ∞ (even when
     /// the addend is a quiet NaN) and for ∞ − ∞ in the addition.
@@ -1118,81 +1141,108 @@ pub enum Instr {
         rs2: u8,
         /// Third source (addend) floating-point register index.
         rs3: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
 
     // ---- F: conversions
-    /// `FCVT.W.S`: convert `rs1` to a signed 32-bit integer, rounding toward zero, and write it
-    /// sign-extended to `rd`. NaN and values at or above 2^31 give `i32::MAX`; values below -2^31
-    /// give `i32::MIN`. NaN, infinities, and inputs whose truncation is out of range set NV;
-    /// otherwise a discarded fraction sets NX.
+    /// `FCVT.W.S`: convert `rs1` to a signed 32-bit integer, rounding as `rm` selects, and write it
+    /// sign-extended to `rd`. NaN and values that round above the largest integer give `i32::MAX`; values that
+    /// round below the smallest give `i32::MIN`. NaN, infinities, and out-of-range values set NV
+    /// only; otherwise an inexact result sets NX.
     FcvtWS {
         /// Destination integer register index.
         rd: u8,
         /// Source floating-point register index.
         rs1: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
-    /// `FCVT.WU.S`: convert `rs1` to an unsigned 32-bit integer, rounding toward zero, and write it
-    /// sign-extended to `rd`. NaN and values at or above 2^32 give `u32::MAX`; values at or below
-    /// zero give 0. NaN, infinities, and inputs whose truncation is out of range set NV; otherwise
-    /// a discarded fraction sets NX.
+    /// `FCVT.WU.S`: convert `rs1` to an unsigned 32-bit integer, rounding as `rm` selects, and write it
+    /// sign-extended to `rd`. NaN and values that round above the largest integer give `u32::MAX`; values that
+    /// round below the smallest give 0. NaN, infinities, and out-of-range values set NV
+    /// only; otherwise an inexact result sets NX.
     FcvtWuS {
         /// Destination integer register index.
         rd: u8,
         /// Source floating-point register index.
         rs1: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
-    /// `FCVT.L.S`: convert `rs1` to a signed 64-bit integer, rounding toward zero, and write it to
-    /// `rd`. NaN and values at or above 2^63 give `i64::MAX`; values below -2^63 give `i64::MIN`.
-    /// NaN, infinities, and inputs whose truncation is out of range set NV; otherwise a discarded
-    /// fraction sets NX.
+    /// `FCVT.L.S`: convert `rs1` to a signed 64-bit integer, rounding as `rm` selects, and write it
+    /// to `rd`. NaN and values that round above the largest integer give `i64::MAX`; values that
+    /// round below the smallest give `i64::MIN`. NaN, infinities, and out-of-range values set NV
+    /// only; otherwise an inexact result sets NX.
     FcvtLS {
         /// Destination integer register index.
         rd: u8,
         /// Source floating-point register index.
         rs1: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
-    /// `FCVT.LU.S`: convert `rs1` to an unsigned 64-bit integer, rounding toward zero, and write it
-    /// to `rd`. NaN and values at or above 2^64 give `u64::MAX`; values at or below zero give 0.
-    /// NaN, infinities, and inputs whose truncation is out of range set NV; otherwise a discarded
-    /// fraction sets NX.
+    /// `FCVT.LU.S`: convert `rs1` to an unsigned 64-bit integer, rounding as `rm` selects, and write it
+    /// to `rd`. NaN and values that round above the largest integer give `u64::MAX`; values that
+    /// round below the smallest give 0. NaN, infinities, and out-of-range values set NV
+    /// only; otherwise an inexact result sets NX.
     FcvtLuS {
         /// Destination integer register index.
         rd: u8,
         /// Source floating-point register index.
         rs1: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FCVT.S.W`: convert the low 32 bits of `rs1`, as a signed integer, to single precision and
-    /// write the result to `rd`. Rounds to nearest, ties to even; sets NX if the result is inexact.
+    /// write the result to `rd`. Rounds as `rm` selects; sets NX if the result is inexact.
     FcvtSW {
         /// Destination floating-point register index.
         rd: u8,
         /// Source integer register index.
         rs1: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FCVT.S.WU`: convert the low 32 bits of `rs1`, as an unsigned integer, to single precision
-    /// and write the result to `rd`. Rounds to nearest, ties to even; sets NX if the result is
+    /// and write the result to `rd`. Rounds as `rm` selects; sets NX if the result is
     /// inexact.
     FcvtSWu {
         /// Destination floating-point register index.
         rd: u8,
         /// Source integer register index.
         rs1: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FCVT.S.L`: convert `rs1`, as a signed 64-bit integer, to single precision and write the
-    /// result to `rd`. Rounds to nearest, ties to even; sets NX if the result is inexact.
+    /// result to `rd`. Rounds as `rm` selects; sets NX if the result is inexact.
     FcvtSL {
         /// Destination floating-point register index.
         rd: u8,
         /// Source integer register index.
         rs1: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FCVT.S.LU`: convert `rs1`, as an unsigned 64-bit integer, to single precision and write the
-    /// result to `rd`. Rounds to nearest, ties to even; sets NX if the result is inexact.
+    /// result to `rd`. Rounds as `rm` selects; sets NX if the result is inexact.
     FcvtSLu {
         /// Destination floating-point register index.
         rd: u8,
         /// Source integer register index.
         rs1: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
 
     // ---- F: sign-injection / move / compare / classify
@@ -1287,6 +1337,9 @@ pub enum Instr {
         rs1: u8,
         /// Second source floating-point register index.
         rs2: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FSUB.D`: write `rs1 - rs2` to `rd`.
     FsubD {
@@ -1296,6 +1349,9 @@ pub enum Instr {
         rs1: u8,
         /// Second source floating-point register index.
         rs2: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FMUL.D`: write `rs1 * rs2` to `rd`.
     FmulD {
@@ -1305,6 +1361,9 @@ pub enum Instr {
         rs1: u8,
         /// Second source floating-point register index.
         rs2: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FDIV.D`: write `rs1 / rs2` to `rd`. A finite non-zero `rs1` divided by zero gives a
     /// correctly signed infinity and sets DZ only.
@@ -1315,6 +1374,9 @@ pub enum Instr {
         rs1: u8,
         /// Second source floating-point register index.
         rs2: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FSQRT.D`: write the square root of `rs1` to `rd`. Inputs less than zero give the canonical
     /// NaN and set NV; `-0.0` gives `-0.0`.
@@ -1323,6 +1385,9 @@ pub enum Instr {
         rd: u8,
         /// Source floating-point register index.
         rs1: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FMIN.D`: write the smaller of `rs1` and `rs2` to `rd`, treating `-0.0` as less than `+0.0`.
     /// If one operand is NaN the other is returned; if both are, the canonical NaN. Signaling NaN
@@ -1357,6 +1422,9 @@ pub enum Instr {
         rs2: u8,
         /// Third source (addend) floating-point register index.
         rs3: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FMSUB.D`: write `rs1 * rs2 - rs3`, rounded once, to `rd`. Sets NV for 0 × ∞ (even when the
     /// addend is a quiet NaN) and for ∞ − ∞ in the addition.
@@ -1369,6 +1437,9 @@ pub enum Instr {
         rs2: u8,
         /// Third source (addend) floating-point register index.
         rs3: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FNMSUB.D`: write `-(rs1 * rs2) + rs3`, rounded once, to `rd`. Sets NV for 0 × ∞ (even when
     /// the addend is a quiet NaN) and for ∞ − ∞ in the addition.
@@ -1381,6 +1452,9 @@ pub enum Instr {
         rs2: u8,
         /// Third source (addend) floating-point register index.
         rs3: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FNMADD.D`: write `-(rs1 * rs2) - rs3`, rounded once, to `rd`. Sets NV for 0 × ∞ (even when
     /// the addend is a quiet NaN) and for ∞ − ∞ in the addition.
@@ -1393,48 +1467,63 @@ pub enum Instr {
         rs2: u8,
         /// Third source (addend) floating-point register index.
         rs3: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
 
     // ---- D: conversions
-    /// `FCVT.W.D`: convert `rs1` to a signed 32-bit integer, rounding toward zero, and write it
-    /// sign-extended to `rd`. NaN and values at or above 2^31 give `i32::MAX`; values below -2^31
-    /// give `i32::MIN`. NaN, infinities, and inputs whose truncation is out of range set NV;
-    /// otherwise a discarded fraction sets NX.
+    /// `FCVT.W.D`: convert `rs1` to a signed 32-bit integer, rounding as `rm` selects, and write it
+    /// sign-extended to `rd`. NaN and values that round above the largest integer give `i32::MAX`; values that
+    /// round below the smallest give `i32::MIN`. NaN, infinities, and out-of-range values set NV
+    /// only; otherwise an inexact result sets NX.
     FcvtWD {
         /// Destination integer register index.
         rd: u8,
         /// Source floating-point register index.
         rs1: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
-    /// `FCVT.WU.D`: convert `rs1` to an unsigned 32-bit integer, rounding toward zero, and write it
-    /// sign-extended to `rd`. NaN and values at or above 2^32 give `u32::MAX`; values at or below
-    /// zero give 0. NaN, infinities, and inputs whose truncation is out of range set NV; otherwise
-    /// a discarded fraction sets NX.
+    /// `FCVT.WU.D`: convert `rs1` to an unsigned 32-bit integer, rounding as `rm` selects, and write it
+    /// sign-extended to `rd`. NaN and values that round above the largest integer give `u32::MAX`; values that
+    /// round below the smallest give 0. NaN, infinities, and out-of-range values set NV
+    /// only; otherwise an inexact result sets NX.
     FcvtWuD {
         /// Destination integer register index.
         rd: u8,
         /// Source floating-point register index.
         rs1: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
-    /// `FCVT.L.D`: convert `rs1` to a signed 64-bit integer, rounding toward zero, and write it to
-    /// `rd`. NaN and values at or above 2^63 give `i64::MAX`; values below -2^63 give `i64::MIN`.
-    /// NaN, infinities, and inputs whose truncation is out of range set NV; otherwise a discarded
-    /// fraction sets NX.
+    /// `FCVT.L.D`: convert `rs1` to a signed 64-bit integer, rounding as `rm` selects, and write it
+    /// to `rd`. NaN and values that round above the largest integer give `i64::MAX`; values that
+    /// round below the smallest give `i64::MIN`. NaN, infinities, and out-of-range values set NV
+    /// only; otherwise an inexact result sets NX.
     FcvtLD {
         /// Destination integer register index.
         rd: u8,
         /// Source floating-point register index.
         rs1: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
-    /// `FCVT.LU.D`: convert `rs1` to an unsigned 64-bit integer, rounding toward zero, and write it
-    /// to `rd`. NaN and values at or above 2^64 give `u64::MAX`; values at or below zero give 0.
-    /// NaN, infinities, and inputs whose truncation is out of range set NV; otherwise a discarded
-    /// fraction sets NX.
+    /// `FCVT.LU.D`: convert `rs1` to an unsigned 64-bit integer, rounding as `rm` selects, and write it
+    /// to `rd`. NaN and values that round above the largest integer give `u64::MAX`; values that
+    /// round below the smallest give 0. NaN, infinities, and out-of-range values set NV
+    /// only; otherwise an inexact result sets NX.
     FcvtLuD {
         /// Destination integer register index.
         rd: u8,
         /// Source floating-point register index.
         rs1: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FCVT.D.W`: convert the low 32 bits of `rs1`, as a signed integer, to double precision and
     /// write the result to `rd`. The conversion is always exact.
@@ -1443,6 +1532,9 @@ pub enum Instr {
         rd: u8,
         /// Source integer register index.
         rs1: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FCVT.D.WU`: convert the low 32 bits of `rs1`, as an unsigned integer, to double precision
     /// and write the result to `rd`. The conversion is always exact.
@@ -1451,24 +1543,33 @@ pub enum Instr {
         rd: u8,
         /// Source integer register index.
         rs1: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FCVT.D.L`: convert `rs1`, as a signed 64-bit integer, to double precision and write the
-    /// result to `rd`. Rounds to nearest, ties to even; sets NX if the result is inexact.
+    /// result to `rd`. Rounds as `rm` selects; sets NX if the result is inexact.
     FcvtDL {
         /// Destination floating-point register index.
         rd: u8,
         /// Source integer register index.
         rs1: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FCVT.D.LU`: convert `rs1`, as an unsigned 64-bit integer, to double precision and write the
-    /// result to `rd`. Rounds to nearest, ties to even; sets NX if the result is inexact.
+    /// result to `rd`. Rounds as `rm` selects; sets NX if the result is inexact.
     FcvtDLu {
         /// Destination floating-point register index.
         rd: u8,
         /// Source integer register index.
         rs1: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
-    /// `FCVT.S.D`: convert `rs1` to single precision, rounding to nearest, ties to even, and write
+    /// `FCVT.S.D`: convert `rs1` to single precision, rounding as `rm` selects, and write
     /// it to `rd`. NaN inputs give the canonical single-precision NaN and set NV only if signaling.
     /// Otherwise an inexact result sets NX; a finite input that rounds to infinity also sets OF;
     /// and a tiny inexact result, with tininess detected after rounding, also sets UF.
@@ -1477,6 +1578,9 @@ pub enum Instr {
         rd: u8,
         /// Source floating-point register index.
         rs1: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
     /// `FCVT.D.S`: convert `rs1` to double precision (exact) and write it to `rd`. NaN inputs give
     /// the canonical double-precision NaN; signaling NaNs set NV.
@@ -1485,6 +1589,9 @@ pub enum Instr {
         rd: u8,
         /// Source floating-point register index.
         rs1: u8,
+        /// Rounding mode from the `rm` field: 0 to 4, or 7 to use `frm`. The
+        /// decoder turns the reserved values 5 and 6 into [`Instr::Illegal`].
+        rm: u8,
     },
 
     // ---- D: sign-injection / move / compare / classify
@@ -1617,6 +1724,65 @@ pub enum Instr {
     Illegal,
 }
 
+impl Instr {
+    /// The `rm` field of a floating-point instruction that rounds, or `None`
+    /// for every other instruction.
+    ///
+    /// Values 0 to 4 select a static rounding mode (RNE, RTZ, RDN, RUP, RMM)
+    /// and 7 selects the dynamic mode in `frm`. [`decode`] never returns an
+    /// instruction whose `rm` is 5 or 6.
+    ///
+    /// ```
+    /// use risky_core::{Instr, decode};
+    ///
+    /// // fadd.s f1, f2, f3, rtz
+    /// assert_eq!(decode(0x0031_10d3).rounding_mode(), Some(1));
+    /// assert_eq!(decode(0x02a0_0093).rounding_mode(), None); // addi
+    /// ```
+    #[inline]
+    pub fn rounding_mode(&self) -> Option<u8> {
+        match *self {
+            Instr::FaddS { rm, .. }
+            | Instr::FsubS { rm, .. }
+            | Instr::FmulS { rm, .. }
+            | Instr::FdivS { rm, .. }
+            | Instr::FsqrtS { rm, .. }
+            | Instr::FmaddS { rm, .. }
+            | Instr::FmsubS { rm, .. }
+            | Instr::FnmaddS { rm, .. }
+            | Instr::FnmsubS { rm, .. }
+            | Instr::FcvtWS { rm, .. }
+            | Instr::FcvtWuS { rm, .. }
+            | Instr::FcvtLS { rm, .. }
+            | Instr::FcvtLuS { rm, .. }
+            | Instr::FcvtSW { rm, .. }
+            | Instr::FcvtSWu { rm, .. }
+            | Instr::FcvtSL { rm, .. }
+            | Instr::FcvtSLu { rm, .. }
+            | Instr::FaddD { rm, .. }
+            | Instr::FsubD { rm, .. }
+            | Instr::FmulD { rm, .. }
+            | Instr::FdivD { rm, .. }
+            | Instr::FsqrtD { rm, .. }
+            | Instr::FmaddD { rm, .. }
+            | Instr::FmsubD { rm, .. }
+            | Instr::FnmaddD { rm, .. }
+            | Instr::FnmsubD { rm, .. }
+            | Instr::FcvtWD { rm, .. }
+            | Instr::FcvtWuD { rm, .. }
+            | Instr::FcvtLD { rm, .. }
+            | Instr::FcvtLuD { rm, .. }
+            | Instr::FcvtDW { rm, .. }
+            | Instr::FcvtDWu { rm, .. }
+            | Instr::FcvtDL { rm, .. }
+            | Instr::FcvtDLu { rm, .. }
+            | Instr::FcvtSD { rm, .. }
+            | Instr::FcvtDS { rm, .. } => Some(rm),
+            _ => None,
+        }
+    }
+}
+
 /// Decode one 32-bit instruction word.
 ///
 /// `raw` is the instruction as read from little-endian memory. Expand 16-bit
@@ -1625,10 +1791,10 @@ pub enum Instr {
 /// every word whose low two bits are not `0b11`. Never returns a `Fused*`
 /// variant.
 ///
-/// Some fields are ignored rather than validated: the `rm` field of
-/// floating-point instructions (including the reserved values 5 and 6), the
-/// `aq`/`rl` bits of atomics, and every `FENCE`/`FENCE.I` field other than
-/// the opcode and `funct3`.
+/// A floating-point instruction with an `rm` field decodes as
+/// [`Instr::Illegal`] when `rm` is one of the reserved values 5 and 6. Some
+/// fields are ignored rather than validated: the `aq`/`rl` bits of atomics,
+/// and every `FENCE`/`FENCE.I` field other than the opcode and `funct3`.
 ///
 /// # Examples
 ///
@@ -1720,13 +1886,13 @@ pub fn decode(raw: u32) -> Instr {
         }
 
         // ---- FMA family (R4-type: rs3 in bits 31:27, fmt in 26:25)
-        0b1000011 => decode_fma(raw, rd, rs1, rs2, FmaKind::Madd),
-        0b1000111 => decode_fma(raw, rd, rs1, rs2, FmaKind::Msub),
-        0b1001011 => decode_fma(raw, rd, rs1, rs2, FmaKind::Nmsub),
-        0b1001111 => decode_fma(raw, rd, rs1, rs2, FmaKind::Nmadd),
+        0b1000011 => reject_reserved_rm(decode_fma(raw, rd, rs1, rs2, funct3, FmaKind::Madd)),
+        0b1000111 => reject_reserved_rm(decode_fma(raw, rd, rs1, rs2, funct3, FmaKind::Msub)),
+        0b1001011 => reject_reserved_rm(decode_fma(raw, rd, rs1, rs2, funct3, FmaKind::Nmsub)),
+        0b1001111 => reject_reserved_rm(decode_fma(raw, rd, rs1, rs2, funct3, FmaKind::Nmadd)),
 
         // ---- OP-FP (single/double precision arithmetic, compare, etc.)
-        0b1010011 => decode_op_fp(raw, rd, rs1, rs2, funct3, funct7),
+        0b1010011 => reject_reserved_rm(decode_op_fp(rd, rs1, rs2, funct3, funct7)),
 
         0b0001111 => match funct3 {
             0b000 => Instr::Fence,
@@ -1824,35 +1990,44 @@ fn decode_op(rd: u8, rs1: u8, rs2: u8, funct3: u8, funct7: u8) -> Instr {
 
 enum FmaKind { Madd, Msub, Nmsub, Nmadd }
 
-fn decode_fma(raw: u32, rd: u8, rs1: u8, rs2: u8, kind: FmaKind) -> Instr {
+fn decode_fma(raw: u32, rd: u8, rs1: u8, rs2: u8, funct3: u8, kind: FmaKind) -> Instr {
     let rs3 = ((raw >> 27) & 0x1f) as u8;
     let fmt = (raw >> 25) & 0x3;
     match (kind, fmt) {
-        (FmaKind::Madd, 0)  => Instr::FmaddS  { rd, rs1, rs2, rs3 },
-        (FmaKind::Msub, 0)  => Instr::FmsubS  { rd, rs1, rs2, rs3 },
-        (FmaKind::Nmsub, 0) => Instr::FnmsubS { rd, rs1, rs2, rs3 },
-        (FmaKind::Nmadd, 0) => Instr::FnmaddS { rd, rs1, rs2, rs3 },
-        (FmaKind::Madd, 1)  => Instr::FmaddD  { rd, rs1, rs2, rs3 },
-        (FmaKind::Msub, 1)  => Instr::FmsubD  { rd, rs1, rs2, rs3 },
-        (FmaKind::Nmsub, 1) => Instr::FnmsubD { rd, rs1, rs2, rs3 },
-        (FmaKind::Nmadd, 1) => Instr::FnmaddD { rd, rs1, rs2, rs3 },
+        (FmaKind::Madd, 0)  => Instr::FmaddS { rd, rs1, rs2, rs3, rm: funct3 },
+        (FmaKind::Msub, 0)  => Instr::FmsubS { rd, rs1, rs2, rs3, rm: funct3 },
+        (FmaKind::Nmsub, 0) => Instr::FnmsubS { rd, rs1, rs2, rs3, rm: funct3 },
+        (FmaKind::Nmadd, 0) => Instr::FnmaddS { rd, rs1, rs2, rs3, rm: funct3 },
+        (FmaKind::Madd, 1)  => Instr::FmaddD { rd, rs1, rs2, rs3, rm: funct3 },
+        (FmaKind::Msub, 1)  => Instr::FmsubD { rd, rs1, rs2, rs3, rm: funct3 },
+        (FmaKind::Nmsub, 1) => Instr::FnmsubD { rd, rs1, rs2, rs3, rm: funct3 },
+        (FmaKind::Nmadd, 1) => Instr::FnmaddD { rd, rs1, rs2, rs3, rm: funct3 },
         _ => Instr::Illegal,
     }
 }
 
-fn decode_op_fp(_raw: u32, rd: u8, rs1: u8, rs2: u8, funct3: u8, funct7: u8) -> Instr {
+/// The reserved rounding modes 5 and 6 make an instruction that has an `rm`
+/// field illegal, as in the Sail model.
+fn reject_reserved_rm(instr: Instr) -> Instr {
+    match instr.rounding_mode() {
+        Some(5 | 6) => Instr::Illegal,
+        _ => instr,
+    }
+}
+
+fn decode_op_fp(rd: u8, rs1: u8, rs2: u8, funct3: u8, funct7: u8) -> Instr {
     // funct7 low bit selects single (0) vs double (1) for shared ops.
     match funct7 {
-        0b0000000 => Instr::FaddS { rd, rs1, rs2 },
-        0b0000001 => Instr::FaddD { rd, rs1, rs2 },
-        0b0000100 => Instr::FsubS { rd, rs1, rs2 },
-        0b0000101 => Instr::FsubD { rd, rs1, rs2 },
-        0b0001000 => Instr::FmulS { rd, rs1, rs2 },
-        0b0001001 => Instr::FmulD { rd, rs1, rs2 },
-        0b0001100 => Instr::FdivS { rd, rs1, rs2 },
-        0b0001101 => Instr::FdivD { rd, rs1, rs2 },
-        0b0101100 if rs2 == 0 => Instr::FsqrtS { rd, rs1 },
-        0b0101101 if rs2 == 0 => Instr::FsqrtD { rd, rs1 },
+        0b0000000 => Instr::FaddS { rd, rs1, rs2, rm: funct3 },
+        0b0000001 => Instr::FaddD { rd, rs1, rs2, rm: funct3 },
+        0b0000100 => Instr::FsubS { rd, rs1, rs2, rm: funct3 },
+        0b0000101 => Instr::FsubD { rd, rs1, rs2, rm: funct3 },
+        0b0001000 => Instr::FmulS { rd, rs1, rs2, rm: funct3 },
+        0b0001001 => Instr::FmulD { rd, rs1, rs2, rm: funct3 },
+        0b0001100 => Instr::FdivS { rd, rs1, rs2, rm: funct3 },
+        0b0001101 => Instr::FdivD { rd, rs1, rs2, rm: funct3 },
+        0b0101100 if rs2 == 0 => Instr::FsqrtS { rd, rs1, rm: funct3 },
+        0b0101101 if rs2 == 0 => Instr::FsqrtD { rd, rs1, rm: funct3 },
 
         0b0010000 => match funct3 {
             0 => Instr::FsgnjS  { rd, rs1, rs2 },
@@ -1879,38 +2054,38 @@ fn decode_op_fp(_raw: u32, rd: u8, rs1: u8, rs2: u8, funct3: u8, funct7: u8) -> 
         },
 
         // Convert between widths
-        0b0100000 if rs2 == 1 => Instr::FcvtSD { rd, rs1 },
-        0b0100001 if rs2 == 0 => Instr::FcvtDS { rd, rs1 },
+        0b0100000 if rs2 == 1 => Instr::FcvtSD { rd, rs1, rm: funct3 },
+        0b0100001 if rs2 == 0 => Instr::FcvtDS { rd, rs1, rm: funct3 },
 
         // f -> int
         0b1100000 => match rs2 {
-            0 => Instr::FcvtWS  { rd, rs1 },
-            1 => Instr::FcvtWuS { rd, rs1 },
-            2 => Instr::FcvtLS  { rd, rs1 },
-            3 => Instr::FcvtLuS { rd, rs1 },
+            0 => Instr::FcvtWS { rd, rs1, rm: funct3 },
+            1 => Instr::FcvtWuS { rd, rs1, rm: funct3 },
+            2 => Instr::FcvtLS { rd, rs1, rm: funct3 },
+            3 => Instr::FcvtLuS { rd, rs1, rm: funct3 },
             _ => Instr::Illegal,
         },
         0b1100001 => match rs2 {
-            0 => Instr::FcvtWD  { rd, rs1 },
-            1 => Instr::FcvtWuD { rd, rs1 },
-            2 => Instr::FcvtLD  { rd, rs1 },
-            3 => Instr::FcvtLuD { rd, rs1 },
+            0 => Instr::FcvtWD { rd, rs1, rm: funct3 },
+            1 => Instr::FcvtWuD { rd, rs1, rm: funct3 },
+            2 => Instr::FcvtLD { rd, rs1, rm: funct3 },
+            3 => Instr::FcvtLuD { rd, rs1, rm: funct3 },
             _ => Instr::Illegal,
         },
 
         // int -> f
         0b1101000 => match rs2 {
-            0 => Instr::FcvtSW  { rd, rs1 },
-            1 => Instr::FcvtSWu { rd, rs1 },
-            2 => Instr::FcvtSL  { rd, rs1 },
-            3 => Instr::FcvtSLu { rd, rs1 },
+            0 => Instr::FcvtSW { rd, rs1, rm: funct3 },
+            1 => Instr::FcvtSWu { rd, rs1, rm: funct3 },
+            2 => Instr::FcvtSL { rd, rs1, rm: funct3 },
+            3 => Instr::FcvtSLu { rd, rs1, rm: funct3 },
             _ => Instr::Illegal,
         },
         0b1101001 => match rs2 {
-            0 => Instr::FcvtDW  { rd, rs1 },
-            1 => Instr::FcvtDWu { rd, rs1 },
-            2 => Instr::FcvtDL  { rd, rs1 },
-            3 => Instr::FcvtDLu { rd, rs1 },
+            0 => Instr::FcvtDW { rd, rs1, rm: funct3 },
+            1 => Instr::FcvtDWu { rd, rs1, rm: funct3 },
+            2 => Instr::FcvtDL { rd, rs1, rm: funct3 },
+            3 => Instr::FcvtDLu { rd, rs1, rm: funct3 },
             _ => Instr::Illegal,
         },
 

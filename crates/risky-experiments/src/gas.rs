@@ -377,7 +377,8 @@ mod tests {
             m.cost_of(&Instr::FaddD {
                 rd: 1,
                 rs1: 2,
-                rs2: 3
+                rs2: 3,
+                rm: 0
             }),
             4
         );

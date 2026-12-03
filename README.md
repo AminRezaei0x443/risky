@@ -232,7 +232,7 @@ The default build includes both interpreters and a deny-all host interface. Opti
 - [x] Snapshots, copy-on-write instances, and typed guest calls
 - [x] Signed tool packages (capsules) and an MCP gateway
 - [x] Published on crates.io
-- [ ] All floating-point rounding modes and exception flags
+- [x] All floating-point rounding modes and exception flags
 - [ ] Self-modifying code on the predecoded and JIT engines (`FENCE.I`)
 - [ ] Networking, threads, and child processes behind capabilities
 - [ ] Interpreter performance on par with libriscv, and JIT with QEMU

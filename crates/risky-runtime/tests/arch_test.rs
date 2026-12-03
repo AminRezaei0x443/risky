@@ -62,12 +62,7 @@ const SUITES: &[(&str, usize)] = &[
 ];
 
 const ENGINE_NAMES: &[&str] = &["reference", "predecoded", "jit"];
-const CATEGORIES: &[&str] = &[
-    "rounding-mode",
-    "fflags",
-    "fma-signed-zero",
-    "self-modifying-code",
-];
+const CATEGORIES: &[&str] = &["self-modifying-code"];
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")

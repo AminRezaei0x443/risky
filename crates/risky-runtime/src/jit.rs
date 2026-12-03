@@ -44,7 +44,12 @@ const CACHE_MAGIC: &[u8; 8] = b"RSKJITC1";
 /// it changes with every process under address-space randomization, and a
 /// mismatch only means the file is recompiled and rewritten.
 const CACHE_FORMAT_VERSION: u32 = 3;
-const JIT_CACHE_ABI_VERSION: u32 = 2;
+/// Version of the contract between cached machine code and the running
+/// process: helper calling conventions and the `Cpu64` layout. Bump it
+/// whenever cached code would behave differently in a new build. 3: the
+/// floating-point helper takes the rounding mode in its operation tag, so
+/// older blocks (with zero there) would round to nearest even.
+const JIT_CACHE_ABI_VERSION: u32 = 3;
 const JIT_CACHE_VERSION: &str = concat!("risky-jit/", env!("CARGO_PKG_VERSION"));
 static CACHE_STORE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -861,6 +866,27 @@ mod tests {
         let bytes = encode_cache_file(&hash, &[block()]);
         let blocks = decode_cache_file(&bytes, &hash).expect("current header decodes");
         assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].start_pc, 0x1000);
+    }
+
+    /// A cache written before the floating-point helper took the rounding
+    /// mode (ABI 2) is rejected, so its blocks are recompiled.
+    #[test]
+    fn cache_files_with_an_older_abi_are_rejected() {
+        let hash = [7u8; 32];
+        let mut bytes = encode_cache_file(&hash, &[block()]);
+        let abi = CACHE_MAGIC.len() + 4;
+        assert_eq!(bytes[abi..abi + 4], JIT_CACHE_ABI_VERSION.to_le_bytes());
+        bytes[abi..abi + 4].copy_from_slice(&2u32.to_le_bytes());
+        assert!(decode_cache_file(&bytes, &hash).is_none());
+    }
+
+    #[test]
+    fn cache_file_names_carry_the_abi() {
+        let dir = std::env::temp_dir();
+        let cache = OnDiskCache::new(&dir, &Arc::from(&b"module"[..]), risky_jit::BackendKind::ContigArena);
+        let name = cache.path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.contains(&format!("-abi{JIT_CACHE_ABI_VERSION}-")), "{name}");
     }
 
     /// A cache written where the helpers had other addresses (another

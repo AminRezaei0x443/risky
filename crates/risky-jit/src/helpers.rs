@@ -1007,34 +1007,35 @@ fn unpack_regs(packed: u32) -> (u8, u8, u8, u8) {
 /// mode if the JIT ever emits a stale tag.
 fn rebuild_fp_instr(op_id: u32, regs: u32, imm: i64) -> Instr {
     let (rd, rs1, rs2, rs3) = unpack_regs(regs);
-    match op_id {
+    let rm = ((op_id >> FOP_RM_SHIFT) & 0x7) as u8;
+    match op_id & 0xff {
         FOP_FLW => Instr::Flw { rd, rs1, imm },
         FOP_FLD => Instr::Fld { rd, rs1, imm },
         FOP_FSW => Instr::Fsw { rs1, rs2, imm },
         FOP_FSD => Instr::Fsd { rs1, rs2, imm },
 
-        FOP_FADD_S => Instr::FaddS { rd, rs1, rs2 },
-        FOP_FSUB_S => Instr::FsubS { rd, rs1, rs2 },
-        FOP_FMUL_S => Instr::FmulS { rd, rs1, rs2 },
-        FOP_FDIV_S => Instr::FdivS { rd, rs1, rs2 },
-        FOP_FSQRT_S => Instr::FsqrtS { rd, rs1 },
+        FOP_FADD_S => Instr::FaddS { rd, rs1, rs2, rm },
+        FOP_FSUB_S => Instr::FsubS { rd, rs1, rs2, rm },
+        FOP_FMUL_S => Instr::FmulS { rd, rs1, rs2, rm },
+        FOP_FDIV_S => Instr::FdivS { rd, rs1, rs2, rm },
+        FOP_FSQRT_S => Instr::FsqrtS { rd, rs1, rm },
         FOP_FMIN_S => Instr::FminS { rd, rs1, rs2 },
         FOP_FMAX_S => Instr::FmaxS { rd, rs1, rs2 },
         FOP_FSGNJ_S => Instr::FsgnjS { rd, rs1, rs2 },
         FOP_FSGNJN_S => Instr::FsgnjnS { rd, rs1, rs2 },
         FOP_FSGNJX_S => Instr::FsgnjxS { rd, rs1, rs2 },
-        FOP_FMADD_S => Instr::FmaddS { rd, rs1, rs2, rs3 },
-        FOP_FMSUB_S => Instr::FmsubS { rd, rs1, rs2, rs3 },
-        FOP_FNMADD_S => Instr::FnmaddS { rd, rs1, rs2, rs3 },
-        FOP_FNMSUB_S => Instr::FnmsubS { rd, rs1, rs2, rs3 },
-        FOP_FCVT_W_S => Instr::FcvtWS { rd, rs1 },
-        FOP_FCVT_WU_S => Instr::FcvtWuS { rd, rs1 },
-        FOP_FCVT_L_S => Instr::FcvtLS { rd, rs1 },
-        FOP_FCVT_LU_S => Instr::FcvtLuS { rd, rs1 },
-        FOP_FCVT_S_W => Instr::FcvtSW { rd, rs1 },
-        FOP_FCVT_S_WU => Instr::FcvtSWu { rd, rs1 },
-        FOP_FCVT_S_L => Instr::FcvtSL { rd, rs1 },
-        FOP_FCVT_S_LU => Instr::FcvtSLu { rd, rs1 },
+        FOP_FMADD_S => Instr::FmaddS { rd, rs1, rs2, rs3, rm },
+        FOP_FMSUB_S => Instr::FmsubS { rd, rs1, rs2, rs3, rm },
+        FOP_FNMADD_S => Instr::FnmaddS { rd, rs1, rs2, rs3, rm },
+        FOP_FNMSUB_S => Instr::FnmsubS { rd, rs1, rs2, rs3, rm },
+        FOP_FCVT_W_S => Instr::FcvtWS { rd, rs1, rm },
+        FOP_FCVT_WU_S => Instr::FcvtWuS { rd, rs1, rm },
+        FOP_FCVT_L_S => Instr::FcvtLS { rd, rs1, rm },
+        FOP_FCVT_LU_S => Instr::FcvtLuS { rd, rs1, rm },
+        FOP_FCVT_S_W => Instr::FcvtSW { rd, rs1, rm },
+        FOP_FCVT_S_WU => Instr::FcvtSWu { rd, rs1, rm },
+        FOP_FCVT_S_L => Instr::FcvtSL { rd, rs1, rm },
+        FOP_FCVT_S_LU => Instr::FcvtSLu { rd, rs1, rm },
         FOP_FMV_X_W => Instr::FmvXW { rd, rs1 },
         FOP_FMV_W_X => Instr::FmvWX { rd, rs1 },
         FOP_FEQ_S => Instr::FeqS { rd, rs1, rs2 },
@@ -1042,30 +1043,30 @@ fn rebuild_fp_instr(op_id: u32, regs: u32, imm: i64) -> Instr {
         FOP_FLE_S => Instr::FleS { rd, rs1, rs2 },
         FOP_FCLASS_S => Instr::FclassS { rd, rs1 },
 
-        FOP_FADD_D => Instr::FaddD { rd, rs1, rs2 },
-        FOP_FSUB_D => Instr::FsubD { rd, rs1, rs2 },
-        FOP_FMUL_D => Instr::FmulD { rd, rs1, rs2 },
-        FOP_FDIV_D => Instr::FdivD { rd, rs1, rs2 },
-        FOP_FSQRT_D => Instr::FsqrtD { rd, rs1 },
+        FOP_FADD_D => Instr::FaddD { rd, rs1, rs2, rm },
+        FOP_FSUB_D => Instr::FsubD { rd, rs1, rs2, rm },
+        FOP_FMUL_D => Instr::FmulD { rd, rs1, rs2, rm },
+        FOP_FDIV_D => Instr::FdivD { rd, rs1, rs2, rm },
+        FOP_FSQRT_D => Instr::FsqrtD { rd, rs1, rm },
         FOP_FMIN_D => Instr::FminD { rd, rs1, rs2 },
         FOP_FMAX_D => Instr::FmaxD { rd, rs1, rs2 },
         FOP_FSGNJ_D => Instr::FsgnjD { rd, rs1, rs2 },
         FOP_FSGNJN_D => Instr::FsgnjnD { rd, rs1, rs2 },
         FOP_FSGNJX_D => Instr::FsgnjxD { rd, rs1, rs2 },
-        FOP_FMADD_D => Instr::FmaddD { rd, rs1, rs2, rs3 },
-        FOP_FMSUB_D => Instr::FmsubD { rd, rs1, rs2, rs3 },
-        FOP_FNMADD_D => Instr::FnmaddD { rd, rs1, rs2, rs3 },
-        FOP_FNMSUB_D => Instr::FnmsubD { rd, rs1, rs2, rs3 },
-        FOP_FCVT_W_D => Instr::FcvtWD { rd, rs1 },
-        FOP_FCVT_WU_D => Instr::FcvtWuD { rd, rs1 },
-        FOP_FCVT_L_D => Instr::FcvtLD { rd, rs1 },
-        FOP_FCVT_LU_D => Instr::FcvtLuD { rd, rs1 },
-        FOP_FCVT_D_W => Instr::FcvtDW { rd, rs1 },
-        FOP_FCVT_D_WU => Instr::FcvtDWu { rd, rs1 },
-        FOP_FCVT_D_L => Instr::FcvtDL { rd, rs1 },
-        FOP_FCVT_D_LU => Instr::FcvtDLu { rd, rs1 },
-        FOP_FCVT_S_D => Instr::FcvtSD { rd, rs1 },
-        FOP_FCVT_D_S => Instr::FcvtDS { rd, rs1 },
+        FOP_FMADD_D => Instr::FmaddD { rd, rs1, rs2, rs3, rm },
+        FOP_FMSUB_D => Instr::FmsubD { rd, rs1, rs2, rs3, rm },
+        FOP_FNMADD_D => Instr::FnmaddD { rd, rs1, rs2, rs3, rm },
+        FOP_FNMSUB_D => Instr::FnmsubD { rd, rs1, rs2, rs3, rm },
+        FOP_FCVT_W_D => Instr::FcvtWD { rd, rs1, rm },
+        FOP_FCVT_WU_D => Instr::FcvtWuD { rd, rs1, rm },
+        FOP_FCVT_L_D => Instr::FcvtLD { rd, rs1, rm },
+        FOP_FCVT_LU_D => Instr::FcvtLuD { rd, rs1, rm },
+        FOP_FCVT_D_W => Instr::FcvtDW { rd, rs1, rm },
+        FOP_FCVT_D_WU => Instr::FcvtDWu { rd, rs1, rm },
+        FOP_FCVT_D_L => Instr::FcvtDL { rd, rs1, rm },
+        FOP_FCVT_D_LU => Instr::FcvtDLu { rd, rs1, rm },
+        FOP_FCVT_S_D => Instr::FcvtSD { rd, rs1, rm },
+        FOP_FCVT_D_S => Instr::FcvtDS { rd, rs1, rm },
         FOP_FMV_X_D => Instr::FmvXD { rd, rs1 },
         FOP_FMV_D_X => Instr::FmvDX { rd, rs1 },
         FOP_FEQ_D => Instr::FeqD { rd, rs1, rs2 },
@@ -1104,7 +1105,8 @@ unsafe fn fp_step_impl<M: GuestMemory>(
 /// Execute one RV64F or RV64D instruction through the interpreter, for a
 /// [`ContigArena`] guest.
 ///
-/// `op_id` is an `FOP_*` tag, `regs` is [`pack_regs`]`(rd, rs1, rs2, rs3)`
+/// `op_id` is an `FOP_*` tag, ORed with [`fop_rm`]`(rm)` for an instruction
+/// that rounds, `regs` is [`pack_regs`]`(rd, rs1, rs2, rs3)`
 /// with unused fields 0, `imm` is the memory offset of `flw`/`fld`/`fsw`/`fsd`
 /// as the bits of an `i64` (0 otherwise), and `pc` is the guest PC of the
 /// instruction. The helper rebuilds the decoded instruction and runs it with
@@ -1129,7 +1131,8 @@ pub unsafe extern "C" fn jit_fp_step(cpu: *mut Cpu64, arena: *mut ContigArena, o
 /// Execute one RV64F or RV64D instruction through the interpreter, for a
 /// [`SparsePages`] guest.
 ///
-/// `op_id` is an `FOP_*` tag, `regs` is [`pack_regs`]`(rd, rs1, rs2, rs3)`
+/// `op_id` is an `FOP_*` tag, ORed with [`fop_rm`]`(rm)` for an instruction
+/// that rounds, `regs` is [`pack_regs`]`(rd, rs1, rs2, rs3)`
 /// with unused fields 0, `imm` is the memory offset of `flw`/`fld`/`fsw`/`fsd`
 /// as the bits of an `i64` (0 otherwise), and `pc` is the guest PC of the
 /// instruction. The helper rebuilds the decoded instruction and runs it with
@@ -1157,6 +1160,24 @@ pub fn addr_fp_step() -> usize { jit_fp_step as *const () as usize }
 /// Address of [`jit_fp_step_sparse`] as a `usize`, for embedding in native
 /// code.
 pub fn addr_fp_step_sparse() -> usize { jit_fp_step_sparse as *const () as usize }
+
+/// Bit position of the rounding mode in an `op_id` for [`jit_fp_step`].
+///
+/// Instructions with an `rm` field carry it in bits 10..8 of `op_id`, above
+/// the `FOP_*` tag in bits 7..0; see [`fop_rm`].
+pub const FOP_RM_SHIFT: u32 = 8;
+
+/// The `op_id` bits for the rounding mode `rm`, to OR into an `FOP_*` tag.
+///
+/// ```
+/// use risky_jit::helpers::{FOP_FADD_S, fop_rm};
+/// assert_eq!(FOP_FADD_S | fop_rm(7), FOP_FADD_S | 0x700);
+/// ```
+#[inline]
+#[must_use]
+pub const fn fop_rm(rm: u8) -> u32 {
+    ((rm & 0x7) as u32) << FOP_RM_SHIFT
+}
 
 /// Pack four register numbers into the `regs` argument of [`jit_fp_step`]
 /// and [`jit_csr_step`]: `rd` in bits 31..24, `rs1` in 23..16, `rs2` in
