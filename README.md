@@ -15,7 +15,7 @@
 </div>
 
 > [!NOTE]
-> Risky 0.9 is beta software, developed by agents with human supervision at each stage. It has not been independently audited. See [what is verified and what is trusted](SECURITY.md).
+> Risky 0.10 is beta software, developed by agents with human supervision at each stage. It has not been independently audited. See [what is verified and what is trusted](SECURITY.md).
 
 ## Why Risky
 
@@ -23,7 +23,7 @@
 - **Default-deny permissions.** File access is granted per path and per operation, and every permission decision can be recorded.
 - **Hard limits.** Bound instructions, system calls, output, and wall time for each run.
 - **Fast to start.** A new instance takes about 18 µs, and a copy-on-write clone about 4 µs.
-- **Checked against the spec.** Every engine is compared with the official RISC-V tests and the Sail reference model.
+- **Checked against the spec.** Every engine is compared with the official RISC-V tests and the Sail reference model. The reference interpreter is proved to match Sail for the integer instructions, and JIT output is validated block by block with Z3.
 
 ## At a glance
 
@@ -48,8 +48,8 @@ or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-risky-runtime = { version = "0.9", features = ["linux"] }
-risky-syscall = "0.9"
+risky-runtime = { version = "0.10", features = ["linux"] }
+risky-syscall = "0.10"
 ```
 
 Or run an RV64 Linux binary from the command line:
@@ -233,6 +233,7 @@ The default build includes both interpreters and a deny-all host interface. Opti
 - [x] Signed tool packages (capsules) and an MCP gateway
 - [x] Published on crates.io
 - [x] All floating-point rounding modes and exception flags
+- [x] Guest memory permissions (`mmap`, `mprotect`, `munmap`) enforced on every engine
 - [ ] Self-modifying code on the predecoded and JIT engines (`FENCE.I`)
 - [ ] Networking, threads, and child processes behind capabilities
 - [ ] Interpreter performance on par with libriscv, and JIT with QEMU

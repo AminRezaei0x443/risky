@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.10.0 (2026-12-03)
+
+Assurance release. Floating point follows every RISC-V rounding mode with
+exact exception flags; guest memory permissions, randomness, and host file
+access are hardened; system calls are compared with real Linux; the
+reference interpreter is proved against the Sail model; and the JIT's IR
+path and x86-64 code are validated block by block. It fixes a use-after-free
+reachable by moving CPU state between runtimes, and changes the API (see
+[Breaking API changes](#breaking-api-changes)).
 
 ### Floating point
 
@@ -18,10 +26,10 @@
   LLVM-exception), with a fast path for round-to-nearest-even. `risky-core` no
   longer depends on `libm`. FP-heavy guests run about 10 to 20% slower than
   in 0.9.1.
-- The on-disk JIT cache ABI is now 3, because the floating-point helper takes
-  the rounding mode in its operation tag. Cache files from earlier versions
-  are ignored and their blocks recompiled; they would otherwise round every
-  operation to nearest even.
+- The floating-point helper takes the rounding mode in its operation tag, so
+  the on-disk JIT cache ignores files from earlier versions and recompiles
+  their blocks; they would otherwise round every operation to nearest even.
+  (The cache ABI is 4 in this release; see Hardening.)
 
 ### Hardening
 
@@ -85,8 +93,9 @@
   for 278 instruction forms covering RV64I, M, the AMOs, and the integer C
   instructions. Proofs range over all immediates, register values,
   instruction addresses, and memory contents; `MULH*`, division, and
-  remainder are proved for operands bounded to 8-bit and boundary values. The specifications are
-  generated from Isla's symbolic traces of the model; see
+  remainder are proved for operands bounded to 8-bit and boundary values.
+  The specifications are generated from Isla's symbolic traces of the model;
+  see
   [tools/sail-equiv/README.md](tools/sail-equiv/README.md) for the scope and
   assumptions. The new `risky-sail-equiv` crate is not published.
 
