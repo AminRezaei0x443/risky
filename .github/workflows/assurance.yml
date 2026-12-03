@@ -84,6 +84,20 @@ jobs:
         # memory, so they run one at a time.
         run: bash scripts/sail-equiv.sh --kani -j 1 --shard ${{ matrix.shard }}/8
 
+  jit-validation:
+    name: JIT validation (Z3)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Check the IR path and the x86-64 backend against the guest semantics
+        run: |
+          bash scripts/jit-validate.sh
+          RISKY_Z3="$PWD/.local/toolchains/z3/z3-4.12.6-x64-glibc-2.35/bin/z3" \
+            cargo test --locked --release -p risky-jit-validate
+
   miri:
     name: Miri
     runs-on: ubuntu-24.04

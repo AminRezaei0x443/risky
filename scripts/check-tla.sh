@@ -29,6 +29,8 @@ models=(
     "DescriptorLifecycle   DescriptorLifecycle pass"
     "DescriptorLifecycle_monotonic DescriptorLifecycle pass"
     "DescriptorLifecycle_unchecked_ops DescriptorLifecycle EffectsAuthorized"
+    "CodeLifecycle         CodeLifecycle       pass"
+    "CodeLifecycle_stale_ibc CodeLifecycle     RunsOwnLiveCode"
 )
 
 work=$(mktemp -d)

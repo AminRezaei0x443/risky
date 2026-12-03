@@ -2,7 +2,8 @@
 
 These are finite models of protocols in Risky where the order of steps
 matters: scheduling, permission decisions, execution budgets, memory
-sharing between instances, and descriptor lifecycles. TLC explores every
+sharing between instances, descriptor lifecycles, and the lifecycle of
+native code. TLC explores every
 reachable state within each configuration's bounds.
 
 The models describe intended behavior. They are written by hand from the
@@ -36,6 +37,8 @@ another copy of the jar. Java 11 or later is required.
 | `DescriptorLifecycle` | `openat`, `read`/`write`, `close`, with lowest-free descriptor reuse, as Risky and Linux allocate them | Every host read or write targets a granted path with a granted operation | 2 paths, descriptors 3 to 5 | Pass |
 | `DescriptorLifecycle_monotonic` | Same, with an increasing descriptor counter (Risky's allocation before 0.10) | Same | Same | Pass |
 | `DescriptorLifecycle_unchecked_ops` | Same, without comparing the access mode with granted operations at open | Same | Same | `EffectsAuthorized` violated: a read-only grant can open a file for writing |
+| `CodeLifecycle` | JIT block cache publication and linking (`JitBlockCache::get_or_compile`, `install_entry`), `jit_local` keepalives, `cpu.ibc` refills, CPU copies (`snapshot`, `instantiate_from`, `reset`, `cpu_mut`), and freeing of native code | Native code runs only mapped code compiled for the runtime's own module, and only installed blocks; a held block links to its successor's installed block or returns to the runtime; links are patched or pending | 2 modules, 2 runtimes racing to compile, 2 blocks | Pass |
+| `CodeLifecycle_stale_ibc` | Same, without clearing `cpu.ibc` when `run_jit` starts (Risky before 0.10) | Same | Same | `RunsOwnLiveCode` violated: a snapshot restored into a runtime of another module jumps through a cached entry point into the first module's code, which may already be freed |
 
 ## Traces replayed against the code
 
@@ -56,10 +59,11 @@ model.
 These protocols in the repository would benefit from a model. Each entry
 names the property worth checking.
 
-- **Native code lifecycle** (`risky-jit`, `risky-runtime` block cache and
-  linking): a block is never executed after it is invalidated or freed;
-  linked blocks are unlinked before their target is replaced; execution
-  returns to the dispatcher often enough for budget and cancellation checks.
+- **Native code invalidation**, if self-modifying code is supported
+  (`CodeLifecycle` covers publication, linking, and freeing; blocks are
+  never invalidated today): linked blocks are unlinked before their target
+  is replaced, and execution returns to the dispatcher often enough for
+  budget and cancellation checks.
 - **Memory mapping changes** (`mmap`, `munmap`, `mprotect` in
   `risky-syscall`, with both memory backends): native-code page caches and
   predecoded regions never outlive the mapping or permissions they were

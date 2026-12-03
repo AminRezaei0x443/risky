@@ -725,6 +725,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "risky-jit-validate"
+version = "0.9.1"
+dependencies = [
+ "risky-core",
+ "risky-elf",
+ "risky-jit",
+]
+
+[[package]]
 name = "risky-memory"
 version = "0.9.1"
 dependencies = [

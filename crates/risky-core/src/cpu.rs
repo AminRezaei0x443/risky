@@ -96,6 +96,11 @@ pub struct Cpu64 {
     /// match the code tail-calls the row's `entry`, otherwise it exits to the
     /// runtime, which dispatches the target and refills the row. Entries hold
     /// canonical block entry points.
+    ///
+    /// The entries are native addresses owned by the runtime that filled
+    /// them. Copying a `Cpu64` (snapshots, `reset`, `cpu_mut`) copies them
+    /// too, so a runtime clears both tables with
+    /// [`clear_ibc`](Self::clear_ibc) before running native code.
     #[cfg(feature = "jit")]
     pub ibc: [crate::cpu::IbcEntry; crate::cpu::IBC_SIZE],
     /// Second indirect-branch cache with the same layout as
@@ -194,6 +199,15 @@ pub struct Reservation {
 }
 
 impl Cpu64 {
+    /// Empty both indirect-branch caches ([`ibc`](Self::ibc) and
+    /// [`resident_ibc`](Self::resident_ibc)), so generated code finds no
+    /// entry until the runtime refills one.
+    #[cfg(feature = "jit")]
+    pub fn clear_ibc(&mut self) {
+        self.ibc = [IbcEntry::default(); IBC_SIZE];
+        self.resident_ibc = [IbcEntry::default(); IBC_SIZE];
+    }
+
     /// Create a hart with every register, `pc`, `instret`, and `fcsr` zero, no
     /// reservation, and no stored CSRs. With the `jit` feature, both
     /// indirect-branch caches start empty and the other JIT fields start at
