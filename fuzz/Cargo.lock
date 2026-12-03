@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "risky-capsule"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "ed25519-dalek",
  "postcard",
@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "risky-core"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "rustc_apfloat",
  "thiserror",
@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "risky-elf"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "risky-core",
  "risky-memory",
@@ -375,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "risky-jit"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "libc",
  "risky-core",
@@ -385,7 +385,7 @@ dependencies = [
 
 [[package]]
 name = "risky-memory"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "risky-core",
  "thiserror",
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "risky-runtime"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "postcard",
  "risky-core",
@@ -408,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "risky-syscall"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "getrandom 0.2.17",
  "risky-core",

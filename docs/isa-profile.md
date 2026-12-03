@@ -4,7 +4,7 @@ This document states which parts of the RISC-V ISA Risky implements and which
 execution choices it makes. Conformance tests and proofs should be checked
 against it.
 
-It describes Risky 0.9. Code is cited by function name rather than line
+It describes Risky 0.10. Code is cited by function name rather than line
 number. Claims marked "observed"
 were also confirmed by running probe programs on an x86-64 host on all three
 engines. Every departure from the RISC-V specification also appears in

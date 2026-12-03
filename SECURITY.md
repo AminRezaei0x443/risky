@@ -3,7 +3,7 @@
 Risky runs an untrusted RISC-V guest inside a trusted host process. This
 document describes what the runtime enforces, what it trusts without checking,
 how much of that is verified, what is known to be missing, and what comes next.
-Risky 0.9 is beta software. It has not been independently audited, and it is
+Risky 0.10 is beta software. It has not been independently audited, and it is
 not an end-to-end formally verified sandbox. A defect in Risky can expose the
 host process, so run hostile code inside an additional operating-system
 sandbox, such as a separate process with seccomp or a microVM.
@@ -49,6 +49,13 @@ of their permissions. Test-runner mode
 (`RunMode::TestRunner`) is the exception: it maps every segment readable,
 writable, and executable, because riscv-tests' bare-metal environment assumes
 it.
+
+`mmap`, `mprotect`, and `munmap` change these permissions at run time, and
+every engine observes the change, including code the JIT compiled before it.
+Once any pre-decoded code is no longer executable, the predecoded
+interpreter and the JIT fetch through memory, as the reference interpreter
+does, until it is executable again. Memory that `mmap` hands out again, or
+that `madvise(MADV_DONTNEED)` discards, reads as zero.
 
 Copy-on-write instances (`SparsePages`, `Runtime::instantiate_sparse_from`)
 share page buffers until one side writes. A write by one instance never
@@ -134,10 +141,16 @@ complete rewrite needs a separately trusted copy of the head hash.
 
 The baseline JIT runs guest code as host machine code in the host process.
 Its inline memory accesses apply the same bounds, alignment, and permission
-checks as the interpreter, and fall back to helper calls otherwise. Only
-trusted code should write JIT caches or AOT images: their hashes and ABI checks
-detect corruption, but they do not stop an attacker who can replace both the
-code and its metadata. The Cranelift tiers are experimental and x86-64 only.
+checks as the interpreter, and fall back to helper calls otherwise. Persisted
+native code records what it depends on and is recompiled when that differs:
+the on-disk JIT cache records the module hash, the ABI version, the data
+layout (`risky_jit::layout_fingerprint`), and the absolute helper addresses
+(`risky_jit::helper_fingerprint`), so in practice a cache file is reused
+only by the process that wrote it. AOT images and the Cranelift region cache
+record the layout as well. Only trusted code should write JIT caches or AOT
+images: these checks detect corruption and mismatches, but they do not stop
+an attacker who can replace both the code and its metadata. The Cranelift
+tiers are experimental and x86-64 only.
 
 ### Side channels
 
@@ -168,8 +181,13 @@ threat model includes them.
 
 Not yet verified:
 
-- The JIT's correctness beyond differential testing and fuzzing; there is no
-  proof that compiled blocks match the interpreter.
+- The parts of the JIT that translation validation does not cover: memory
+  fault paths, the AArch64 backend's machine code, and the direct emitters,
+  which compile the blocks the x86-64 IR backend does not. These are
+  checked by differential testing and fuzzing only.
+- The reference interpreter against Sail for F, D, CSRs, and `LR`/`SC`, and
+  multiplication and division beyond the bounded operands (see the table
+  below). riscv-arch-test and riscv-tests cover them by testing.
 - Guest memory confinement for `SparsePages` and for configurations with many
   mappings, beyond tests and the TLA+ model.
 - The Cranelift tiers, async execution, snapshots, and the image cache.
@@ -249,36 +267,42 @@ cargo kani -p risky-memory                      # also risky-elf, risky-runtime,
 bash scripts/sail-equiv.sh --check && bash scripts/sail-equiv.sh --kani -j 6   # interpreter against Sail
 bash scripts/jit-validate.sh                    # JIT IR path and x86-64 backend, block by block, with Z3
 cargo test -p risky-sail-equiv --release        # the same checks on random inputs
-cargo +nightly miri test -p risky-memory --lib  # also risky-core, risky-elf
+cargo +nightly miri test -p risky-memory --all-features --lib  # also risky-core, risky-elf
 bash scripts/build-riscv-tests.sh && cargo test -p risky-runtime --features linux,jit --test upstream_riscv_tests --test differential
 bash scripts/build-arch-tests.sh && RISKY_REQUIRE_ARCH_TEST=1 cargo test -p risky-runtime --features jit --test arch_test
 SAIL_RISCV=/path/to/sail_riscv_sim bash scripts/check-sail-integer.sh
 bash scripts/seed-fuzz.sh && cargo +nightly fuzz run <target> -- -max_total_time=60
+cargo test -p risky-runtime --features linux,cranelift   # experimental Cranelift tiers
 ```
 
-The CI workflow runs the conformance, arch-test, Sail, and differential
-checks, and the `Assurance` workflow runs TLC, Kani (including the Sail
-proofs), Miri, and a two-minute fuzz run per target.
+The CI workflow runs the conformance, arch-test, Sail, differential, and
+Linux comparison checks and the Cranelift tier tests. The `Assurance`
+workflow runs TLC, the TLA+ trace check, Kani (including the Sail proofs),
+JIT validation, Miri, and a two-minute fuzz run per target, and
+ClusterFuzzLite fuzzes every target nightly.
 
 ### Recorded results
 
-Recorded on 2026-11-30 on x86-64 Linux (AMD Ryzen 5 3600) with rustc 1.98.1.
-Rows marked † were last rerun on 2026-11-23 at `cf34db7`, and no later change
-touched what they check. They describe that revision and host only. The
-AArch64 JIT, riscv-tests, and riscv-arch-test were also run under qemu user
-mode on 2026-11-30; CI repeats them on native arm runners.
+Recorded on 2026-12-03 for the 0.10.0 release, on x86-64 Linux (AMD Ryzen 5
+3600) with rustc 1.98.1. They describe that revision and host only. CI
+repeats the conformance and differential checks on every change, on x86-64
+and on native AArch64 runners.
 
 | Check | Toolchain | Result |
 | --- | --- | --- |
-| Workspace tests with CI features (`--features risky-runtime/linux,risky-runtime/jit`) | rustc 1.98.1 | 513 passed, 0 failed, 1 ignored |
-| Kani harnesses † | Kani 0.68.0, CBMC 6.11.0 | 8 of 8 verified (`risky-memory` 1, `risky-elf` 1, `risky-runtime` 3, `risky-experiments` 3) |
-| JIT validation (`scripts/jit-validate.sh`) | Z3 4.12.6 | Every block equivalent: 40,000 random blocks, and all 96,086 lowered blocks of the committed guest ELFs; 317,340 x86-64 paths |
-| Interpreter against Sail (`scripts/sail-equiv.sh --kani`) | Kani 0.68.0, CBMC 6.11.0, Isla `e9b5d94`, Z3 4.12.6 | 278 of 278 verified, one to seven minutes each, under 7 GB of memory each; `generated.rs` regenerates identically from the pinned model |
-| Exhaustive page-permission test † | rustc 1.98.1 | Pass |
+| Workspace tests with CI features (`--features risky-runtime/linux,risky-runtime/jit`) | rustc 1.98.1 | 591 passed, 0 failed, 1 ignored |
+| Cranelift tier tests (`-p risky-runtime --features linux,cranelift`) | rustc 1.98.1 | 184 passed, 0 failed, 1 ignored |
+| Kani harnesses | Kani 0.68.0, CBMC 6.11.0 | 8 of 8 verified (`risky-memory` 1, `risky-elf` 1, `risky-runtime` 3, `risky-experiments` 3) |
+| Interpreter against Sail (`scripts/sail-equiv.sh --kani`) | Kani 0.68.0, CBMC 6.11.0, Isla `e9b5d94`, Z3 4.12.6 | 278 of 278 verified by CI on the released interpreter (8 shards, about an hour each); `generated.rs` regenerates identically from the pinned model. The random-input test (`cargo test -p risky-sail-equiv --release`) passes |
+| JIT validation (`scripts/jit-validate.sh`) | Z3 4.12.6 | Every block equivalent: 40,000 random blocks, and all 96,086 lowered blocks of the committed guest ELFs; 317,340 x86-64 paths in the 64,993 blocks the x86-64 IR backend compiles |
 | TLA+ models | TLA+ tools v1.8.0, OpenJDK 21 | All 12 configurations give their expected result |
-| Miri | nightly-2026-08-21 | `risky-memory` 22, `risky-core` 31, and `risky-elf` 8 unit tests pass; no undefined behavior reported |
-| riscv-tests | `riscv64-linux-gnu-gcc` | 109 of 109 on each engine, `ma_data` skipped |
-| Differential runner | rustc 1.98.1 | 8 of 8 suites agree |
-| riscv-arch-test 3.10.0 against Sail 0.16 | Sail RISC-V 0.16 | I 51/51, M 13/13, A 18/18, C 34/34, F 360/360, D 706/706, Zifencei 1/1 reference and 0/1 predecoded and JIT (the one listed deviation) |
-| Sail integer signature † | Sail RISC-V 0.16 | All engines match |
-| Fuzzing, from the seed corpora | cargo-fuzz 0.13.2, nightly-2026-08-21 | Runs on 2026-11-30: `decode` 30.5M and `engine_diff` 17.5K in 60 s; `arena_ops` 1.2M, `jit_cache` 6.9M, `risky_image` 0.36M, `sparse_ops` 0.1M, `syscall_args` 0.1M, and `hostdir_paths` 0.12M in 45 to 180 s. The three bugs `jit_cache`, `risky_image`, and `syscall_args` found are fixed (see [`fuzz/README.md`](fuzz/README.md#findings)); the runs after the fixes found nothing. Runs at `cf34db7` (†): `elf_parse` 2.7M, `module_from_elf` 1.6M, `elf_load` 35K, `capsule_decode` 1.2M |
+| TLA+ trace replay | rustc 1.98.1 | Traces match the model; every step replays with the model's outcome |
+| System calls against RV64 Linux 6.12 (`scripts/linux-diff.sh`) | QEMU 8.2.2 | 118 cases: 110 match Linux, 8 known deviations |
+| Exhaustive page-permission test | rustc 1.98.1 | Pass |
+| Miri (`--all-features --lib`) | nightly-2026-08-21 | `risky-memory` 27, `risky-core` 34, and `risky-elf` 10 unit tests pass (the exhaustive page-permission test is skipped under Miri and runs natively); no undefined behavior reported |
+| riscv-tests | `riscv64-linux-gnu-gcc` | 109 of 109 on each engine, `ma_data` skipped; also on the AArch64 JIT under qemu-user 8.2.2 |
+| Differential runner | rustc 1.98.1 | 8 of 8 suites agree, on x86-64 and on AArch64 under qemu-user |
+| riscv-arch-test 3.10.0 against Sail 0.16 | Sail RISC-V 0.16 | I 51/51, M 13/13, A 18/18, C 34/34, F 360/360, D 706/706, Zifencei 1/1 reference and 0/1 predecoded and JIT (the one listed deviation); the same on the AArch64 JIT under qemu-user |
+| Sail integer signature | Sail RISC-V 0.16 | All engines match |
+| AArch64 JIT unit tests (`risky-jit`, `risky-jit-validate`) | qemu-user 8.2.2 | All pass |
+| Fuzzing, 60 s per target from the local corpora | cargo-fuzz 0.13.2, nightly-2026-08-21 | No crashes. Executions: `decode` 30.2M, `jit_cache` 5.7M, `elf_parse` 2.6M, `capsule_decode` 2.3M, `arena_ops` 2.0M, `module_from_elf` 1.4M, `risky_image` 0.27M, `hostdir_paths` 58K, `elf_load` 37K, `syscall_args` 30K, `sparse_ops` 21K, `engine_diff` 17K. The three bugs found during 0.10 development are fixed (see [`fuzz/README.md`](fuzz/README.md#findings)) |
