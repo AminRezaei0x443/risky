@@ -12,6 +12,7 @@ members = [
     "crates/risky-gateway",
     "examples/mcp-plugin",
     "crates/risky-experiments",
+    "crates/risky-sail-equiv",
 ]
 default-members = ["crates/risky-runtime"]
 

@@ -79,6 +79,17 @@
   `getdents64` started over with `.` and `..` when called again after the
   end of a directory; it now returns 0 until the descriptor is rewound.
 
+### Verification
+
+- Kani proves that the reference interpreter matches the Sail RISC-V model
+  for 278 instruction forms covering RV64I, M, the AMOs, and the integer C
+  instructions. Proofs range over all immediates, register values,
+  instruction addresses, and memory contents; `MULH*`, division, and
+  remainder are proved for operands bounded to 8-bit and boundary values. The specifications are
+  generated from Isla's symbolic traces of the model; see
+  [tools/sail-equiv/README.md](tools/sail-equiv/README.md) for the scope and
+  assumptions. The new `risky-sail-equiv` crate is not published.
+
 ### Breaking API changes
 
 - `risky_core::Instr`: the 36 floating-point variants that round have a new
