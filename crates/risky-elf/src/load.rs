@@ -23,8 +23,9 @@ pub struct LoadOptions {
     /// `setup_linux_stack` is `true`.
     pub stack_top: u64,
     /// Size in bytes of the stack mapping. Used only when
-    /// `setup_linux_stack` is `true`. The loader does not check that the
-    /// initial stack contents fit in this size.
+    /// `setup_linux_stack` is `true`. The initial stack contents (argv,
+    /// envp, and auxv) must fit in it, or [`load_into`] returns
+    /// [`LoadError::StackTooSmall`].
     pub stack_size: u64,
     /// Argument strings, without NUL terminators; the loader appends one to
     /// each. Element 0 is conventionally the program name and is also used
@@ -41,6 +42,10 @@ pub struct LoadOptions {
     /// as riscv-tests' physical-memory environment, which assume all memory
     /// is readable, writable, and executable. `None` uses the segment flags.
     pub uniform_permissions: Option<Perm>,
+    /// The 16 bytes written to the initial stack for `AT_RANDOM`, which C
+    /// libraries use to seed stack canaries and pointer guards. Used only
+    /// when `setup_linux_stack` is `true`.
+    pub at_random: [u8; 16],
 }
 
 impl Default for LoadOptions {
@@ -54,6 +59,7 @@ impl Default for LoadOptions {
             envp: Vec::new(),
             hwcap: HWCAP_IMAC,
             uniform_permissions: None,
+            at_random: [0; 16],
         }
     }
 }
@@ -124,8 +130,8 @@ pub struct LoadedImage {
 /// # Linux initial stack
 ///
 /// With the `linux` feature, the loader writes, from `stack_top` rounded
-/// down to 16 bytes towards lower addresses: 16 `AT_RANDOM` bytes (all
-/// zero), the string `"riscv64"`, the environment strings, and the argument
+/// down to 16 bytes towards lower addresses: the 16
+/// [`at_random`](LoadOptions::at_random) bytes, the string `"riscv64"`, the environment strings, and the argument
 /// strings, each NUL-terminated. Below those, at a 16-byte-aligned
 /// `initial_sp`, it writes `argc`, the argv pointers and a null pointer,
 /// the envp pointers and a null pointer, and these auxiliary-vector pairs:
@@ -135,9 +141,8 @@ pub struct LoadedImage {
 /// `AT_RANDOM`, `AT_EXECFN` (argv\[0\], or the platform string if argv is
 /// empty), and `AT_NULL`. `AT_PHDR` is the `PT_PHDR` address if present,
 /// otherwise computed from the `PT_LOAD` segment whose file range contains
-/// `e_phoff`, otherwise 0. All writes use
-/// [`LoaderMemory::write_bytes_unchecked`] and are not limited to the stack
-/// mapping, so oversized argv or envp can write below it.
+/// `e_phoff`, otherwise 0. The loader computes the total size first and
+/// writes nothing to the stack if it does not fit in `stack_size`.
 ///
 /// # Errors
 ///
@@ -148,6 +153,8 @@ pub struct LoadedImage {
 /// - [`LoadError::SegmentOutOfFile`] if a `PT_LOAD` or `PT_TLS` file range
 ///   lies outside `elf_bytes`.
 /// - [`LoadError::Mem`] if the backend rejects a mapping or a write.
+/// - [`LoadError::StackTooSmall`] if the initial stack contents do not fit
+///   in `stack_size` (or below `stack_top`).
 /// - [`LoadError::LinuxDisabled`] if `setup_linux_stack` is set without the
 ///   `linux` feature.
 ///
@@ -400,6 +407,17 @@ pub enum LoadError {
     /// extends past the end of the input.
     #[error("segment offset/filesz outside file")]
     SegmentOutOfFile,
+    /// The Linux initial stack (strings, argv, envp, and auxv) needs
+    /// `needed` bytes but the stack mapping has only `available`. `needed`
+    /// is `u64::MAX` if the size overflows. Returned after the stack is
+    /// mapped and before anything is written to it.
+    #[error("initial stack needs {needed} bytes but the stack has {available}")]
+    StackTooSmall {
+        /// Bytes the initial stack contents need.
+        needed: u64,
+        /// Size of the stack mapping (at most `stack_top` rounded down to 16).
+        available: u64,
+    },
 }
 
 #[cfg(test)]

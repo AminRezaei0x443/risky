@@ -28,6 +28,8 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
     pub fn run_jit(&mut self) -> RunOutcome {
         let mut state = self.limit_state.clone();
         let pre = self.predecoded.clone();
+        let mut checked_generation = None;
+        let mut run_native = true;
         // the trace JIT (opt-in via RISKY_TRACE) records hot loops and
         // runs them as one Cranelift function. Engine state is a run-local so
         // this needs no struct/constructor changes.
@@ -58,25 +60,39 @@ impl<H: SyscallHandler> Runtime<H, ContigArena> {
                     .instruction_limit
                     .saturating_sub(state.retired)
             };
-            #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
-            let aot_stop = self.aot_image.as_ref().and_then(|image| {
-                // SAFETY: `run_jit` exclusively owns both mutable fields for
-                // the complete native call. The module validated and
-                // installed this image against the exact guest ELF.
-                unsafe { image.dispatch(pc, &raw mut self.cpu, &raw mut self.mem, native_fuel) }
-            });
-            #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
-            let stop_code = aot_stop
-                .or_else(|| {
-                    if tracejit.should_poll(&self.cpu) {
-                        tracejit.run_or_form(&mut self.cpu, &mut self.mem, &pre, pc, native_fuel)
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| self.dispatch_jit(&pre, pc));
-            #[cfg(not(all(feature = "cranelift", target_arch = "x86_64")))]
-            let stop_code = self.dispatch_jit(&pre, pc);
+            // Compiled code skips the fetch's permission check. If any
+            // pre-decoded code is no longer executable (the guest removed
+            // `PROT_EXEC`), step through memory like the reference
+            // interpreter until it is again.
+            let generation = self.mem.perm_generation();
+            if checked_generation != Some(generation) {
+                checked_generation = Some(generation);
+                run_native = pre.executable_in(&self.mem);
+            }
+            let stop_code = if run_native {
+                #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+                let aot_stop = self.aot_image.as_ref().and_then(|image| {
+                    // SAFETY: `run_jit` exclusively owns both mutable fields for
+                    // the complete native call. The module validated and
+                    // installed this image against the exact guest ELF.
+                    unsafe { image.dispatch(pc, &raw mut self.cpu, &raw mut self.mem, native_fuel) }
+                });
+                #[cfg(all(feature = "cranelift", target_arch = "x86_64"))]
+                let native = aot_stop
+                    .or_else(|| {
+                        if tracejit.should_poll(&self.cpu) {
+                            tracejit.run_or_form(&mut self.cpu, &mut self.mem, &pre, pc, native_fuel)
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| self.dispatch_jit(&pre, pc));
+                #[cfg(not(all(feature = "cranelift", target_arch = "x86_64")))]
+                let native = self.dispatch_jit(&pre, pc);
+                native
+            } else {
+                None
+            };
             let retired_now = self.cpu.instret.wrapping_sub(pre_instret);
             state.retired = state.retired.wrapping_add(retired_now);
 
@@ -209,6 +225,8 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
     pub fn run_jit(&mut self) -> RunOutcome {
         let mut state = self.limit_state.clone();
         let pre = self.predecoded.clone();
+        let mut checked_generation = None;
+        let mut run_native = true;
         loop {
             if let Some(name) = state.check(&self.cfg.limits) {
                 self.finalize_run_state(&state);
@@ -225,7 +243,13 @@ impl<H: SyscallHandler> Runtime<H, SparsePages> {
 
             let pc = self.cpu.pc;
             let pre_instret = self.cpu.instret;
-            let stop_code = self.dispatch_jit_sparse(&pre, pc);
+            // See the ContigArena `run_jit`.
+            let generation = self.mem.perm_generation();
+            if checked_generation != Some(generation) {
+                checked_generation = Some(generation);
+                run_native = pre.executable_in(&self.mem);
+            }
+            let stop_code = if run_native { self.dispatch_jit_sparse(&pre, pc) } else { None };
             let retired_now = self.cpu.instret.wrapping_sub(pre_instret);
             state.retired = state.retired.wrapping_add(retired_now);
 

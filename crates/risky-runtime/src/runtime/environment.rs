@@ -59,6 +59,7 @@ pub(super) fn load_memory<M: LoaderMemory>(
     module: &Module,
     cfg: &RuntimeConfig,
     mem: &mut M,
+    at_random: [u8; 16],
 ) -> Result<(LoadedImage, HeapLayout), RuntimeError> {
     let opts = LoadOptions {
         page_size: module.page_size,
@@ -71,6 +72,7 @@ pub(super) fn load_memory<M: LoaderMemory>(
         // riscv-tests' physical-memory environment assumes flat RWX memory
         // (tests copy code into data pages and store into text).
         uniform_permissions: matches!(cfg.mode, RunMode::TestRunner { .. }).then_some(Perm::RWX),
+        at_random,
     };
     let loaded = load_into(&module.bytes, mem, &opts)?;
 

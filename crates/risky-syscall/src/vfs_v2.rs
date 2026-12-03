@@ -4,9 +4,10 @@
 //!   routes them to child [`VirtualFs`] backends by the longest matching
 //!   path prefix, and gives the guest one fd namespace across them.
 //! - [`HostDirFs`] exposes one host directory to the guest. It is read-only
-//!   unless built with [`HostDirFs::writable`]. Every path is checked
-//!   against the directory before it is used; [`HostDirFs`] describes the
-//!   checks and the cases they do not cover.
+//!   unless built with [`HostDirFs::writable`]. On Linux the kernel confines
+//!   every lookup beneath the directory (`openat2` with `RESOLVE_BENEATH`);
+//!   elsewhere each path is checked before it is used. [`HostDirFs`]
+//!   describes both and the cases they do not cover.
 //! - [`FileRights`] records at open time whether a [`HostDirFs`] fd may be
 //!   read or written. `read` and `write` check only these flags.
 //!
@@ -152,9 +153,31 @@ struct HostOpen {
 /// any regular file, symbolic link, or empty directory under the root, but
 /// not the root itself.
 ///
+/// # Path resolution
+///
+/// The guest path is first normalized lexically: it must be UTF-8
+/// ([`VfsError::Invalid`] otherwise), `.` and empty components are dropped,
+/// each `..` removes the previous component, a `..` above the root returns
+/// [`VfsError::Denied`], and a leading `/` is ignored.
+///
+/// On Linux 5.6 and later the kernel then resolves the result relative to a
+/// descriptor for the root, with `openat2(2)` and `RESOLVE_BENEATH |
+/// RESOLVE_NO_MAGICLINKS` ([`kernel_confined`](Self::kernel_confined)
+/// reports this). No step of the lookup can leave the root, even while
+/// another process changes the tree, and every file is opened, stat'ed,
+/// listed, and unlinked through descriptors rather than host paths. A
+/// symbolic link is followed only if it is relative and stays inside the
+/// root; an absolute link, or one that climbs out, returns
+/// [`VfsError::Denied`], even if it is dangling or points back inside. The
+/// rules for creating files and opening links below are otherwise the same.
+///
+/// Elsewhere, or when the kernel refuses `openat2` (for example under a
+/// seccomp filter), the backend falls back to the path checks below.
+///
 /// # Path checks
 ///
-/// `openat`, `statat`, and `unlinkat` check the guest path as follows:
+/// Without kernel confinement, `openat`, `statat`, and `unlinkat` check the
+/// guest path as follows:
 ///
 /// 1. The path must be UTF-8, or [`VfsError::Invalid`] is returned.
 /// 2. `.` and empty components are dropped and each `..` removes the
@@ -180,23 +203,25 @@ struct HostOpen {
 ///
 /// # What the checks do not cover
 ///
-/// - **Race with other host processes.** The checks and the later open,
-///   stat, or unlink are separate system calls on host paths. If another
-///   process replaces a directory under the root with a symbolic link
-///   between them, the operation can follow the new link outside the root.
-///   Newly created files are not affected, because exclusive create does
-///   not follow a link at the final component. The guest cannot cause the
-///   race itself, because no syscall handled by [`crate::LinuxLike`] creates
-///   links or renames files. The kernel-enforced alternative, `openat2` with
-///   `RESOLVE_BENEATH`, is not used.
+/// - **Race with other host processes, without kernel confinement.** The
+///   path checks and the later open, stat, or unlink are separate system
+///   calls on host paths. If another process replaces a directory under the
+///   root with a symbolic link between them, the operation can follow the
+///   new link outside the root. Newly created files are not affected,
+///   because exclusive create does not follow a link at the final
+///   component. The guest cannot cause the race itself, because no syscall
+///   handled by [`crate::LinuxLike`] creates links or renames files. Kernel
+///   confinement closes this race.
 /// - **Hard links.** A hard link under the root to a file elsewhere is
 ///   indistinguishable from a regular file and is opened like one.
 /// - **Special files.** FIFOs, sockets, and device nodes under the root are
 ///   opened like regular files. Opening a FIFO blocks the guest's thread
 ///   until a writer opens it.
-/// - **Resource limits.** There is no limit on open fds; each one holds a
-///   host file descriptor until the guest closes it or the backend is
-///   dropped.
+/// - **Resource limits.** Each open fd holds a host file descriptor until
+///   the guest closes it or the backend is dropped. At most
+///   [`max_open_files`](Self::max_open_files) (default
+///   [`DEFAULT_MAX_OPEN_FILES`]) are open at once; another `openat` returns
+///   [`VfsError::TooManyFiles`]. File sizes and disk usage are not limited.
 ///
 /// # Other behavior
 ///
@@ -234,7 +259,17 @@ pub struct HostDirFs {
     writable: bool,
     open: HashMap<i32, HostOpen>,
     next_fd: i32,
+    /// Most fds open at once; see [`max_open_files`](Self::max_open_files).
+    max_open: usize,
+    /// The root, opened `O_PATH`, when the kernel supports `openat2` with
+    /// `RESOLVE_BENEATH`; every path is then resolved by the kernel relative
+    /// to it. `None` uses the path checks.
+    #[cfg(target_os = "linux")]
+    root_fd: Option<std::os::fd::OwnedFd>,
 }
+
+/// Default for [`HostDirFs::max_open_files`].
+pub const DEFAULT_MAX_OPEN_FILES: usize = 256;
 
 impl HostDirFs {
     /// Create a read-only backend rooted at `host_dir`.
@@ -252,7 +287,52 @@ impl HostDirFs {
         if !root.is_dir() {
             return Err(VfsError::Invalid);
         }
-        Ok(Self { root, writable: false, open: HashMap::new(), next_fd: 3 })
+        Ok(Self {
+            #[cfg(target_os = "linux")]
+            root_fd: confined::open_root(&root),
+            root,
+            writable: false,
+            open: HashMap::new(),
+            next_fd: 3,
+            max_open: DEFAULT_MAX_OPEN_FILES,
+        })
+    }
+
+    /// Set the most fds the guest may have open in this backend at once
+    /// (default [`DEFAULT_MAX_OPEN_FILES`]). Each one holds a host file
+    /// descriptor. `openat` beyond the limit returns
+    /// [`VfsError::TooManyFiles`] (`EMFILE`) before touching the path.
+    #[must_use]
+    pub fn max_open_files(mut self, n: usize) -> Self {
+        self.max_open = n;
+        self
+    }
+
+    /// Whether the kernel confines path resolution (`openat2` with
+    /// `RESOLVE_BENEATH`, Linux 5.6 and later). If `false`, the path checks
+    /// under "Path checks" apply instead.
+    #[must_use]
+    pub fn kernel_confined(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.root_fd.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Use the path checks even when the kernel could confine resolution.
+    /// Meant for testing the fallback; it gives weaker guarantees.
+    #[must_use]
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    pub fn without_kernel_confinement(mut self) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            self.root_fd = None;
+        }
+        self
     }
 
     /// Set whether the guest may create, write, truncate, and delete files
@@ -278,7 +358,8 @@ impl HostDirFs {
     ///   `for_create` is set, otherwise [`VfsError::NotFound`].
     ///
     /// The returned path is valid only at the time of the call; see "What
-    /// the checks do not cover".
+    /// the checks do not cover". This method always applies the path checks,
+    /// even when the backend itself is kernel-confined.
     ///
     /// # Errors
     ///
@@ -347,6 +428,9 @@ impl HostDirFs {
     }
 
     fn insert_open(&mut self, open: HostOpen) -> Result<i32, VfsError> {
+        if self.open.len() >= self.max_open {
+            return Err(VfsError::TooManyFiles);
+        }
         let fd = self.alloc_fd()?;
         self.open.insert(fd, open);
         Ok(fd)
@@ -402,6 +486,16 @@ impl VirtualFs for HostDirFs {
         let wants_write = rights.write || (flags & (O_CREAT | O_TRUNC)) != 0;
         if wants_write && !self.writable {
             return Err(VfsError::Denied);
+        }
+        if self.open.len() >= self.max_open {
+            return Err(VfsError::TooManyFiles);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(root) = &self.root_fd {
+            let rel = confined::relative(path)?;
+            let (file, is_dir) = confined::open(root, &rel, flags, rights, wants_write)?;
+            let real = self.root.join(&rel);
+            return self.insert_open(HostOpen { file, rights, is_dir, real, dents_done: false });
         }
         let (entry, md) = self.locate(path)?;
 
@@ -518,6 +612,10 @@ impl VirtualFs for HostDirFs {
 
     fn statat(&mut self, dirfd: i32, path: &[u8]) -> Result<VfsStat, VfsError> {
         check_path_arg(dirfd, path)?;
+        #[cfg(target_os = "linux")]
+        if let Some(root) = &self.root_fd {
+            return confined::statat(root, &confined::relative(path)?);
+        }
         let real = self.resolve(path, false)?;
         let md = std::fs::metadata(&real).map_err(map_io)?;
         let mode_bits = if md.is_dir() {
@@ -539,6 +637,10 @@ impl VirtualFs for HostDirFs {
         }
         f.dents_done = true;
         let f = self.open.get(&fd).unwrap();
+        #[cfg(target_os = "linux")]
+        if self.root_fd.is_some() {
+            return confined::readdir(&f.file);
+        }
         let mut out = Vec::new();
         for entry in std::fs::read_dir(&f.real).map_err(map_io)? {
             let entry = entry.map_err(map_io)?;
@@ -563,6 +665,10 @@ impl VirtualFs for HostDirFs {
         if !self.writable {
             return Err(VfsError::Denied);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(root) = &self.root_fd {
+            return confined::unlinkat(root, &confined::relative(path)?, flags);
+        }
         // The final component is not followed: a symbolic link is removed
         // itself, and its target is never touched.
         let (entry, md) = self.locate(path)?;
@@ -580,6 +686,200 @@ impl VirtualFs for HostDirFs {
                 return Err(VfsError::IsDir);
             }
             std::fs::remove_file(&entry).map_err(map_io)
+        }
+    }
+}
+
+/// Kernel-confined path resolution: every guest path is resolved by
+/// `openat2(2)` relative to the root's `O_PATH` descriptor with
+/// `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`, so no step of the lookup,
+/// including symbolic links met along the way, can leave the root, even if
+/// another process changes the tree concurrently.
+#[cfg(target_os = "linux")]
+mod confined {
+    use super::{DirEntry, FileRights, VfsError, VfsStat, DT_DIR, DT_LNK, DT_REG, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_TRUNC};
+    use crate::vfs::{AT_REMOVEDIR, mode};
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, ResolveFlags};
+    use rustix::io::Errno;
+    use std::fs::File;
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::path::{Path, PathBuf};
+
+    const RESOLVE: ResolveFlags = ResolveFlags::BENEATH.union(ResolveFlags::NO_MAGICLINKS);
+
+    /// The root opened `O_PATH`, if `openat2` with `RESOLVE_BENEATH` works
+    /// on this kernel (Linux 5.6 or later, and not blocked by a seccomp
+    /// filter).
+    pub(super) fn open_root(root: &Path) -> Option<OwnedFd> {
+        let fd = rustix::fs::open(root, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).ok()?;
+        rustix::fs::openat2(&fd, ".", OFlags::PATH | OFlags::CLOEXEC, Mode::empty(), RESOLVE).ok()?;
+        Some(fd)
+    }
+
+    /// The guest path as a root-relative path with no `.` or `..`.
+    pub(super) fn relative(path: &[u8]) -> Result<PathBuf, VfsError> {
+        let p = std::str::from_utf8(path).map_err(|_| VfsError::Invalid)?;
+        super::lexical_confine(p)
+    }
+
+    fn errno(e: Errno) -> VfsError {
+        match e {
+            // An escape from the root: `..` above it, an absolute symbolic
+            // link, or a link whose target is outside.
+            Errno::XDEV => VfsError::Denied,
+            Errno::NOENT => VfsError::NotFound,
+            Errno::ACCESS | Errno::PERM => VfsError::Denied,
+            Errno::EXIST => VfsError::Exists,
+            Errno::NOTDIR => VfsError::NotDir,
+            Errno::ISDIR => VfsError::IsDir,
+            Errno::NOTEMPTY => VfsError::NotEmpty,
+            Errno::BUSY => VfsError::Busy,
+            _ => VfsError::Invalid,
+        }
+    }
+
+    /// `openat2` beneath `root`. The kernel returns `EAGAIN` when a
+    /// concurrent rename or mount could have let `..` escape; retry a few
+    /// times, then give up.
+    fn open_at(root: &OwnedFd, rel: &Path, flags: OFlags, mode: Mode) -> Result<OwnedFd, VfsError> {
+        let path = if rel.as_os_str().is_empty() { Path::new(".") } else { rel };
+        for _ in 0..16 {
+            match rustix::fs::openat2(root, path, flags | OFlags::CLOEXEC, mode, RESOLVE) {
+                Err(Errno::AGAIN) => continue,
+                r => return r.map_err(errno),
+            }
+        }
+        Err(VfsError::Busy)
+    }
+
+    fn file_type(fd: impl AsFd) -> Result<FileType, VfsError> {
+        rustix::fs::fstat(fd).map(|st| FileType::from_raw_mode(st.st_mode)).map_err(errno)
+    }
+
+    fn access(read: bool, write: bool) -> OFlags {
+        match (read, write) {
+            (true, true) => OFlags::RDWR,
+            (false, true) => OFlags::WRONLY,
+            _ => OFlags::RDONLY,
+        }
+    }
+
+    /// Open `rel` with the guest's `flags`, following the same rules as the
+    /// path-checked backend: create only with exclusive semantics, never
+    /// create or truncate through a symbolic link, open directories only
+    /// for reading. Returns the file and whether it is a directory.
+    pub(super) fn open(
+        root: &OwnedFd,
+        rel: &Path,
+        flags: i32,
+        rights: FileRights,
+        wants_write: bool,
+    ) -> Result<(File, bool), VfsError> {
+        let create = flags & O_CREAT != 0;
+        // The entry itself, without following a final symbolic link.
+        let leaf = match open_at(root, rel, OFlags::PATH | OFlags::NOFOLLOW, Mode::empty()) {
+            Err(VfsError::NotFound) if create => {
+                if flags & O_DIRECTORY != 0 {
+                    return Err(VfsError::Invalid);
+                }
+                // O_CREAT | O_EXCL: the kernel never follows anything at the
+                // final component. Opened for writing as the path-checked
+                // backend does; the guest is still limited by `rights`.
+                let mut f = access(rights.read, true) | OFlags::CREATE | OFlags::EXCL;
+                if flags & O_APPEND != 0 {
+                    f |= OFlags::APPEND;
+                }
+                let fd = open_at(root, rel, f, Mode::from_raw_mode(0o666))?;
+                return Ok((File::from(fd), false));
+            }
+            r => r?,
+        };
+        if file_type(&leaf)? == FileType::Symlink {
+            if create {
+                return Err(VfsError::Denied);
+            }
+        } else if create && flags & O_EXCL != 0 {
+            return Err(VfsError::Exists);
+        }
+        // What it names, following links inside the root only.
+        let target = open_at(root, rel, OFlags::PATH, Mode::empty())?;
+        if file_type(&target)? == FileType::Directory {
+            if wants_write {
+                return Err(VfsError::IsDir);
+            }
+            let fd = open_at(root, rel, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?;
+            return Ok((File::from(fd), true));
+        }
+        if flags & O_DIRECTORY != 0 {
+            return Err(VfsError::NotDir);
+        }
+        let mut f = access(rights.read, rights.write);
+        if flags & O_TRUNC != 0 {
+            f |= OFlags::TRUNC;
+        }
+        if rights.write && flags & O_APPEND != 0 {
+            f |= OFlags::APPEND;
+        }
+        // A directory swapped in since the check is refused by the kernel
+        // for write access and listed nowhere, so the type can only change
+        // from what was checked to another non-directory.
+        let fd = open_at(root, rel, f, Mode::empty())?;
+        Ok((File::from(fd), false))
+    }
+
+    pub(super) fn statat(root: &OwnedFd, rel: &Path) -> Result<VfsStat, VfsError> {
+        let fd = open_at(root, rel, OFlags::PATH, Mode::empty())?;
+        let st = rustix::fs::fstat(&fd).map_err(errno)?;
+        let dir = FileType::from_raw_mode(st.st_mode) == FileType::Directory;
+        Ok(VfsStat {
+            mode: if dir { mode::S_IFDIR | 0o755 } else { mode::S_IFREG | 0o644 },
+            size: st.st_size as u64,
+            ino: st.st_ino,
+        })
+    }
+
+    /// Entries of an open directory, read through its descriptor.
+    pub(super) fn readdir(dir: &File) -> Result<Vec<DirEntry>, VfsError> {
+        let mut d = rustix::fs::Dir::read_from(dir).map_err(errno)?;
+        let mut out = Vec::new();
+        while let Some(entry) = d.read() {
+            let entry = entry.map_err(errno)?;
+            let name = entry.file_name().to_bytes();
+            if name == b"." || name == b".." {
+                continue;
+            }
+            let ft = match entry.file_type() {
+                FileType::Unknown => rustix::fs::statat(dir, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW)
+                    .map(|st| FileType::from_raw_mode(st.st_mode))
+                    .map_err(errno)?,
+                t => t,
+            };
+            let d_type = match ft {
+                FileType::Directory => DT_DIR,
+                FileType::Symlink => DT_LNK,
+                _ => DT_REG,
+            };
+            out.push(DirEntry { name: String::from_utf8_lossy(name).into_owned(), d_type });
+        }
+        Ok(out)
+    }
+
+    /// Remove the final component of `rel` from its parent, which the kernel
+    /// resolves beneath the root. The component itself is never followed.
+    pub(super) fn unlinkat(root: &OwnedFd, rel: &Path, flags: i32) -> Result<(), VfsError> {
+        let remove_dir = flags & AT_REMOVEDIR != 0;
+        let (Some(parent), Some(leaf)) = (rel.parent(), rel.file_name()) else {
+            // The root itself.
+            return Err(if remove_dir { VfsError::Busy } else { VfsError::IsDir });
+        };
+        let dir = open_at(root, parent, OFlags::PATH | OFlags::DIRECTORY, Mode::empty())?;
+        let st = rustix::fs::statat(&dir, leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
+        let is_dir = FileType::from_raw_mode(st.st_mode) == FileType::Directory;
+        match (remove_dir, is_dir) {
+            (true, false) => Err(VfsError::NotDir),
+            (false, true) => Err(VfsError::IsDir),
+            (true, true) => rustix::fs::unlinkat(&dir, leaf, AtFlags::REMOVEDIR).map_err(errno),
+            (false, false) => rustix::fs::unlinkat(&dir, leaf, AtFlags::empty()).map_err(errno),
         }
     }
 }
@@ -834,8 +1134,23 @@ impl VirtualFs for MountTable {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::vfs::{O_RDONLY, SEEK_SET};
+    /// Every test runs twice: with the kernel confining resolution (where
+    /// `openat2` is available) and with the path checks.
+    macro_rules! suite {
+        ($name:ident, $fallback:expr) => {
+            mod $name {
+                use super::super::*;
+                use crate::vfs::{O_RDONLY, SEEK_SET};
+
+                fn host(p: impl AsRef<Path>) -> HostDirFs {
+                    let fs = HostDirFs::new(p).unwrap();
+                    if $fallback { fs.without_kernel_confinement() } else { fs }
+                }
+
+                /// Whether this copy of the suite runs kernel-confined.
+                fn kernel() -> bool {
+                    host(std::env::temp_dir()).kernel_confined()
+                }
 
     // Build a unique temp dir tree under the system temp dir. No external
     // dep — uses pid + a per-call counter for uniqueness.
@@ -844,7 +1159,7 @@ mod tests {
         static N: AtomicU64 = AtomicU64::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
         let mut d = std::env::temp_dir();
-        d.push(format!("risky-vfs-{}-{}-{}", std::process::id(), tag, n));
+        d.push(format!("risky-vfs-{}-{}-{}-{}", std::process::id(), module_path!().replace("::", "-"), tag, n));
         std::fs::create_dir_all(&d).unwrap();
         d
     }
@@ -862,7 +1177,7 @@ mod tests {
     fn hostdir_reads_a_confined_file() {
         let root = scratch("read");
         writefile(&root, "a.txt", "hello vfs");
-        let mut fs = HostDirFs::new(&root).unwrap();
+        let mut fs = host(&root);
         let fd = fs.openat(AT_FDCWD, b"/a.txt", O_RDONLY, 0).unwrap();
         let mut buf = [0u8; 32];
         let n = fs.read(fd, &mut buf).unwrap();
@@ -884,7 +1199,7 @@ mod tests {
         ));
         std::fs::write(&outside, "TOP SECRET").unwrap();
 
-        let mut fs = HostDirFs::new(&root).unwrap();
+        let mut fs = host(&root);
 
         // 1. dot-dot climb out of the mount.
         assert!(matches!(
@@ -930,14 +1245,14 @@ mod tests {
         let root = scratch("rights");
         writefile(&root, "a.txt", "data");
         // read-only mount: any write-intent open is denied.
-        let mut ro = HostDirFs::new(&root).unwrap();
+        let mut ro = host(&root);
         assert!(matches!(
             ro.openat(AT_FDCWD, b"/a.txt", O_WRONLY, 0),
             Err(VfsError::Denied)
         ), "write open on a read-only mount must be denied");
 
         // writable mount: RDWR opens, but a read-only fd still can't write.
-        let mut rw = HostDirFs::new(&root).unwrap().writable(true);
+        let mut rw = host(&root).writable(true);
         let rofd = rw.openat(AT_FDCWD, b"/a.txt", O_RDONLY, 0).unwrap();
         assert!(matches!(rw.write(rofd, b"x"), Err(VfsError::Denied)),
             "write on an O_RDONLY fd must be denied by the rights mask");
@@ -949,7 +1264,7 @@ mod tests {
     #[test]
     fn hostdir_create_and_unlink_when_writable() {
         let root = scratch("create");
-        let mut fs = HostDirFs::new(&root).unwrap().writable(true);
+        let mut fs = host(&root).writable(true);
         let fd = fs.openat(AT_FDCWD, b"/new.txt", O_WRONLY | O_CREAT, 0o644).unwrap();
         fs.write(fd, b"created").unwrap();
         fs.close(fd).unwrap();
@@ -970,7 +1285,7 @@ mod tests {
         writefile(&root, "one.txt", "1");
         writefile(&root, "two.txt", "2");
         std::fs::create_dir_all(root.join("sub")).unwrap();
-        let mut fs = HostDirFs::new(&root).unwrap();
+        let mut fs = host(&root);
         let fd = fs.openat(AT_FDCWD, b"/", O_RDONLY, 0).unwrap();
         let mut names: Vec<String> = fs.readdir(fd).unwrap().into_iter().map(|e| e.name).collect();
         names.sort();
@@ -985,8 +1300,8 @@ mod tests {
         writefile(&root_a, "x", "from-a");
         writefile(&root_b, "y", "from-b");
         let mut mt = MountTable::new()
-            .mount("/data", HostDirFs::new(&root_a).unwrap())
-            .mount("/data/inner", HostDirFs::new(&root_b).unwrap());
+            .mount("/data", host(&root_a))
+            .mount("/data/inner", host(&root_b));
 
         // /data/x -> mount A
         let fda = mt.openat(AT_FDCWD, b"/data/x", O_RDONLY, 0).unwrap();
@@ -1016,17 +1331,51 @@ mod tests {
     }
 
     #[test]
+    fn open_files_are_bounded() {
+        let root = scratch("limit");
+        writefile(&root, "a.txt", "a");
+        let mut fs = host(&root).writable(true).max_open_files(2);
+        let a = fs.openat(AT_FDCWD, b"/a.txt", O_RDONLY, 0).unwrap();
+        let _b = fs.openat(AT_FDCWD, b"/", O_RDONLY, 0).unwrap();
+        assert!(matches!(fs.openat(AT_FDCWD, b"/a.txt", O_RDONLY, 0), Err(VfsError::TooManyFiles)));
+        // The limit is checked before the path is used: nothing is created.
+        assert!(matches!(fs.openat(AT_FDCWD, b"/new.txt", O_WRONLY | O_CREAT, 0o644), Err(VfsError::TooManyFiles)));
+        assert!(!root.join("new.txt").exists());
+        fs.close(a).unwrap();
+        fs.openat(AT_FDCWD, b"/a.txt", O_RDONLY, 0).unwrap();
+        assert_eq!(HostDirFs::new(&root).unwrap().max_open, DEFAULT_MAX_OPEN_FILES);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn relative_links_that_climb_out_are_denied() {
+        let (base, root, outside) = root_and_outside("climb");
+        std::fs::write(outside.join("secret"), "x").unwrap();
+        std::fs::create_dir(root.join("d")).unwrap();
+        std::os::unix::fs::symlink("../../outside/secret", root.join("d/up")).unwrap();
+        std::os::unix::fs::symlink("../../outside", root.join("d/updir")).unwrap();
+        let mut fs = host(&root);
+        assert!(matches!(fs.openat(AT_FDCWD, b"/d/up", O_RDONLY, 0), Err(VfsError::Denied)));
+        assert!(matches!(fs.openat(AT_FDCWD, b"/d/updir/secret", O_RDONLY, 0), Err(VfsError::Denied)));
+        assert!(matches!(fs.statat(AT_FDCWD, b"/d/up"), Err(VfsError::Denied)));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
     fn create_through_dangling_symlink_is_denied() {
         let (base, root, outside) = root_and_outside("dangling");
         let target = outside.join("created.txt");
         std::os::unix::fs::symlink(&target, root.join("link")).unwrap();
-        let mut fs = HostDirFs::new(&root).unwrap().writable(true);
+        let mut fs = host(&root).writable(true);
         for flags in [O_WRONLY | O_CREAT, O_RDWR | O_CREAT | O_TRUNC, O_WRONLY | O_CREAT | O_EXCL] {
             assert!(matches!(fs.openat(AT_FDCWD, b"/link", flags, 0o644), Err(VfsError::Denied)));
         }
         assert!(!target.exists(), "create followed a dangling symlink out of the root");
-        // Without O_CREAT, a dangling link is simply not found.
-        assert!(matches!(fs.openat(AT_FDCWD, b"/link", O_RDONLY, 0), Err(VfsError::NotFound)));
+        // Without O_CREAT, the path checks find nothing at a dangling link;
+        // the kernel refuses the absolute link outright.
+        let want = if kernel() { VfsError::Denied } else { VfsError::NotFound };
+        let got = fs.openat(AT_FDCWD, b"/link", O_RDONLY, 0).unwrap_err();
+        assert_eq!(std::mem::discriminant(&got), std::mem::discriminant(&want), "{got:?}");
         std::fs::remove_dir_all(&base).ok();
     }
 
@@ -1035,14 +1384,24 @@ mod tests {
         let (base, root, _) = root_and_outside("inner-link");
         writefile(&root, "real.txt", "keep");
         std::os::unix::fs::symlink(root.join("real.txt"), root.join("alias")).unwrap();
-        let mut fs = HostDirFs::new(&root).unwrap().writable(true);
+        let mut fs = host(&root).writable(true);
         assert!(matches!(
             fs.openat(AT_FDCWD, b"/alias", O_WRONLY | O_CREAT | O_TRUNC, 0o644),
             Err(VfsError::Denied)
         ));
         assert_eq!(std::fs::read_to_string(root.join("real.txt")).unwrap(), "keep");
-        // Plain opens may still follow a link whose target is inside the root.
-        let fd = fs.openat(AT_FDCWD, b"/alias", O_RDONLY, 0).unwrap();
+        // Plain opens may still follow a link whose target is inside the
+        // root. The kernel follows only relative links: an absolute one is
+        // refused even when it points inside.
+        if kernel() {
+            assert!(matches!(fs.openat(AT_FDCWD, b"/alias", O_RDONLY, 0), Err(VfsError::Denied)));
+        } else {
+            let fd = fs.openat(AT_FDCWD, b"/alias", O_RDONLY, 0).unwrap();
+            let mut buf = [0u8; 8];
+            assert_eq!(fs.read(fd, &mut buf).unwrap(), 4);
+        }
+        std::os::unix::fs::symlink("real.txt", root.join("relative")).unwrap();
+        let fd = fs.openat(AT_FDCWD, b"/relative", O_RDONLY, 0).unwrap();
         let mut buf = [0u8; 8];
         assert_eq!(fs.read(fd, &mut buf).unwrap(), 4);
         std::fs::remove_dir_all(&base).ok();
@@ -1052,7 +1411,7 @@ mod tests {
     fn create_under_a_parent_symlinked_outside_is_denied() {
         let (base, root, outside) = root_and_outside("parent-link");
         std::os::unix::fs::symlink(&outside, root.join("out")).unwrap();
-        let mut fs = HostDirFs::new(&root).unwrap().writable(true);
+        let mut fs = host(&root).writable(true);
         assert!(matches!(
             fs.openat(AT_FDCWD, b"/out/new.txt", O_WRONLY | O_CREAT, 0o644),
             Err(VfsError::Denied)
@@ -1065,7 +1424,7 @@ mod tests {
     fn create_excl_reports_existing_files() {
         let (base, root, _) = root_and_outside("excl");
         writefile(&root, "a.txt", "x");
-        let mut fs = HostDirFs::new(&root).unwrap().writable(true);
+        let mut fs = host(&root).writable(true);
         assert!(matches!(
             fs.openat(AT_FDCWD, b"/a.txt", O_WRONLY | O_CREAT | O_EXCL, 0o644),
             Err(VfsError::Exists)
@@ -1082,7 +1441,7 @@ mod tests {
         writefile(&outside, "secret.txt", "keep");
         std::os::unix::fs::symlink(root.join("target.txt"), root.join("in-link")).unwrap();
         std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("out-link")).unwrap();
-        let mut fs = HostDirFs::new(&root).unwrap().writable(true);
+        let mut fs = host(&root).writable(true);
         fs.unlinkat(AT_FDCWD, b"/in-link", 0).unwrap();
         fs.unlinkat(AT_FDCWD, b"/out-link", 0).unwrap();
         assert!(root.join("in-link").symlink_metadata().is_err());
@@ -1097,7 +1456,7 @@ mod tests {
         let (base, root, outside) = root_and_outside("unlink-parent");
         writefile(&outside, "secret.txt", "keep");
         std::os::unix::fs::symlink(&outside, root.join("out")).unwrap();
-        let mut fs = HostDirFs::new(&root).unwrap().writable(true);
+        let mut fs = host(&root).writable(true);
         assert!(matches!(fs.unlinkat(AT_FDCWD, b"/out/secret.txt", 0), Err(VfsError::Denied)));
         assert!(outside.join("secret.txt").exists());
         std::fs::remove_dir_all(&base).ok();
@@ -1112,7 +1471,7 @@ mod tests {
         std::fs::create_dir_all(root.join("empty")).unwrap();
         std::fs::create_dir_all(root.join("empty2")).unwrap();
         std::os::unix::fs::symlink(root.join("empty2"), root.join("dirlink")).unwrap();
-        let mut fs = HostDirFs::new(&root).unwrap().writable(true);
+        let mut fs = host(&root).writable(true);
 
         assert!(matches!(fs.unlinkat(AT_FDCWD, b"/", 0), Err(VfsError::IsDir)));
         assert!(matches!(fs.unlinkat(AT_FDCWD, b"/", AT_REMOVEDIR), Err(VfsError::Busy)));
@@ -1138,7 +1497,7 @@ mod tests {
     fn relative_paths_need_at_fdcwd_and_empty_paths_are_not_found() {
         let (base, root, _) = root_and_outside("relative");
         writefile(&root, "a.txt", "x");
-        let mut fs = HostDirFs::new(&root).unwrap();
+        let mut fs = host(&root);
         assert!(fs.openat(AT_FDCWD, b"a.txt", O_RDONLY, 0).is_ok());
         assert!(fs.openat(7, b"/a.txt", O_RDONLY, 0).is_ok());
         assert!(matches!(fs.openat(7, b"a.txt", O_RDONLY, 0), Err(VfsError::Unsupported)));
@@ -1151,7 +1510,7 @@ mod tests {
     fn directory_rewind_lists_entries_again() {
         let (base, root, _) = root_and_outside("rewind");
         writefile(&root, "a", "");
-        let mut fs = HostDirFs::new(&root).unwrap();
+        let mut fs = host(&root);
         let fd = fs.openat(AT_FDCWD, b"/", O_RDONLY, 0).unwrap();
         assert_eq!(fs.readdir(fd).unwrap().len(), 1);
         assert!(fs.readdir(fd).unwrap().is_empty());
@@ -1233,7 +1592,7 @@ mod tests {
         let a = scratch("mt-norm-a");
         writefile(&a, "x/ok.txt", "ok");
         writefile(&a, "secret.txt", "secret");
-        let mut mt = MountTable::new().mount("/data", HostDirFs::new(&a).unwrap());
+        let mut mt = MountTable::new().mount("/data", host(&a));
         // `/data/x/../secret.txt` is `/data/secret.txt`, and is resolved as such.
         let fd = mt.openat(AT_FDCWD, b"/data/x/../secret.txt", O_RDONLY, 0).unwrap();
         let mut buf = [0u8; 16];
@@ -1261,5 +1620,28 @@ mod tests {
         assert_eq!(lexical_confine("/a/../b").unwrap(), PathBuf::from("b"));
         assert!(matches!(lexical_confine("/../x"), Err(VfsError::Denied)));
         assert!(matches!(lexical_confine("a/../../x"), Err(VfsError::Denied)));
+    }
+            }
+        };
+    }
+
+    suite!(kernel, false);
+    suite!(paths, true);
+
+    /// Set `RISKY_REQUIRE_OPENAT2=1` (as CI does) on hosts known to support
+    /// `openat2`, so a regression to the path checks fails the run. Without
+    /// it, for example under qemu user mode, which does not forward
+    /// `openat2`, the test only reports which mode is in use.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_kernel_confines_resolution_on_this_host() {
+        let dir = std::env::temp_dir();
+        let confined = super::HostDirFs::new(&dir).unwrap().kernel_confined();
+        if std::env::var_os("RISKY_REQUIRE_OPENAT2").is_some_and(|v| v == "1") {
+            assert!(confined, "openat2 unavailable");
+        } else {
+            eprintln!("HostDirFs kernel confinement: {confined}");
+        }
+        assert!(!super::HostDirFs::new(&dir).unwrap().without_kernel_confinement().kernel_confined());
     }
 }

@@ -23,12 +23,47 @@
   are ignored and their blocks recompiled; they would otherwise round every
   operation to nearest even.
 
+### Hardening
+
+- `mmap` applies its `prot`, and memory it hands out again reads as zero.
+  `munmap` makes the unmapped range inaccessible, `mprotect` changes
+  permissions anywhere in guest memory, and `madvise(MADV_DONTNEED)` zeroes.
+  Code the JIT compiled before such a change observes it, for data accesses
+  and for execution: once any pre-decoded code is no longer executable, the
+  fast interpreter and the JIT fetch through memory, as the reference
+  interpreter does, until it is executable again. A `munmap` whose
+  permission change the memory rejects returns `ENOMEM` and changes
+  nothing.
+- Persisted native code is tied to the data layout it was compiled
+  against. `risky_jit::layout_fingerprint` hashes the sizes and field
+  offsets generated code uses. The on-disk JIT cache (format 4, ABI 4), AOT
+  images (ABI v3, checked on load and on `install`, however the artifact was
+  restored), and the experimental Cranelift region cache (key v3) record it
+  and reject or miss code compiled against another layout. This release
+  moves `ContigArena`'s native-access fields, so caches and images from
+  earlier versions are recompiled instead of reading the wrong fields.
+- `getrandom` and `AT_RANDOM` take their bytes from `LinuxLike::entropy`:
+  `Zeros` (the default, reproducible), `OsEntropy`, or `Seeded`.
+- The loader checks that argv, envp, and auxv fit in the stack and returns
+  `LoadError::StackTooSmall` instead of writing below it.
+- `HostDirFs` resolves every path with `openat2(RESOLVE_BENEATH)` on Linux
+  5.6 and later, closing the check-then-use race with other host processes.
+  In that mode absolute symbolic links are refused. It also limits open files
+  per mount (`max_open_files`, default 256).
+
 ### Breaking API changes
 
 - `risky_core::Instr`: the 36 floating-point variants that round have a new
   `rm` field, and `Instr::rounding_mode` returns it.
 - `risky_jit::helpers`: `FOP_RM_SHIFT` and `fop_rm` carry the rounding mode in
   the `op_id` of `jit_fp_step`.
+- `SyscallHandler::host_alloc` and `host_free` take the guest memory, and
+  `SyscallHandler::at_random` is new.
+- `GuestMemory` has four new provided methods: `protect_range`,
+  `zero_range`, `perm_generation`, and `is_executable`. `Predecoded` has
+  `executable_in`.
+- `LoadOptions::at_random` is new, and `LoadError::StackTooSmall` is a new
+  variant.
 
 ### Fixed
 
@@ -36,7 +71,7 @@
   code that jumps to unmapped or unrelated addresses. Cached blocks call
   helpers through absolute addresses, which differ between processes under
   address-space layout randomization, but a file written by one process was
-  loaded by any other. The cache format (3) now records a fingerprint of
+  loaded by any other. The cache header now records a fingerprint of
   the helper addresses, `risky_jit::helper_fingerprint`, and a file whose
   fingerprint differs is recompiled. In practice a cache is now reused only
   within the process that wrote it; recording relocations so files can be

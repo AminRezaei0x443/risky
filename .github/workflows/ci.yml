@@ -7,6 +7,9 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # The Linux runners all have openat2 (5.6+), so HostDirFs must be
+  # kernel-confined there; the check is Linux-only.
+  RISKY_REQUIRE_OPENAT2: 1
 
 jobs:
   minimal:

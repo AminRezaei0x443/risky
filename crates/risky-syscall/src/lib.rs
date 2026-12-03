@@ -15,12 +15,14 @@
 //!   files become visible only through a backend such as
 //!   [`vfs_v2::HostDirFs`] that the embedder installs.
 //!
-//! Time, randomness, and process identity are fixed values: clocks read
-//! zero, `getrandom` returns zero bytes, and the guest runs as pid 1 with
-//! uid and gid 1000. `brk` and `mmap` only hand out addresses inside regions
-//! set with [`LinuxLike::configure`]; they never map, unmap, zero, or
-//! re-protect guest memory, so the embedder must map those regions
-//! read-write in advance.
+//! Time and process identity are fixed values: clocks read zero, and the
+//! guest runs as pid 1 with uid and gid 1000. Randomness for `getrandom`
+//! and `AT_RANDOM` comes from an [`entropy::Entropy`] source, which by
+//! default returns zero bytes so runs are reproducible. `brk` and `mmap` only hand out addresses inside regions
+//! set with [`LinuxLike::configure`], which the embedder must map read-write
+//! in advance. `mmap`, `munmap`, and `mprotect` change permissions inside
+//! those mappings with [`GuestMemory::protect_range`], and memory that
+//! `mmap` hands out again is zeroed first.
 //!
 //! # Example
 //!
@@ -53,10 +55,11 @@
 
 #![warn(missing_docs)]
 
-use risky_core::GuestMemory;
+use risky_core::{GuestMemory, Perm};
 use std::io::{self, Write};
 
 pub mod nr;
+pub mod entropy;
 pub mod vfs;
 pub mod vfs_v2;
 
@@ -88,24 +91,43 @@ pub use risky_core::host::{
 ///   break to `addr` if `brk_base <= addr <= brk_max` and otherwise leaves
 ///   it unchanged; either way it returns the current break.
 /// - `mmap` (222): returns `-ENOSYS` for file mappings (`fd != -1` without
-///   `MAP_ANONYMOUS`), `-EINVAL` for `MAP_FIXED` with a nonzero address or a
-///   zero length, and `-ENOMEM` if the length cannot be rounded up to 4 KiB
+///   `MAP_ANONYMOUS`), `-EINVAL` for `MAP_FIXED` with a nonzero address, a
+///   zero length, or `prot` bits other than `PROT_READ`, `PROT_WRITE`, and
+///   `PROT_EXEC`, and `-ENOMEM` if the length cannot be rounded up to 4 KiB
 ///   in 64 bits or the rounded length would move
 ///   [`mmap_top`](Self::mmap_top) below [`mmap_floor`](Self::mmap_floor) or
-///   below 0.
-///   Otherwise it lowers `mmap_top` by the rounded length and returns the new
-///   value. The address hint, `prot`, and `offset` are ignored. The returned
-///   memory is not zeroed: a range released by `munmap` and handed out
-///   again keeps its previous contents.
-/// - `munmap` (215): returns `-EINVAL` if `len` cannot be rounded up to
-///   4 KiB in 64 bits, and 0 otherwise. If `addr == mmap_top`, raises
-///   `mmap_top` by `len` rounded up to 4 KiB, but not above the `mmap_top`
-///   last set by [`configure`](Self::configure), so ranges are reclaimed
-///   only in LIFO order. Other calls have no effect.
-/// - `mprotect` (226), `madvise` (233): return 0 and change nothing.
-///   `mprotect` does not change guest page permissions.
+///   below 0. Otherwise it lowers `mmap_top` by the rounded length and
+///   returns the new value. The range reads as zero: any part that an
+///   earlier `mmap` handed out is zeroed with [`GuestMemory::zero_range`]
+///   (the rest has not been handed out and is still as the embedder mapped
+///   it). The range gets the permissions `prot` asks for, with
+///   `PROT_WRITE` implying `PROT_READ` as on RISC-V Linux. The address hint
+///   and `offset` are ignored. If zeroing or setting permissions fails,
+///   `mmap` returns `-ENOMEM` and `mmap_top` is unchanged.
+/// - `munmap` (215): returns `-EINVAL` if `addr` is not 4 KiB aligned or
+///   `len` cannot be rounded up to 4 KiB in 64 bits, and 0 otherwise. The
+///   part of the range that `mmap` has handed out becomes inaccessible
+///   ([`Perm::NONE`](risky_core::Perm::NONE)). If `addr == mmap_top`, it also
+///   raises `mmap_top` by `len` rounded up to 4 KiB, but not above the
+///   `mmap_top` last set by [`configure`](Self::configure), so address space
+///   is reclaimed only in LIFO order. Ranges outside the handed-out part of
+///   the mmap region are left as they are.
+/// - `mprotect` (226): returns `-EINVAL` if `addr` is not 4 KiB aligned or
+///   `prot` has bits other than `PROT_READ`, `PROT_WRITE`, and `PROT_EXEC`,
+///   and `-ENOMEM` if the rounded length overflows or
+///   [`GuestMemory::protect_range`] fails, for example because part of the
+///   range is unmapped. Otherwise it gives every page of the range the
+///   permissions `prot` asks for, anywhere in guest memory, and returns 0.
+///   `PROT_WRITE` implies `PROT_READ`.
+/// - `madvise` (233): with `MADV_DONTNEED` (4), zeroes the 4 KiB-rounded
+///   range with [`GuestMemory::zero_range`], as Linux does for private
+///   anonymous memory, returning `-EINVAL` for an unaligned `addr` and
+///   `-ENOMEM` if the range is not mapped. Other advice returns 0 and does
+///   nothing.
 ///
-/// None of these calls map, unmap, or zero guest memory.
+/// A [`GuestMemory`] that does not override
+/// [`protect_range`](GuestMemory::protect_range) ignores the permission
+/// changes; `risky-memory`'s backends implement them.
 ///
 /// # Files and stdio
 ///
@@ -174,9 +196,10 @@ pub use risky_core::host::{
 ///   returns 0, even if the write faults.
 /// - `gettimeofday` (169): writes a zero `timeval` if `tv` is nonzero,
 ///   ignores `tz`, and returns 0, even if the write faults.
-/// - `getrandom` (278): writes `min(len, 32 MiB - 1)` zero bytes and returns
-///   that count, or the number written before a fault (`-EFAULT` if none).
-///   The output is not random.
+/// - `getrandom` (278): writes `min(len, 32 MiB - 1)` bytes from
+///   [`entropy`](Self::entropy) and returns that count, or the number
+///   written before a fault (`-EFAULT` if none). `flags` is ignored. With
+///   the default [`Zeros`](entropy::Zeros) source the bytes are all zero.
 /// - `uname` (160): fills the 390-byte `struct utsname` with `"Linux"`,
 ///   `"risky"`, `"6.6.0-risky"`, `"#1"`, `"riscv64"`, and `"(none)"`.
 /// - `getpid` (172), `gettid` (178): return 1. `getuid`, `geteuid`,
@@ -226,9 +249,18 @@ pub struct LinuxLike {
     /// [`vfs::Empty`], has no files.
     pub vfs: Box<dyn VirtualFs + Send>,
 
+    /// Source of the bytes `getrandom` returns and of the 16 `AT_RANDOM`
+    /// bytes ([`SyscallHandler::at_random`]). The default,
+    /// [`entropy::Zeros`], returns zeros.
+    pub entropy: Box<dyn entropy::Entropy>,
+
     /// `mmap_top` as last set by `configure`; `munmap` never raises
     /// `mmap_top` above it. 0 if `configure` was never called.
     mmap_ceiling: u64,
+    /// Lowest address `mmap` has handed out since `configure`. Memory in
+    /// `[mmap_low_water, mmap_ceiling)` may hold old contents and is zeroed
+    /// when handed out again.
+    mmap_low_water: u64,
     /// Per-fd `getdents64` state: entries read from the VFS but not yet
     /// returned to the guest.
     dir_cursors: std::collections::HashMap<i32, DirCursor>,
@@ -250,6 +282,7 @@ impl std::fmt::Debug for LinuxLike {
             .field("passthrough_io", &self.passthrough_io)
             .field("unknown_counts", &self.unknown_counts)
             .field("vfs", &"<dyn VirtualFs>")
+            .field("entropy", &"<dyn Entropy>")
             .field("open_dir_cursors", &self.dir_cursors.len())
             .finish_non_exhaustive()
     }
@@ -263,7 +296,8 @@ impl Default for LinuxLike {
 
 impl LinuxLike {
     /// Create a handler with a zero brk and mmap layout, empty capture
-    /// buffers, `passthrough_io = true`, and the [`vfs::Empty`] backend.
+    /// buffers, `passthrough_io = true`, the [`vfs::Empty`] backend, and the
+    /// [`entropy::Zeros`] random source.
     ///
     /// Call [`configure`](Self::configure) before running a guest; the
     /// runtime does this through [`SyscallHandler::configure_layout`].
@@ -279,7 +313,9 @@ impl LinuxLike {
             passthrough_io: true,
             unknown_counts: std::collections::BTreeMap::new(),
             vfs: Box::new(vfs::Empty),
+            entropy: Box::new(entropy::Zeros),
             mmap_ceiling: 0,
+            mmap_low_water: 0,
             dir_cursors: std::collections::HashMap::new(),
         }
     }
@@ -293,7 +329,15 @@ impl LinuxLike {
         self
     }
 
-    /// Copy every public field except [`vfs`](Self::vfs).
+    /// Replace the random source used by `getrandom` and `AT_RANDOM`.
+    #[must_use]
+    pub fn with_entropy(mut self, entropy: impl entropy::Entropy + 'static) -> Self {
+        self.entropy = Box::new(entropy);
+        self
+    }
+
+    /// Copy every public field except [`vfs`](Self::vfs) and
+    /// [`entropy`](Self::entropy).
     ///
     /// Open files, file offsets, pending `getdents64` entries, and other
     /// backend state are not captured.
@@ -312,8 +356,8 @@ impl LinuxLike {
         }
     }
 
-    /// Overwrite every public field except [`vfs`](Self::vfs) with the values
-    /// in `s`. Files opened after the snapshot stay open in the backend, and
+    /// Overwrite every public field except [`vfs`](Self::vfs) and
+    /// [`entropy`](Self::entropy) with the values in `s`. Files opened after the snapshot stay open in the backend, and
     /// pending `getdents64` entries are kept.
     pub fn restore_from(&mut self, s: &LinuxLikeSnapshot) {
         self.brk_base = s.brk_base;
@@ -360,8 +404,9 @@ impl LinuxLike {
     /// `brk` will accept addresses in `[brk_base, brk_max]`, and `mmap` will
     /// allocate downwards from `mmap_top` to `mmap_floor`. The values are not
     /// validated and no memory is mapped: the embedder must map both regions
-    /// read-write in guest memory, because `brk` and `mmap` only return
-    /// addresses. The runtime calls this through
+    /// read-write in guest memory. `brk` only returns addresses; `mmap`,
+    /// `munmap`, and `mprotect` change permissions within the mapping and
+    /// zero reused memory, as described above. The runtime calls this through
     /// [`SyscallHandler::configure_layout`] after loading the ELF image.
     pub fn configure(&mut self, brk_base: u64, brk_max: u64, mmap_floor: u64, mmap_top: u64) {
         self.brk_base = brk_base;
@@ -370,6 +415,7 @@ impl LinuxLike {
         self.mmap_floor = mmap_floor;
         self.mmap_top = mmap_top;
         self.mmap_ceiling = mmap_top;
+        self.mmap_low_water = mmap_top;
     }
 }
 
@@ -424,6 +470,7 @@ impl SyscallHandler for LinuxLike {
             nr::BRK => self.sys_brk(args[0]),
 
             nr::MMAP => self.sys_mmap(
+                mem,
                 args[0],
                 args[1],
                 args[2] as i64,
@@ -431,9 +478,9 @@ impl SyscallHandler for LinuxLike {
                 args[4] as i64,
                 args[5] as i64,
             ),
-            nr::MUNMAP => self.sys_munmap(args[0], args[1]),
-            nr::MPROTECT => 0, // compatibility stub; does not change mapped permissions
-            nr::MADVISE => 0,
+            nr::MUNMAP => self.sys_munmap(mem, args[0], args[1]),
+            nr::MPROTECT => sys_mprotect(mem, args[0], args[1], args[2]),
+            nr::MADVISE => sys_madvise(mem, args[0], args[1], args[2]),
 
             nr::CLOCK_GETTIME => self.sys_clock_gettime(mem, args[0], args[1]),
             nr::GETTIMEOFDAY => self.sys_gettimeofday(mem, args[0]),
@@ -482,11 +529,12 @@ impl SyscallHandler for LinuxLike {
     /// guest `mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE |
     /// MAP_ANONYMOUS, -1, 0)` would, and return the start address.
     ///
-    /// The memory is neither mapped nor zeroed by this call. Returns
-    /// [`AllocError::OutOfMemory`] if the region is exhausted or `len` is 0.
-    fn host_alloc(&mut self, len: u64) -> Result<u64, AllocError> {
+    /// The range reads as zero and is readable and writable, as for the
+    /// guest call. Returns [`AllocError::OutOfMemory`] if the region is
+    /// exhausted, `len` is 0, or the memory cannot be prepared.
+    fn host_alloc(&mut self, mem: &mut dyn GuestMemory, len: u64) -> Result<u64, AllocError> {
         // PROT_READ | PROT_WRITE = 3; MAP_PRIVATE | MAP_ANONYMOUS = 0x22.
-        let r = self.sys_mmap(0, len, 3, 0x22, -1, 0);
+        let r = self.sys_mmap(mem, 0, len, 3, 0x22, -1, 0);
         if r < 0 {
             Err(AllocError::OutOfMemory)
         } else {
@@ -497,13 +545,21 @@ impl SyscallHandler for LinuxLike {
     /// Release a [`host_alloc`](Self::host_alloc) range, as a guest
     /// `munmap(addr, len)` would. The address range is reclaimed only if
     /// `addr` is the most recent unreleased allocation; otherwise it stays
-    /// unusable until [`configure`](Self::configure) is called again.
-    fn host_free(&mut self, addr: u64, len: u64) {
-        self.sys_munmap(addr, len);
+    /// unusable until [`configure`](Self::configure) is called again. The
+    /// range becomes inaccessible either way.
+    fn host_free(&mut self, mem: &mut dyn GuestMemory, addr: u64, len: u64) {
+        self.sys_munmap(mem, addr, len);
     }
 
     fn configure_layout(&mut self, brk_base: u64, brk_max: u64, mmap_floor: u64, mmap_top: u64) {
         self.configure(brk_base, brk_max, mmap_floor, mmap_top);
+    }
+
+    /// 16 bytes from [`entropy`](Self::entropy).
+    fn at_random(&mut self) -> [u8; 16] {
+        let mut b = [0u8; 16];
+        self.entropy.fill(&mut b);
+        b
     }
 }
 
@@ -788,11 +844,13 @@ impl LinuxLike {
         self.brk_current as i64
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sys_mmap(
         &mut self,
+        mem: &mut dyn GuestMemory,
         addr: u64,
         length: u64,
-        _prot: i64,
+        prot: i64,
         flags: i64,
         fd: i64,
         _offset: i64,
@@ -808,6 +866,9 @@ impl LinuxLike {
             // specific address; the arena doesn't track that).
             return -EINVAL;
         }
+        let Some(perm) = prot_perm(prot as u64) else {
+            return -EINVAL;
+        };
         // `length` comes from the guest: a length that cannot be rounded up
         // to a page, or that does not fit below `mmap_top`, is ENOMEM.
         let Some(aligned_len) = length.checked_next_multiple_of(PAGE) else {
@@ -822,18 +883,42 @@ impl LinuxLike {
         if new_top < self.mmap_floor {
             return -ENOMEM;
         }
+        let old_top = self.mmap_top;
+        // Memory at or above the low-water mark was handed out before and
+        // may hold old contents (and be inaccessible after `munmap`).
+        let reused_from = new_top.max(self.mmap_low_water);
+        let reused = old_top > reused_from;
+        if reused && mem.zero_range(reused_from, old_top - reused_from).is_err() {
+            return -ENOMEM;
+        }
+        if (reused || perm != Perm::RW) && mem.protect_range(new_top, aligned_len, perm).is_err() {
+            return -ENOMEM;
+        }
+        self.mmap_low_water = self.mmap_low_water.min(new_top);
         self.mmap_top = new_top;
         self.mmap_top as i64
     }
 
-    fn sys_munmap(&mut self, addr: u64, len: u64) -> i64 {
+    fn sys_munmap(&mut self, mem: &mut dyn GuestMemory, addr: u64, len: u64) -> i64 {
+        if !addr.is_multiple_of(PAGE) {
+            return -EINVAL;
+        }
+        let Some(aligned_len) = len.checked_next_multiple_of(PAGE) else {
+            return -EINVAL;
+        };
+        // Revoke access to the handed-out part, `[mmap_top, mmap_ceiling)`.
+        let lo = addr.max(self.mmap_top);
+        let hi = addr.saturating_add(aligned_len).min(self.mmap_ceiling);
+        // A memory that rejects the change (the arena's region limit) fails
+        // the call before any allocator state changes, as Linux fails
+        // `munmap` with ENOMEM when the mapping count would be exceeded.
+        if lo < hi && mem.protect_range(lo, hi - lo, Perm::NONE).is_err() {
+            return -ENOMEM;
+        }
         // LIFO reclaim: if the freed region is the most recent allocation
         // (`addr == mmap_top`), bump mmap_top back up. Out-of-order frees
         // leak address space — the typed_call wrapper releases args in
         // reverse order to make this work for nested staging.
-        let Some(aligned_len) = len.checked_next_multiple_of(PAGE) else {
-            return -EINVAL;
-        };
         if aligned_len > 0 && addr == self.mmap_top {
             let raised = self.mmap_top.saturating_add(aligned_len);
             // Never raise the top above the configured ceiling, so a guest
@@ -862,14 +947,22 @@ impl LinuxLike {
     }
 
     fn sys_getrandom(&mut self, mem: &mut dyn GuestMemory, buf: u64, len: u64, _flags: u64) -> i64 {
-        // Deterministic: zero-fill. Real RNG comes with the Random component.
-        for i in 0..len.min(GETRANDOM_MAX) {
-            let ok = buf.checked_add(i).is_some_and(|a| mem.write_u8(a, 0).is_ok());
-            if !ok {
-                return if i == 0 { -EFAULT } else { i as i64 };
+        let total = len.min(GETRANDOM_MAX);
+        let mut chunk = [0u8; 4096];
+        let mut done = 0u64;
+        while done < total {
+            let n = (total - done).min(chunk.len() as u64) as usize;
+            self.entropy.fill(&mut chunk[..n]);
+            for (i, &byte) in chunk[..n].iter().enumerate() {
+                let at = done + i as u64;
+                let ok = buf.checked_add(at).is_some_and(|a| mem.write_u8(a, byte).is_ok());
+                if !ok {
+                    return if at == 0 { -EFAULT } else { at as i64 };
+                }
             }
+            done += n as u64;
         }
-        len.min(GETRANDOM_MAX) as i64
+        total as i64
     }
 
     fn sys_uname(&mut self, mem: &mut dyn GuestMemory, buf: u64) -> i64 {
@@ -996,6 +1089,53 @@ struct DirCursor {
 }
 
 /// Read `len` guest bytes at `addr`. The caller bounds `len`.
+/// Guest permissions for an `mmap`/`mprotect` `prot`, or `None` if it has
+/// bits other than `PROT_READ` (1), `PROT_WRITE` (2), and `PROT_EXEC` (4).
+/// RISC-V has no write-only pages, so `PROT_WRITE` implies `PROT_READ`.
+fn prot_perm(prot: u64) -> Option<Perm> {
+    if prot & !7 != 0 {
+        return None;
+    }
+    let mut bits = prot as u8;
+    if bits & 2 != 0 {
+        bits |= 1;
+    }
+    Some(Perm(bits))
+}
+
+fn sys_mprotect(mem: &mut dyn GuestMemory, addr: u64, len: u64, prot: u64) -> i64 {
+    if !addr.is_multiple_of(PAGE) {
+        return -EINVAL;
+    }
+    let Some(perm) = prot_perm(prot) else {
+        return -EINVAL;
+    };
+    let Some(aligned_len) = len.checked_next_multiple_of(PAGE) else {
+        return -ENOMEM;
+    };
+    match mem.protect_range(addr, aligned_len, perm) {
+        Ok(()) => 0,
+        Err(_) => -ENOMEM,
+    }
+}
+
+fn sys_madvise(mem: &mut dyn GuestMemory, addr: u64, len: u64, advice: u64) -> i64 {
+    const MADV_DONTNEED: u64 = 4;
+    if advice != MADV_DONTNEED {
+        return 0;
+    }
+    if !addr.is_multiple_of(PAGE) {
+        return -EINVAL;
+    }
+    let Some(aligned_len) = len.checked_next_multiple_of(PAGE) else {
+        return -EINVAL;
+    };
+    match mem.zero_range(addr, aligned_len) {
+        Ok(()) => 0,
+        Err(_) => -ENOMEM,
+    }
+}
+
 fn read_bytes(mem: &mut dyn GuestMemory, addr: u64, len: usize) -> Result<Vec<u8>, ()> {
     let mut out = Vec::with_capacity(len);
     for i in 0..len as u64 {

@@ -27,7 +27,7 @@ pub mod arena;
 #[cfg(feature = "sparse")]
 pub mod sparse;
 
-pub use arena::{ArenaSnapshot, ContigArena};
+pub use arena::{ArenaSnapshot, ContigArena, MAX_REGIONS};
 pub use risky_core::{GuestMemory, MemFault, Perm};
 #[cfg(feature = "sparse")]
 pub use sparse::SparsePages;

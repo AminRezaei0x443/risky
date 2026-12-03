@@ -190,6 +190,63 @@ pub trait GuestMemory {
         }
         Ok(())
     }
+
+    /// Give every byte of `[addr, addr + len)` the permissions `perm`, as
+    /// `mprotect` does. Syscall handlers call this to apply `mmap`,
+    /// `munmap`, and `mprotect` requests while the guest runs.
+    ///
+    /// Every byte of the range must already be mapped; contents are not
+    /// changed. `len == 0` does nothing.
+    ///
+    /// The default implementation changes nothing and returns `Ok(())`, so
+    /// a memory that does not override it ignores permission changes.
+    /// `ContigArena` and `SparsePages` in `risky-memory` override it.
+    fn protect_range(&mut self, addr: u64, len: u64, perm: Perm) -> Result<(), MemFault> {
+        let _ = (addr, len, perm);
+        Ok(())
+    }
+
+    /// A number that changes whenever mappings or permissions change.
+    ///
+    /// Engines that run pre-decoded or compiled code do not check each
+    /// fetch against page permissions. They use this to notice a change and
+    /// then check with [`is_executable`](Self::is_executable) that the code
+    /// is still executable. The default is a constant 0, for memories whose
+    /// permissions never change.
+    fn perm_generation(&self) -> u64 {
+        0
+    }
+
+    /// Whether every instruction fetch inside `[addr, addr + len)`
+    /// succeeds, following this memory's own fetch rules (for example, a
+    /// memory that serves a fetch only from a single region must answer
+    /// `false` for a range spanning two). The default is `true`, for memories
+    /// that do not track permissions (see
+    /// [`protect_range`](Self::protect_range)).
+    fn is_executable(&self, addr: u64, len: u64) -> bool {
+        let _ = (addr, len);
+        true
+    }
+
+    /// Set every byte of `[addr, addr + len)` to zero whatever its
+    /// permissions, as the kernel does for a fresh anonymous mapping.
+    /// `len == 0` does nothing.
+    ///
+    /// The default implementation writes zeros with
+    /// [`write_bytes`](Self::write_bytes), so it requires [`Perm::W`] and
+    /// stops at the first fault. Implementations may override it with a
+    /// faster path that ignores permissions but still requires the range to
+    /// be mapped.
+    fn zero_range(&mut self, addr: u64, len: u64) -> Result<(), MemFault> {
+        const CHUNK: [u8; 256] = [0; 256];
+        let mut done = 0u64;
+        while done < len {
+            let n = (len - done).min(CHUNK.len() as u64);
+            self.write_bytes(addr.wrapping_add(done), &CHUNK[..n as usize])?;
+            done += n;
+        }
+        Ok(())
+    }
 }
 
 /// Mapping and initialization operations needed to load an executable into
