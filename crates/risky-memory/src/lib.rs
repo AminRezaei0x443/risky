@@ -24,6 +24,7 @@
 #![warn(missing_docs)]
 
 pub mod arena;
+mod regions;
 #[cfg(feature = "sparse")]
 pub mod sparse;
 

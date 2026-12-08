@@ -33,9 +33,9 @@ homepage = "https://github.com/AminRezaei0x443/risky"
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unreachable_pub = "warn"
-# `cargo kani` builds with `--cfg kani`; register it so the normal
-# build doesn't warn about the `#[cfg(kani)]` proof modules.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+# `cargo kani` builds with `--cfg kani`, and `cargo verus` with the
+# `verus_*` cfgs; register them so the normal build doesn't warn.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(verus_only)', 'cfg(verus_keep_ghost)', 'cfg(verus_keep_ghost_body)'] }
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
@@ -87,6 +87,9 @@ risky-syscall = { version = "0.10.0", path = "crates/risky-syscall" }
 risky-runtime = { version = "0.10.0", path = "crates/risky-runtime" }
 risky-jit = { version = "0.10.0", path = "crates/risky-jit" }
 thiserror = "2"
+# Verus specifications and proofs (`crates/risky-memory/src/regions.rs`).
+# Pinned to the Verus release in `tools/verus/README.md`; erased in a normal build.
+vstd = "=0.0.0-2026-12-06-0432"
 sha2 = { version = "0.10", features = ["asm"] }
 criterion = { version = "0.7", default-features = false, features = ["html_reports"] }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }

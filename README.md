@@ -248,7 +248,9 @@ The default build includes both interpreters and a deny-all host interface. Opti
 **Assurance**
 
 - [x] riscv-tests and riscv-arch-test against the Sail model on every engine
-- [x] Fuzzing, Kani proofs, TLA+ models, and Miri in CI
+- [x] Fuzzing, Kani and Verus proofs, TLA+ models, and Miri in CI
+- [x] Verify the guest memory map against its code with Verus
+- [ ] Extend Verus proofs to copy-on-write memory, the decoder, and the interpreter
 - [x] Prove the reference interpreter matches Sail, instruction by instruction, for the integer instructions
 - [ ] Extend those proofs to F, D, CSRs, and LR/SC
 - [x] Contracts for every system call, checked against real Linux
