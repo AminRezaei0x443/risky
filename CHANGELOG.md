@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Verification
+
+- `ContigArena`'s memory map is verified with Verus. The region table and
+  every decision made with it (access checks, `map`, `protect`,
+  `protect_range`, coverage for `zero_range`, `is_executable`, snapshot
+  validation, and the native-engine load and store spans) moved into a new
+  module whose specifications are proved against the code: the table stays
+  well formed for every value, an access succeeds exactly when one mapped
+  region contains it with the required permission, `protect_range` gives
+  exactly the bytes of its range the new permission, every table change
+  changes `perm_generation`, and every byte of the native spans has the
+  permission its span promises. This replaces the Kani harness, which
+  covered one region in a 16-byte window. See
+  [tools/verus/README.md](tools/verus/README.md).
+- `risky-memory` depends on `vstd`, Verus's library. Its specifications and
+  proofs are erased in a normal build; the executable code is unchanged in
+  behavior and performance (interpreter benchmarks within 3% of 0.10.0).
+- The Assurance workflow runs the Verus proofs (`scripts/verus.sh`).
+
 ## 0.10.0 (2026-12-03)
 
 Assurance release. Floating point follows every RISC-V rounding mode with

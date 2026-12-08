@@ -188,8 +188,9 @@ Not yet verified:
 - The reference interpreter against Sail for F, D, CSRs, and `LR`/`SC`, and
   multiplication and division beyond the bounded operands (see the table
   below). riscv-arch-test and riscv-tests cover them by testing.
-- Guest memory confinement for `SparsePages` and for configurations with many
-  mappings, beyond tests and the TLA+ model.
+- Guest memory confinement for `SparsePages`, beyond tests and the TLA+
+  model. (`ContigArena`'s memory map is verified with Verus; see the table
+  below.)
 - The Cranelift tiers, async execution, snapshots, and the image cache.
 
 ## Verification status
@@ -201,7 +202,7 @@ states what it covers.
 
 | Claim | Method | Bounds and assumptions |
 | --- | --- | --- |
-| A `ContigArena` access succeeds exactly when it lies in one mapped region with the needed permission, and returns the right offset | Kani (`checked_access_respects_mapping`) | One mapping in a 16-byte arena at a symbolic base; all widths and permissions |
+| `ContigArena`'s memory map: the region table stays inside the window, sorted, and disjoint; a guest access succeeds exactly when one mapped region contains it with the needed permission, at an offset inside the allocation; `map` and `protect_range` (`mprotect`, `munmap`) give exactly the bytes of their range the new permission and change nothing on error; every table change changes `perm_generation`; every byte of the native-engine load and store spans is mapped with the permission its span promises | Verus, `crates/risky-memory/src/regions.rs` (40 functions) | All addresses, lengths, permissions, window sizes, and any number of regions. Trusts Verus, Z3, `vstd`'s specification of `Vec`, and the unverified wrapper in `arena.rs` that indexes the bytes and computes the native pointers from the verified results. See [`tools/verus/README.md`](tools/verus/README.md) |
 | ELF segment-end rounding matches exact arithmetic or reports overflow | Kani (`aligned_end_matches_wide_arithmetic`) | All `u64` inputs and power-of-two alignments |
 | Per-page permission merging gives each page exactly the union of the segments covering it | Exhaustive test (`page_permissions_match_the_per_address_union`) | Every list of 1 to 3 ranges with endpoints 0..=4 and every permission set |
 | Capability range and file-operation coverage are sound | Kani, 3 harnesses in `risky-runtime` | All inputs |
@@ -256,6 +257,10 @@ Assurance work proceeds one boundary at a time:
 5. **Hardening.** Bound memory and file use per guest beyond file
    descriptors (disk usage, staged buffers), and give `HostDirFs` a
    confinement primitive on hosts without `openat2`.
+6. **Implementation proofs.** `ContigArena`'s memory map is verified with
+   Verus against the code itself (see
+   [`tools/verus/README.md`](tools/verus/README.md)). Next: `SparsePages`,
+   and that the decoder and interpreter cannot panic on any guest input.
 
 ## Running the checks
 
@@ -263,7 +268,8 @@ Assurance work proceeds one boundary at a time:
 bash scripts/check-tla.sh                       # TLA+ models
 bash scripts/tla-traces.sh --check && cargo test -p risky-runtime --features linux --test tla_traces
 bash scripts/linux-diff.sh                      # system calls against RV64 Linux under QEMU
-cargo kani -p risky-memory                      # also risky-elf, risky-runtime, risky-experiments
+bash scripts/verus.sh                           # Verus proofs (ContigArena memory map)
+cargo kani -p risky-elf                         # also risky-runtime, risky-experiments
 bash scripts/sail-equiv.sh --check && bash scripts/sail-equiv.sh --kani -j 6   # interpreter against Sail
 bash scripts/jit-validate.sh                    # JIT IR path and x86-64 backend, block by block, with Z3
 cargo test -p risky-sail-equiv --release        # the same checks on random inputs
@@ -277,8 +283,8 @@ cargo test -p risky-runtime --features linux,cranelift   # experimental Cranelif
 
 The CI workflow runs the conformance, arch-test, Sail, differential, and
 Linux comparison checks and the Cranelift tier tests. The `Assurance`
-workflow runs TLC, the TLA+ trace check, Kani (including the Sail proofs),
-JIT validation, Miri, and a two-minute fuzz run per target, and
+workflow runs TLC, the TLA+ trace check, Verus, Kani (including the Sail
+proofs), JIT validation, Miri, and a two-minute fuzz run per target, and
 ClusterFuzzLite fuzzes every target nightly.
 
 ### Recorded results

@@ -38,9 +38,24 @@ jobs:
           cargo kani setup
       - name: Verify harnesses
         run: |
-          for crate in risky-memory risky-elf risky-runtime risky-experiments; do
+          for crate in risky-elf risky-runtime risky-experiments; do
             cargo kani -p "$crate"
           done
+
+  verus:
+    name: Verus proofs
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Cache the pinned Verus release
+        uses: actions/cache@v4
+        with:
+          path: .local/toolchains/verus-*
+          key: verus-${{ hashFiles('scripts/verus.sh') }}
+      - name: Verify
+        run: bash scripts/verus.sh
 
   sail-specs:
     name: Sail specifications up to date
