@@ -41,3 +41,6 @@ tools/tla/*_TTrace_*
 # Static C-library fixtures contain musl or glibc; build them instead of
 # committing them (elfs/musl_hello/build.sh, elfs/guests/build.sh).
 elfs/guests/glibc_hello
+
+# Lean build output and dependencies (tools/lean)
+tools/lean/.lake/
