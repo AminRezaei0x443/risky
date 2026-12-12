@@ -38,9 +38,27 @@ jobs:
           cargo kani setup
       - name: Verify harnesses
         run: |
-          for crate in risky-memory risky-elf risky-runtime risky-experiments; do
+          for crate in risky-elf risky-runtime risky-experiments; do
             cargo kani -p "$crate"
           done
+
+  lean:
+    name: Lean proofs (memory map)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Cache the pinned Aeneas release and the Lean dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            .local/toolchains/aeneas-*
+            ~/.elan
+            tools/lean/.lake
+          key: lean-${{ hashFiles('scripts/lean-extract.sh', 'tools/lean/lake-manifest.json', 'tools/lean/lean-toolchain') }}
+      - name: Check the translation and the proofs
+        run: bash scripts/lean-check.sh
 
   sail-specs:
     name: Sail specifications up to date

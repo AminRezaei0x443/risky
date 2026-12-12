@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Verification
+
+- `ContigArena`'s memory map is proved correct in Lean 4. The region table
+  and every decision made with it (access checks, `map`, `protect`,
+  `protect_range`, coverage for `zero_range`, `is_executable`, snapshot
+  validation, and the native-engine load and store spans) moved into
+  `crates/risky-memory/src/regions.rs`, which Aeneas translates to Lean. The
+  proofs show that every table stays well formed, an access succeeds exactly
+  when one mapped region contains it with the required permission,
+  `protect_range` gives exactly the bytes of its range the new permission,
+  every table change changes `perm_generation`, every byte of the native
+  spans has the permission its span promises, and none of these functions
+  panics or overflows. This replaces the Kani harness, which covered one
+  region in a 16-byte window. See [tools/lean/README.md](tools/lean/README.md).
+- The Assurance workflow checks that the committed Lean translation matches
+  the Rust code and that the proofs build (`scripts/lean-check.sh`).
+
 ## 0.10.0 (2026-12-03)
 
 Assurance release. Floating point follows every RISC-V rounding mode with

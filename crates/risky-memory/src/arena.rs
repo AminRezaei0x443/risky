@@ -13,16 +13,9 @@
 //! arithmetic that overflows `u64`, and by the mapping and host-side methods
 //! for ranges outside the window.
 
+use crate::regions::{AccessError, MapError, ProtectError, Region, RegionTable};
 use core::cell::Cell;
 use risky_core::{GuestMemory, LoaderMemory, MemFault, Perm};
-
-/// One contiguous region with a single permission set.
-#[derive(Clone, Copy, Debug)]
-struct Region {
-    start: u64,
-    end: u64, // exclusive
-    perm: Perm,
-}
 
 /// Copy of a [`ContigArena`]'s bytes and region table.
 ///
@@ -48,25 +41,8 @@ pub struct ArenaSnapshot {
 }
 
 impl ArenaSnapshot {
-    fn valid_layout(&self) -> bool {
-        let Some(arena_end) = self.base.checked_add(self.bytes.len() as u64) else {
-            return false;
-        };
-        let mut previous_start = self.base;
-        let mut previous_end = self.base;
-        for &(start, end, _) in &self.regions {
-            if start < previous_start || end < start || end > arena_end {
-                return false;
-            }
-            if start < end {
-                if start < previous_end {
-                    return false;
-                }
-                previous_end = end;
-            }
-            previous_start = start;
-        }
-        true
+    fn region_vec(&self) -> Vec<Region> {
+        self.regions.iter().map(|&(start, end, perm)| Region { start, end, perm: perm.0 }).collect()
     }
 }
 
@@ -110,6 +86,16 @@ impl ArenaSnapshot {
 /// engine that trusts modified values can access host memory outside the
 /// arena, so treat them as read-only.
 ///
+/// # Verification
+///
+/// The region table and every check made against it are verified in Lean
+/// (module `regions`, translated by Aeneas): the table stays well formed, an access
+/// succeeds exactly when one mapped region contains it with the required
+/// permission, `protect_range` gives exactly the bytes of its range the new
+/// permission, every change to the table changes
+/// [`perm_generation`](GuestMemory::perm_generation), and every byte of the
+/// native-engine spans is mapped with the permission its span promises.
+///
 /// # Example
 ///
 /// ```
@@ -145,12 +131,9 @@ impl ArenaSnapshot {
 /// ```
 #[derive(Debug)]
 pub struct ContigArena {
-    base: u64,
     bytes: Vec<u8>,
-    regions: Vec<Region>,
-    /// Changes with every region-table change; see
-    /// [`GuestMemory::perm_generation`].
-    perm_generation: u64,
+    /// The window, its mapped regions, and the permission generation.
+    table: RegionTable,
     /// Index of the most recently matched region, or `u32::MAX` if no
     /// successful lookup is cached. Tried first on every access — most
     /// hot loops touch one or two regions, so this turns the per-access
@@ -187,58 +170,13 @@ pub struct ContigArena {
 /// Most regions a [`ContigArena`] holds after
 /// [`protect_range`](ContigArena::protect_range): Linux's default
 /// `vm.max_map_count` is close to this.
-pub const MAX_REGIONS: usize = 65_536;
+pub const MAX_REGIONS: usize = crate::regions::MAX_REGIONS;
 
 // SAFETY: `jit_fast_host_ptr` and `jit_load_host_ptr` are null or point into
 // the heap buffer of `bytes`, which `self` owns and never resizes. Moving the
 // arena does not move that buffer, so sending the arena to another thread is
 // equivalent to sending the Vec.
 unsafe impl Send for ContigArena {}
-
-/// `(start, size)` of the largest contiguous span matching some perm
-/// predicate within the region list. Used as both return values from
-/// [`scan_fast_regions`] — one for the RW span (STORE cache) and one
-/// for the R-readable span (LOAD cache).
-type FastRegion = Option<(u64, u64)>;
-
-/// Scan the sorted region list once and return both the largest
-/// contiguous RW run (for the STORE inline-probe cache) and the
-/// largest contiguous R-readable run (for the LOAD inline-probe).
-/// Adjacent regions matching the predicate count as one span.
-fn scan_fast_regions(regions: &[Region]) -> (FastRegion, FastRegion) {
-    fn scan(regions: &[Region], take: impl Fn(Perm) -> bool) -> Option<(u64, u64)> {
-        let mut best: Option<(u64, u64)> = None;
-        let mut cur: Option<(u64, u64)> = None;
-        for r in regions {
-            if take(r.perm) {
-                match cur {
-                    Some((start, end)) if end == r.start => cur = Some((start, r.end)),
-                    _ => {
-                        if let Some((s, e)) = cur
-                            && best.is_none_or(|(_, span)| e - s > span)
-                        {
-                            best = Some((s, e - s));
-                        }
-                        cur = Some((r.start, r.end));
-                    }
-                }
-            } else if let Some((s, e)) = cur.take()
-                && best.is_none_or(|(_, span)| e - s > span)
-            {
-                best = Some((s, e - s));
-            }
-        }
-        if let Some((s, e)) = cur
-            && best.is_none_or(|(_, span)| e - s > span)
-        {
-            best = Some((s, e - s));
-        }
-        best
-    }
-    let rw = scan(regions, |p| p.contains(Perm::R) && p.contains(Perm::W));
-    let r = scan(regions, |p| p.contains(Perm::R));
-    (rw, r)
-}
 
 impl ContigArena {
     /// Create an arena for the window `[base, base + size)`.
@@ -250,14 +188,12 @@ impl ContigArena {
     ///
     /// Panics if `base + size` overflows `u64`.
     pub fn new(base: u64, size: usize) -> Self {
-        assert!(base.checked_add(size as u64).is_some(), "arena address range overflows");
+        let table = RegionTable::new(base, size).expect("arena address range overflows");
         let bytes = vec![0u8; size];
         // Empty mappings disable the native access caches.
         Self {
-            base,
             bytes,
-            regions: Vec::new(),
-            perm_generation: 0,
+            table,
             last_region: Cell::new(u32::MAX),
             jit_fast_base: 0,
             jit_fast_size: 0,
@@ -268,12 +204,12 @@ impl ContigArena {
         }
     }
 
-    /// Called after every change to the region table.
+    /// Called after every change to the region table (which also changes
+    /// its generation).
     #[inline]
     fn invalidate_cache(&mut self) {
         self.last_region.set(u32::MAX);
         self.recompute_jit_fast_region();
-        self.perm_generation = self.perm_generation.wrapping_add(1);
     }
 
     /// Whether every instruction fetch inside `[addr, addr + len)`
@@ -283,8 +219,7 @@ impl ContigArena {
     /// even if both are executable.
     #[must_use]
     pub fn is_executable(&self, addr: u64, len: u64) -> bool {
-        let Some(end) = addr.checked_add(len) else { return false };
-        self.regions.iter().any(|r| r.start <= addr && end <= r.end && r.perm.contains(Perm::X))
+        self.table.is_executable(addr, len)
     }
 
     /// Recompute the JIT inline-access fast region — picks the largest
@@ -297,14 +232,16 @@ impl ContigArena {
         // `.rodata` adjacent to `.data` joins into one big load span).
         // The JIT uses jit_load_* for inline LDR probes; jit_fast_*
         // remains the STR-only probe so we don't bypass the W-perm.
-        let (best_rw, best_r) = scan_fast_regions(&self.regions);
+        let (best_rw, best_r) = self.table.windows();
+        let base = self.table.base();
 
         if let Some((start, span)) = best_rw {
             self.jit_fast_base = start;
             self.jit_fast_size = span;
-            // SAFETY: the region table is validated by mapping and snapshot
-            // constructors. The start lies within the byte allocation.
-            let off = (start - self.base) as usize;
+            // SAFETY: `windows` proves `base <= start` and
+            // `start + span <= limit`, and `limit - base` is the length of
+            // `bytes`, so the offset is at most the allocation's length.
+            let off = (start - base) as usize;
             self.jit_fast_host_ptr = unsafe { self.bytes.as_mut_ptr().add(off) };
         } else {
             self.jit_fast_base = 0;
@@ -314,8 +251,8 @@ impl ContigArena {
         if let Some((start, span)) = best_r {
             self.jit_load_base = start;
             self.jit_load_size = span;
-            let off = (start - self.base) as usize;
-            // SAFETY: the validated region starts inside the allocation.
+            let off = (start - base) as usize;
+            // SAFETY: as above.
             self.jit_load_host_ptr = unsafe { self.bytes.as_mut_ptr().add(off) };
         } else {
             self.jit_load_base = 0;
@@ -326,12 +263,12 @@ impl ContigArena {
 
     /// Lowest guest address in the window.
     pub fn base(&self) -> u64 {
-        self.base
+        self.table.base()
     }
 
     /// Exclusive end of the window: `base() + size()`.
     pub fn end(&self) -> u64 {
-        self.base + self.bytes.len() as u64
+        self.table.limit()
     }
 
     /// Size of the window and of the host allocation, in bytes.
@@ -354,27 +291,18 @@ impl ContigArena {
     ///
     /// The region table is unchanged on error.
     pub fn map(&mut self, addr: u64, len: usize, perm: Perm) -> Result<(), MemFault> {
-        let end = addr.checked_add(len as u64).ok_or(MemFault::OutOfBounds {
-            addr,
-            len: len as u64,
-        })?;
-        if addr < self.base || end > self.end() {
-            return Err(MemFault::OutOfBounds { addr, len: len as u64 });
-        }
-        for r in &self.regions {
-            let overlap = addr < r.end && r.start < end;
-            if overlap {
-                return Err(MemFault::PermissionDenied {
-                    addr,
-                    want: perm,
-                    have: r.perm,
-                });
+        match self.table.map(addr, len as u64, perm.0) {
+            Ok(()) => {
+                self.invalidate_cache();
+                Ok(())
             }
+            Err(MapError::OutOfBounds) => Err(MemFault::OutOfBounds { addr, len: len as u64 }),
+            Err(MapError::Overlap { have }) => Err(MemFault::PermissionDenied {
+                addr,
+                want: perm,
+                have: Perm(have),
+            }),
         }
-        self.regions.push(Region { start: addr, end, perm });
-        self.regions.sort_by_key(|r| r.start);
-        self.invalidate_cache();
-        Ok(())
     }
 
     /// Replace the permissions of the region that starts at `addr` and is
@@ -386,15 +314,12 @@ impl ContigArena {
     /// Regions are never split or merged, so a sub-range or a range spanning
     /// several regions is rejected.
     pub fn protect(&mut self, addr: u64, len: usize, perm: Perm) -> Result<(), MemFault> {
-        let end = addr.wrapping_add(len as u64);
-        for r in &mut self.regions {
-            if r.start == addr && r.end == end {
-                r.perm = perm;
-                self.invalidate_cache();
-                return Ok(());
-            }
+        if self.table.protect(addr, len as u64, perm.0) {
+            self.invalidate_cache();
+            Ok(())
+        } else {
+            Err(MemFault::OutOfBounds { addr, len: len as u64 })
         }
-        Err(MemFault::OutOfBounds { addr, len: len as u64 })
     }
 
     /// Give every byte of `[addr, addr + len)` the permissions `perm`,
@@ -419,37 +344,18 @@ impl ContigArena {
         if len == 0 {
             return Ok(());
         }
-        let end = addr.checked_add(len).ok_or(MemFault::OutOfBounds { addr, len })?;
-        self.check_covered(addr, end, perm)?;
-        let mut out: Vec<Region> = Vec::with_capacity(self.regions.len() + 2);
-        let mut push = |r: Region| {
-            if r.start == r.end {
-                return; // an empty region grants nothing
+        match self.table.protect_range(addr, len, perm.0) {
+            Ok(()) => {
+                self.invalidate_cache();
+                Ok(())
             }
-            match out.last_mut() {
-                Some(last) if last.end == r.start && last.perm == r.perm => last.end = r.end,
-                _ => out.push(r),
-            }
-        };
-        for r in &self.regions {
-            if r.end <= addr || r.start >= end || r.perm == perm {
-                push(*r);
-                continue;
-            }
-            if r.start < addr {
-                push(Region { start: r.start, end: addr, perm: r.perm });
-            }
-            push(Region { start: r.start.max(addr), end: r.end.min(end), perm });
-            if r.end > end {
-                push(Region { start: end, end: r.end, perm: r.perm });
-            }
+            Err(ProtectError::Overflow | ProtectError::TooMany) => Err(MemFault::OutOfBounds { addr, len }),
+            Err(ProtectError::Unmapped { at }) => Err(MemFault::PermissionDenied {
+                addr: at,
+                want: perm,
+                have: Perm::NONE,
+            }),
         }
-        if out.len() > MAX_REGIONS {
-            return Err(MemFault::OutOfBounds { addr, len });
-        }
-        self.regions = out;
-        self.invalidate_cache();
-        Ok(())
     }
 
     /// Set every byte of `[addr, addr + len)` to zero, whatever its
@@ -465,30 +371,18 @@ impl ContigArena {
         if len == 0 {
             return Ok(());
         }
-        let end = addr.checked_add(len).ok_or(MemFault::OutOfBounds { addr, len })?;
-        self.check_covered(addr, end, Perm::W)?;
-        let off = self.offset_of(addr, len)?;
-        self.bytes[off..off + len as usize].fill(0);
-        Ok(())
-    }
-
-    /// `Ok` if mapped regions cover every byte of `[addr, end)`; otherwise
-    /// `PermissionDenied` at the first uncovered byte, reporting `want`.
-    fn check_covered(&self, addr: u64, end: u64, want: Perm) -> Result<(), MemFault> {
-        let mut cur = addr;
-        for r in &self.regions {
-            if r.end <= cur || r.start == r.end {
-                continue;
+        match self.table.covered_offset(addr, len) {
+            Ok(off) => {
+                self.bytes[off..off + len as usize].fill(0);
+                Ok(())
             }
-            if r.start > cur {
-                break;
-            }
-            cur = r.end;
-            if cur >= end {
-                return Ok(());
-            }
+            Err(ProtectError::Overflow | ProtectError::TooMany) => Err(MemFault::OutOfBounds { addr, len }),
+            Err(ProtectError::Unmapped { at }) => Err(MemFault::PermissionDenied {
+                addr: at,
+                want: Perm::W,
+                have: Perm::NONE,
+            }),
         }
-        Err(MemFault::PermissionDenied { addr: cur, want, have: Perm::NONE })
     }
 
     /// Host-side write of `src` at `addr` that ignores the region table and
@@ -535,15 +429,11 @@ impl ContigArena {
     ///
     /// Panics if `snap` does not have a valid layout (see [`ArenaSnapshot`]).
     pub fn from_snapshot(snap: &ArenaSnapshot) -> Self {
-        assert!(snap.valid_layout(), "invalid arena snapshot layout");
-        let bytes = snap.bytes.clone();
+        let table = RegionTable::from_layout(snap.base, snap.bytes.len(), snap.region_vec(), 0)
+            .expect("invalid arena snapshot layout");
         let mut s = Self {
-            base: snap.base,
-            bytes,
-            regions: snap.regions.iter()
-                .map(|(s, e, p)| Region { start: *s, end: *e, perm: *p })
-                .collect(),
-            perm_generation: 0,
+            bytes: snap.bytes.clone(),
+            table,
             last_region: Cell::new(u32::MAX),
             jit_fast_base: 0,
             jit_fast_size: 0,
@@ -563,9 +453,9 @@ impl ContigArena {
     /// [`from_snapshot`](Self::from_snapshot).
     pub fn snapshot(&self) -> ArenaSnapshot {
         ArenaSnapshot {
-            base: self.base,
+            base: self.table.base(),
             bytes: self.bytes.clone(),
-            regions: self.regions.iter().map(|r| (r.start, r.end, r.perm)).collect(),
+            regions: self.table.regions().iter().map(|r| (r.start, r.end, Perm(r.perm))).collect(),
         }
     }
 
@@ -578,20 +468,17 @@ impl ContigArena {
     /// invalid layout (see [`ArenaSnapshot`]). The arena is unchanged on
     /// error.
     pub fn restore_from(&mut self, snap: &ArenaSnapshot) -> Result<(), MemFault> {
-        if snap.base != self.base || snap.bytes.len() != self.bytes.len() || !snap.valid_layout() {
-            return Err(MemFault::OutOfBounds {
-                addr: snap.base,
-                len: snap.bytes.len() as u64,
-            });
+        let rejected = MemFault::OutOfBounds {
+            addr: snap.base,
+            len: snap.bytes.len() as u64,
+        };
+        if snap.base != self.table.base() || snap.bytes.len() != self.bytes.len() {
+            return Err(rejected);
+        }
+        if !self.table.replace(snap.region_vec()) {
+            return Err(rejected);
         }
         self.bytes.copy_from_slice(&snap.bytes);
-        // bytes filled in place; jit_fast_host_ptr recomputed below
-        // via invalidate_cache → recompute_jit_fast_region.
-        self.regions = snap
-            .regions
-            .iter()
-            .map(|(s, e, p)| Region { start: *s, end: *e, perm: *p })
-            .collect();
         self.invalidate_cache();
         Ok(())
     }
@@ -600,54 +487,27 @@ impl ContigArena {
 
     #[inline]
     fn offset_of(&self, addr: u64, len: u64) -> Result<usize, MemFault> {
-        let end = addr.checked_add(len).ok_or(MemFault::OutOfBounds { addr, len })?;
-        if addr < self.base || end > self.end() {
-            return Err(MemFault::OutOfBounds { addr, len });
-        }
-        Ok((addr - self.base) as usize)
-    }
-
-    #[inline]
-    fn region_at(&self, addr: u64) -> Option<&Region> {
-        // Fast path: try the last-matched region first. Most hot loops
-        // touch a single region per call stream, so this becomes a single
-        // compare + bounds check.
-        let cached = self.last_region.get();
-        if (cached as usize) < self.regions.len() {
-            let r = &self.regions[cached as usize];
-            if addr >= r.start && addr < r.end {
-                return Some(r);
-            }
-        }
-        // Slow path: linear scan over the (small, sorted) region list.
-        for (idx, r) in self.regions.iter().enumerate() {
-            if addr >= r.start && addr < r.end {
-                self.last_region.set(idx as u32);
-                return Some(r);
-            }
-        }
-        None
+        self.table.window_offset(addr, len).ok_or(MemFault::OutOfBounds { addr, len })
     }
 
     #[inline]
     fn check_access(&self, addr: u64, len: u64, want: Perm) -> Result<usize, MemFault> {
-        let Some(end) = addr.checked_add(len) else {
-            return Err(MemFault::OutOfBounds { addr, len });
-        };
-        let Some(r) = self.region_at(addr) else {
-            return Err(MemFault::PermissionDenied {
+        // The last matched region is tried first: most hot loops touch one
+        // or two regions, so this is usually a single compare.
+        match self.table.check_access(addr, len, want.0, self.last_region.get() as usize) {
+            Ok((off, idx)) => {
+                if idx as u32 != self.last_region.get() {
+                    self.last_region.set(idx as u32);
+                }
+                Ok(off)
+            }
+            Err(AccessError::Overflow) => Err(MemFault::OutOfBounds { addr, len }),
+            Err(AccessError::Denied { have }) => Err(MemFault::PermissionDenied {
                 addr,
                 want,
-                have: Perm::NONE,
-            });
-        };
-        if end > r.end || !r.perm.contains(want) {
-            return Err(MemFault::PermissionDenied { addr, want, have: r.perm });
+                have: Perm(have),
+            }),
         }
-        // We've already verified `addr >= base` (region_at saw it inside a
-        // mapped region) and `end <= r.end <= arena_end`. Skip the redundant
-        // bounds re-check in offset_of.
-        Ok((addr - self.base) as usize)
     }
 }
 
@@ -730,7 +590,7 @@ impl GuestMemory for ContigArena {
     }
 
     fn perm_generation(&self) -> u64 {
-        self.perm_generation
+        self.table.generation()
     }
 
     fn is_executable(&self, addr: u64, len: u64) -> bool {
@@ -741,6 +601,7 @@ impl GuestMemory for ContigArena {
         ContigArena::zero_range(self, addr, len)
     }
 
+    #[inline]
     fn fetch_u16(&self, addr: u64) -> Result<u16, MemFault> {
         if addr & 1 != 0 {
             return Err(MemFault::Misaligned { addr, len: 2 });
@@ -769,6 +630,23 @@ impl LoaderMemory for ContigArena {
     }
     fn write_bytes_unchecked(&mut self, addr: u64, src: &[u8]) -> Result<(), MemFault> {
         Self::write_bytes_unchecked(self, addr, src)
+    }
+}
+
+impl core::fmt::Debug for Region {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{:#x}..{:#x} {:03b}", self.start, self.end, self.perm)
+    }
+}
+
+impl core::fmt::Debug for RegionTable {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RegionTable")
+            .field("base", &self.base())
+            .field("limit", &self.limit())
+            .field("regions", self.regions())
+            .field("generation", &self.generation())
+            .finish()
     }
 }
 
@@ -818,16 +696,22 @@ mod tests {
                     }
                 }
                 for (i, m) in model.iter().enumerate() {
-                    let have = a.region_at(i as u64).map(|r| r.perm);
+                    let have = a
+                        .table
+                        .regions()
+                        .iter()
+                        .find(|r| r.start <= i as u64 && (i as u64) < r.end)
+                        .map(|r| Perm(r.perm));
                     assert_eq!(have, *m, "byte {i}");
                 }
-                for w in a.regions.windows(2) {
+                let regions = a.table.regions();
+                for w in regions.windows(2) {
                     assert!(w[0].end <= w[1].start, "sorted and disjoint");
                     // `map` does not merge; `protect_range` merges the whole table.
                     let mergeable = w[0].end == w[1].start && w[0].perm == w[1].perm;
-                    assert!(!(coalesced && mergeable), "coalesced: {:?}", a.regions);
+                    assert!(!(coalesced && mergeable), "coalesced: {regions:?}");
                 }
-                assert!(a.regions.iter().all(|r| r.start < r.end));
+                assert!(regions.iter().all(|r| r.start < r.end));
                 let span_ok = |base: u64, size: u64, want: Perm| {
                     (base..base + size).all(|i| model[i as usize].is_some_and(|p| p.contains(want)))
                 };
@@ -866,13 +750,13 @@ mod tests {
         a.map(0x1000, 0x4000, Perm::RW).unwrap();
         a.write_u8(0x2000, 7).unwrap();
         a.protect_range(0x2000, 0x1000, Perm::R).unwrap();
-        assert_eq!(a.regions.len(), 3);
+        assert_eq!(a.table.regions().len(), 3);
         assert!(a.write_u8(0x2000, 1).is_err());
         assert_eq!(a.read_u8(0x2000), Ok(7));
         // The native store span avoids the read-only page.
         assert_eq!((a.jit_fast_base, a.jit_fast_size), (0x3000, 0x2000));
         a.protect_range(0x2000, 0x1000, Perm::RW).unwrap();
-        assert_eq!(a.regions.len(), 1);
+        assert_eq!(a.table.regions().len(), 1);
         assert_eq!((a.jit_fast_base, a.jit_fast_size), (0x1000, 0x4000));
         // Unmapped bytes are rejected and change nothing.
         let mut b = ContigArena::new(0, 0x3000);
@@ -962,46 +846,5 @@ mod tests {
         assert!(matches!(err, MemFault::PermissionDenied { .. }));
         let err = a.read_u32(0x2000).unwrap_err();
         assert!(matches!(err, MemFault::PermissionDenied { .. }));
-    }
-}
-
-#[cfg(kani)]
-mod verification {
-    use super::*;
-
-    #[kani::proof]
-    #[kani::unwind(3)]
-    fn checked_access_respects_mapping() {
-        const SIZE: usize = 16;
-        let base: u64 = kani::any();
-        kani::assume(base <= u64::MAX - SIZE as u64);
-        let start: u64 = kani::any();
-        let end: u64 = kani::any();
-        kani::assume(start < end && end <= SIZE as u64);
-        let mapped = Perm(kani::any::<u8>() & 7);
-        let wanted = Perm(kani::any::<u8>() & 7);
-        let addr: u64 = kani::any();
-        let width: u64 = kani::any();
-        kani::assume(matches!(width, 1 | 2 | 4 | 8));
-
-        let mut arena = ContigArena::new(base, SIZE);
-        assert!(arena.map(base + start, (end - start) as usize, mapped).is_ok());
-        if kani::any() {
-            assert!(arena.region_at(base + start).is_some());
-        }
-
-        // Use a wider domain so the reference interval cannot wrap.
-        let access_end = u128::from(addr) + u128::from(width);
-        let expected = addr >= base + start
-            && access_end <= u128::from(base + end)
-            && mapped.0 & wanted.0 == wanted.0;
-        let result = arena.check_access(addr, width, wanted);
-        assert_eq!(result.is_ok(), expected);
-        kani::cover!(result.is_ok());
-        kani::cover!(result.is_err());
-        if let Ok(offset) = result {
-            assert_eq!(base + offset as u64, addr);
-            assert!(offset + width as usize <= arena.size());
-        }
     }
 }
